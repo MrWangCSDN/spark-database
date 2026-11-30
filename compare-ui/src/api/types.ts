@@ -16,7 +16,7 @@ export interface ConfigurationSaveResult { configuration: ConfigurationDetail; s
 export interface ResultCleanupSummary { retentionDays: number; cutoff: string; deletedResults: number; deletedDetails: number; deletedFieldPatterns: number; deletedFieldCounts: number; deletedLegacyDetails: number }
 export interface ConfigScriptImportResult { saved: boolean; cacheRefreshed: boolean; configurationCount: number; fieldCount: number; tableSqlCount: number; warning?: string | null; cleanup?: ResultCleanupSummary }
 export interface ConfigurationOptions { fieldMatchByName?: boolean; states: string[]; enums: Array<{ index: number; oldValue: string; newValue: string }>; ignoreValues: Array<{ id: number; value: string }> }
-export interface DatabaseSummary { databaseId: number; databaseName: string; url: string; user: string; driver: string; encryption: string; passwordConfigured: boolean }
+export interface DatabaseSummary { databaseId: number; databaseName: string | null; url: string; user: string; driver: string; encryption: string; passwordConfigured: boolean }
 export interface DatabaseSaveRequest { databaseId: number; databaseName: string; url: string; user: string; driver: string; encryption: string; newPassword: string | null }
 export interface DatabaseConnectionTestResult { success: boolean; databaseProduct: string; databaseVersion: string; elapsedMs: number }
 export interface ApiError { code: string; message: string; traceId: string }
@@ -30,7 +30,8 @@ export interface BatchRequest {
 }
 export interface BatchPreviewItem {
   bcompIndex: number; configurationName: string; module: string | null; timeNode: string | null;
-  verifyBusinessDate: string | null; ready: boolean; issueCode: string | null; issueMessage: string | null; configurationChanged: boolean
+  verifyBusinessDate: string | null; ready: boolean; issueCode: string | null; issueMessage: string | null;
+  configurationChanged: boolean; configurationChangeUnknown?: boolean
 }
 export interface BatchPreview {
   fingerprint: string; taskBusinessDate: string; verifyBusinessDate: string | null; totalCount: number;

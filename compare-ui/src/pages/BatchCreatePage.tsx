@@ -16,18 +16,37 @@ function requestIdentity() {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
-async function loadDatabaseOptions(signal: AbortSignal) {
+function isSafeDatabaseId(id: unknown): id is number {
+  // The API returns numeric IDs, which native JSON parsing may round outside this range.
+  return typeof id === 'number' && Number.isSafeInteger(id) && id > 0
+}
+
+async function readDatabaseOptions(signal: AbortSignal) {
   const size = 100
   const options = new Map<number, DatabaseOption>()
-  for (let page = 0, pageCount = 1; page < pageCount; page++) {
+  let total: number | undefined
+  for (let page = 0; total === undefined || page * size < total; page++) {
     signal.throwIfAborted()
     const result = await api<PageResult<DatabaseSummary>>(`/api/databases?page=${page}&size=${size}`)
-    pageCount = Math.ceil(result.total / size)
+    if (!Number.isSafeInteger(result.total) || result.total < 0 || (total !== undefined && result.total !== total)) return null
+    total = result.total
+    if (!result.items.length && page * size < total) return null
     for (const { databaseId, databaseName } of result.items) {
+      if (!isSafeDatabaseId(databaseId)) {
+        throw new Error('数据库连接编号必须为浏览器安全整数范围内的正整数，请联系管理员核对编号后重新加载。')
+      }
       if (!options.has(databaseId)) options.set(databaseId, { databaseId, databaseName })
     }
   }
-  return [...options.values()]
+  return options.size === total ? [...options.values()] : null
+}
+
+async function loadDatabaseOptions(signal: AbortSignal) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const options = await readDatabaseOptions(signal)
+    if (options) return options
+  }
+  throw new Error('分页期间数据库连接列表发生变化或数据不完整，请重新加载连接。')
 }
 
 export function BatchCreatePage() {
@@ -41,23 +60,30 @@ function BatchCreateForm({ selection }: { selection?: number[] }) {
   const sourceBatchId = params.get('sourceBatchId') || undefined
   const configurationIds = Array.isArray(selection) ? [...new Set(selection.filter(id => Number.isInteger(id) && id > 0))].sort((a, b) => a - b) : []
   const scope: BatchScope = sourceBatchId ? 'FAILED' : params.get('scope') === 'SELECTED' ? 'SELECTED' : 'ALL'
-  const databases = useQuery({ queryKey: ['databases', 'options'], queryFn: ({ signal }) => loadDatabaseOptions(signal) })
+  const databases = useQuery({ queryKey: ['databases', 'options'], queryFn: ({ signal }) => loadDatabaseOptions(signal), retry: false })
   const sourceBatch = useQuery({
     queryKey: ['batch', sourceBatchId],
     queryFn: () => api<BatchSummary>(`/api/batches/${encodeURIComponent(sourceBatchId ?? '')}`),
-    enabled: !!sourceBatchId
+    enabled: !!sourceBatchId,
+    refetchOnMount: 'always'
   })
-  const sourceContext = sourceBatch.data?.databaseContext
-  const recordedPair = sourceContext?.originDatabaseId && sourceContext.destinationDatabaseId ? sourceContext : undefined
-  const [connectionIds, setConnectionIds] = useState<{ originDatabaseId: number | null; destinationDatabaseId: number | null }>()
-  const selectedIds = connectionIds ?? {
-    originDatabaseId: recordedPair?.originDatabaseId ?? null,
-    destinationDatabaseId: recordedPair?.destinationDatabaseId ?? null
+  const sourceLoading = scope === 'FAILED' && (!sourceBatch.isFetchedAfterMount || sourceBatch.isFetching)
+  const sourceContext = !sourceLoading && sourceBatch.isSuccess ? sourceBatch.data.databaseContext : null
+  const recordedOrigin = sourceContext?.originDatabaseId ?? null
+  const recordedDestination = sourceContext?.destinationDatabaseId ?? null
+  const invalidRecordedId = [recordedOrigin, recordedDestination].some(id => id !== null && !isSafeDatabaseId(id))
+  const recordedPair = isSafeDatabaseId(recordedOrigin) && isSafeDatabaseId(recordedDestination)
+    ? { originDatabaseId: recordedOrigin, destinationDatabaseId: recordedDestination }
+    : undefined
+  const [manualIds, setManualIds] = useState<Partial<Pick<BatchRequest, 'originDatabaseId' | 'destinationDatabaseId'>>>({})
+  const selectedIds = {
+    originDatabaseId: manualIds.originDatabaseId ?? recordedPair?.originDatabaseId,
+    destinationDatabaseId: manualIds.destinationDatabaseId ?? recordedPair?.destinationDatabaseId
   }
   const databaseOptions = databases.isError ? [] : databases.data ?? []
   const origin = databaseOptions.find(option => option.databaseId === selectedIds.originDatabaseId)
   const destination = databaseOptions.find(option => option.databaseId === selectedIds.destinationDatabaseId)
-  const connectionsDisabled = !databaseOptions.length || (!!sourceBatchId && sourceBatch.isPending)
+  const connectionsDisabled = !databaseOptions.length
   const [dates, setDates] = useState({ taskBusinessDate: today(), verifyBusinessDate: '', timeNode: '' })
   const [excludedIds, setExcludedIds] = useState<number[]>([]), [excludeSelection, setExcludeSelection] = useState<number[]>([])
   const [preview, setPreview] = useState<BatchPreview | null>(null), [previewRequest, setPreviewRequest] = useState('')
@@ -74,13 +100,11 @@ function BatchCreateForm({ selection }: { selection?: number[] }) {
   const invalidate = () => { setPreview(null); setPreviewRequest(''); setRequestId(''); setExcludeSelection([]); setError('') }
   const update = (key: keyof typeof dates, value: string) => { setDates(current => ({ ...current, [key]: value })); invalidate() }
   const chooseConnection = (side: keyof typeof selectedIds, id: number) => {
-    if (selectedIds[side] === id) return
-    setConnectionIds({ ...selectedIds, [side]: id })
-    invalidate()
+    setManualIds(current => ({ ...current, [side]: id }))
+    if (selectedIds[side] !== id) invalidate()
   }
   const preflight = async (request = body) => {
     if (inFlight.current || !canPreview || !request) return
-    setConnectionIds(selectedIds)
     inFlight.current = true; setBusy('preview'); setError(''); setPreview(null); setRequestId('')
     try {
       const result = await api<BatchPreview>('/api/batches/preview', { method: 'POST', body: JSON.stringify(request) })
@@ -110,6 +134,7 @@ function BatchCreateForm({ selection }: { selection?: number[] }) {
     } finally { inFlight.current = false; setBusy(null) }
   }
   const blockedIds = preview?.items.filter(item => !item.ready).map(item => item.bcompIndex) ?? []
+  const unknownConfigCount = preview?.items.filter(item => item.configurationChangeUnknown).length ?? 0
   const manageConnections = <Link className="row-link" to="/databases">管理数据库连接</Link>
   const selectedDirection = origin && destination && databaseConnectionDirection({
     originDatabaseId: origin.databaseId, originDatabaseName: origin.databaseName,
@@ -125,9 +150,9 @@ function BatchCreateForm({ selection }: { selection?: number[] }) {
         {databases.isPending && <ContentState state="loading" title="正在加载数据库连接" />}
         {databases.isError && <ContentState state="error" title="数据库连接加载失败" description={databases.error.message} action={<div className="connection-actions"><button type="button" className="button ghost small" onClick={() => databases.refetch()}>重新加载连接</button>{manageConnections}</div>} />}
         {databases.isSuccess && !databaseOptions.length && <ContentState state="empty" title="暂无可选数据库连接" action={manageConnections} />}
-        {scope === 'FAILED' && sourceBatch.isPending && <p role="status">正在读取来源批次的连接记录…</p>}
-        {scope === 'FAILED' && sourceBatch.isError && <ContentState state="error" title="来源批次连接读取失败" description="可以重新加载或手动选择两侧连接。" action={<button type="button" className="button ghost small" onClick={() => sourceBatch.refetch()}>重新加载来源批次</button>} />}
-        {scope === 'FAILED' && sourceBatch.isSuccess && !recordedPair && <p role="status">历史连接未完整记录，请选择本次使用的两侧连接。</p>}
+        {sourceLoading && <p role="status">正在读取来源批次的连接记录…</p>}
+        {scope === 'FAILED' && !sourceLoading && sourceBatch.isError && <ContentState state="error" title="来源批次连接读取失败" description="可以重新加载或手动选择两侧连接。" action={<button type="button" className="button ghost small" onClick={() => sourceBatch.refetch()}>重新加载来源批次</button>} />}
+        {scope === 'FAILED' && !sourceLoading && sourceBatch.isSuccess && !recordedPair && <p role="status">{invalidRecordedId ? '来源批次连接编号超出浏览器安全整数范围，请手动选择本次连接。' : '历史连接未完整记录，请选择本次使用的两侧连接。'}</p>}
         {scope === 'FAILED' && recordedPair && databases.isSuccess && !selectedDirection && <p role="status">来源批次的部分连接当前不可选，请重新选择。</p>}
         {selectedDirection && <p className="database-direction">{selectedDirection}</p>}
       </div>
@@ -141,8 +166,9 @@ function BatchCreateForm({ selection }: { selection?: number[] }) {
       <p className="database-direction">{databaseConnectionDirection(preview.databaseContext)}</p>
       {!validPreview && <div className="notice warning" role="status">预检已失效，请重新预检后提交。</div>}
       {preview.changedCount > 0 && <div className="notice warning" role="status"><div><strong>{preview.changedCount} 项配置已发生变化</strong><p>本次将使用当前配置执行，日期和时点仍保留原任务值。请核对下方标记后发起。</p></div></div>}
+      {unknownConfigCount > 0 && <div className="notice warning" role="status">{unknownConfigCount} 项任务的历史配置版本无法比较，按当前配置执行。</div>}
       {preview.blockedCount > 0 && <div className="batch-precheck-actions"><label className="confirm-line"><input type="checkbox" aria-label="勾选所有问题项" disabled={busy !== null} checked={blockedIds.length > 0 && blockedIds.every(id => excludeSelection.includes(id))} onChange={event => setExcludeSelection(event.target.checked ? blockedIds : [])} /><span>勾选要排除的问题项</span></label><button className="button ghost small" disabled={!excludeSelection.length || busy !== null} onClick={exclude}>排除勾选的 {excludeSelection.length} 项并重新预检</button></div>}
-      <div className="table-wrap batch-preview-table"><table><thead><tr><th>排除</th><th>配置 / 模块</th><th>核验日期</th><th>时点</th><th>预检状态 / 原因</th></tr></thead><tbody>{preview.items.map(item => <tr key={item.bcompIndex}><td>{!item.ready ? <input className="table-checkbox" type="checkbox" aria-label={`排除 ${item.configurationName}`} disabled={busy !== null} checked={excludeSelection.includes(item.bcompIndex)} onChange={event => setExcludeSelection(current => event.target.checked ? [...current, item.bcompIndex] : current.filter(id => id !== item.bcompIndex))} /> : '—'}</td><td><strong>{item.configurationName}</strong><small>#{item.bcompIndex} · {item.module || '未分组'}{item.configurationChanged ? ' · 配置已变化' : ''}</small></td><td>{item.verifyBusinessDate || '—'}</td><td>{item.timeNode || '—'}</td><td>{item.ready ? <span className="status status-state-3">可创建</span> : <span className="error">{item.issueMessage || '配置需要处理'}</span>}</td></tr>)}</tbody></table></div>
+      <div className="table-wrap batch-preview-table"><table><thead><tr><th>排除</th><th>配置 / 模块</th><th>核验日期</th><th>时点</th><th>预检状态 / 原因</th></tr></thead><tbody>{preview.items.map(item => <tr key={item.bcompIndex}><td>{!item.ready ? <input className="table-checkbox" type="checkbox" aria-label={`排除 ${item.configurationName}`} disabled={busy !== null} checked={excludeSelection.includes(item.bcompIndex)} onChange={event => setExcludeSelection(current => event.target.checked ? [...current, item.bcompIndex] : current.filter(id => id !== item.bcompIndex))} /> : '—'}</td><td><strong>{item.configurationName}</strong><small>#{item.bcompIndex} · {item.module || '未分组'}{item.configurationChangeUnknown ? ' · 历史配置版本无法比较' : item.configurationChanged ? ' · 配置已变化' : ''}</small></td><td>{item.verifyBusinessDate || '—'}</td><td>{item.timeNode || '—'}</td><td>{item.ready ? <span className="status status-state-3">可创建</span> : <span className="error">{item.issueMessage || '配置需要处理'}</span>}</td></tr>)}</tbody></table></div>
       <div className="batch-submit"><p>{preview.blockedCount > 0 ? '存在问题项时不会创建任务。可先修复配置，或明确排除后重新预检。' : `确认后，${preview.readyCount} 个任务将进入同一批次的执行队列。`}</p><button type="button" className="button primary" disabled={!canCreate || busy !== null} onClick={create}>{busy === 'create' ? '正在创建批次…' : '确认发起'}</button></div>
     </section>}
   </div>

@@ -1,3 +1,4 @@
+import { QueryClient } from '@tanstack/react-query'
 import { http, HttpResponse } from 'msw'
 import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -10,11 +11,11 @@ import { BatchCreatePage } from './BatchCreatePage'
 const ready: BatchPreviewItem = { bcompIndex: 8, configurationName: '客户余额核对', module: 'CORE', timeNode: 'D', verifyBusinessDate: '20260922', ready: true, issueCode: null, issueMessage: null, configurationChanged: false }
 const sourcePicker = '原侧数据库连接'
 const targetPicker = '目标侧数据库连接'
-const database = (databaseId: number, databaseName: string) => ({ databaseId, databaseName, url: 'jdbc:postgresql://fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true })
+const database = (databaseId: number, databaseName: string | null) => ({ databaseId, databaseName, url: 'jdbc:postgresql://fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true })
 function preview(items: BatchPreviewItem[] = [ready]): BatchPreview { return { fingerprint: 'preview-1', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', totalCount: items.length, readyCount: items.filter(item => item.ready).length, blockedCount: items.filter(item => !item.ready).length, changedCount: items.filter(item => item.configurationChanged).length, items, databaseContext } }
 function Destination() { return <div data-testid="destination">{useLocation().pathname}</div> }
-function renderCreate(route: Parameters<typeof renderPage>[1] = '/batches/new') {
-  return renderPage(<Routes><Route path="/batches/new" element={<BatchCreatePage />} /><Route path="/batches/:batchId" element={<Destination />} /></Routes>, route)
+function renderCreate(route: Parameters<typeof renderPage>[1] = '/batches/new', client?: QueryClient) {
+  return renderPage(<Routes><Route path="/batches/new" element={<BatchCreatePage />} /><Route path="/batches/:batchId" element={<Destination />} /></Routes>, route, client)
 }
 
 async function readyPicker(label: string) {
@@ -85,13 +86,82 @@ test('loads and deduplicates later pages and can preview the same connection on 
   expect(submitted).toMatchObject({ originDatabaseId: 101, destinationDatabaseId: 101 })
 })
 
+test('rejects the list when adjacent BIGINT connection IDs cannot be distinguished safely', async () => {
+  const recordFields = '"url":"jdbc:postgresql://fixture.invalid/core?currentSchema=business","user":"reader","driver":"org.postgresql.Driver","encryption":"1","passwordConfigured":true'
+  const rawPage = `{"items":[{"databaseId":9007199254740995,"databaseName":"SIT",${recordFields}},
+    {"databaseId":9007199254740996,"databaseName":"UAT",${recordFields}}],"page":0,"size":100,"total":2}`
+  let previews = 0
+  server.use(
+    http.get('/api/databases', () => HttpResponse.text(rawPage, { headers: { 'Content-Type': 'application/json' } })),
+    http.post('/api/batches/preview', () => { previews++; return HttpResponse.json(preview()) })
+  )
+  const user = userEvent.setup(); renderCreate()
+  expect(await screen.findByRole('alert', {}, { timeout: 1000 })).toHaveTextContent('安全整数范围')
+  expect(screen.getByRole('link', { name: '管理数据库连接' })).toHaveAttribute('href', '/databases')
+  expect(screen.getByRole('combobox', { name: sourcePicker })).toBeDisabled()
+  const previewButton = screen.getByRole('button', { name: '预检配置' })
+  expect(previewButton).toBeDisabled()
+  await user.click(previewButton)
+  expect(previews).toBe(0)
+})
+
+test('searches valid names alongside a legacy unnamed connection and can find it by ID', async () => {
+  server.use(http.get('/api/databases', () => HttpResponse.json({
+    items: [database(1, null), database(2, '核心新库')], page: 0, size: 100, total: 2
+  })))
+  const user = userEvent.setup(); renderCreate()
+  await choose(user, targetPicker, '核心新', '#2 核心新库')
+  await choose(user, sourcePicker, '1', '#1')
+  expect(screen.getByRole('combobox', { name: sourcePicker })).toHaveValue('#1')
+  expect(screen.getByRole('button', { name: '预检配置' })).toBeEnabled()
+})
+
+test('restarts pagination when a new connection shifts the pages', async () => {
+  const original = Array.from({ length: 150 }, (_, index) => database(index + 100, `连接 ${index + 100}`))
+  const updated = [database(1, '新连接'), ...original]
+  const pages: number[] = []
+  server.use(http.get('/api/databases', ({ request }) => {
+    const page = Number(new URL(request.url).searchParams.get('page'))
+    pages.push(page)
+    const records = pages.length === 1 ? original : updated
+    return HttpResponse.json({ items: records.slice(page * 100, (page + 1) * 100), page, size: 100, total: records.length })
+  }))
+  const user = userEvent.setup(); renderCreate()
+  const picker = await readyPicker(sourcePicker)
+  await user.click(picker)
+  await user.type(picker, '新连接')
+  expect(screen.getByRole('option', { name: '#1 新连接' })).toBeVisible()
+  expect(pages).toEqual([0, 1, 0, 1])
+})
+
+test('offers a manual retry after repeated incomplete pagination with an unchanged total', async () => {
+  const pages: number[] = []
+  let repaired = false
+  server.use(http.get('/api/databases', ({ request }) => {
+    const page = Number(new URL(request.url).searchParams.get('page'))
+    pages.push(page)
+    const items = page === 0
+      ? Array.from({ length: 100 }, (_, index) => database(index + 1, `连接 ${index + 1}`))
+      : [repaired ? database(101, '最后一个连接') : database(100, '连接 100')]
+    return HttpResponse.json({ items, page, size: 100, total: 101 })
+  }))
+  const user = userEvent.setup(); renderCreate()
+  expect(await screen.findByRole('alert', {}, { timeout: 1000 })).toHaveTextContent('重新加载')
+  expect(screen.getByRole('combobox', { name: sourcePicker })).toBeDisabled()
+  expect(pages).toEqual([0, 1, 0, 1])
+  repaired = true
+  await user.click(screen.getByRole('button', { name: '重新加载连接' }))
+  await choose(user, sourcePicker, '101', '#101 最后一个连接')
+  expect(pages).toEqual([0, 1, 0, 1, 0, 1])
+})
+
 test('keeps options unavailable while loading and after a later page fails', async () => {
   let finish!: () => void
   let pageFailed = false
   server.use(http.get('/api/databases', async ({ request }) => {
     const page = Number(new URL(request.url).searchParams.get('page'))
-    if (page === 0) return HttpResponse.json({ items: [database(1, '核心旧库')], page, size: 100, total: 101 })
-    if (pageFailed) return HttpResponse.json({ items: [database(2, '核心新库')], page, size: 100, total: 101 })
+    if (page === 0) return HttpResponse.json({ items: Array.from({ length: 100 }, (_, index) => database(index + 1, `连接 ${index + 1}`)), page, size: 100, total: 101 })
+    if (pageFailed) return HttpResponse.json({ items: [database(101, '核心新库')], page, size: 100, total: 101 })
     await new Promise<void>(resolve => { finish = resolve })
     pageFailed = true
     return HttpResponse.json({ message: '第 2 页加载失败' }, { status: 503 })
@@ -106,7 +176,7 @@ test('keeps options unavailable while loading and after a later page fails', asy
   expect(screen.getByRole('combobox', { name: sourcePicker })).toBeDisabled()
   expect(screen.getByRole('link', { name: '管理数据库连接' })).toHaveAttribute('href', '/databases')
   await user.click(screen.getByRole('button', { name: '重新加载连接' }))
-  await choose(user, targetPicker, '2', '#2 核心新库')
+  await choose(user, targetPicker, '101', '#101 核心新库')
 })
 
 test('explains when no connections exist and links to database management', async () => {
@@ -162,6 +232,58 @@ test('requires explicit connection selection when historical batch connections a
   expect(screen.getByRole('button', { name: '预检配置' })).toBeEnabled()
 })
 
+test('does not prefill either side when the source batch records an unsafe ID', async () => {
+  const rawSummary = JSON.stringify(batch).replace('"originDatabaseId":1,', '"originDatabaseId":9007199254740995,')
+  server.use(http.get('/api/batches/original-001', () => HttpResponse.text(rawSummary, { headers: { 'Content-Type': 'application/json' } })))
+  const user = userEvent.setup(); renderCreate('/batches/new?sourceBatchId=original-001')
+  expect(await screen.findByText(/来源批次.*安全整数范围/, {}, { timeout: 1000 })).toBeVisible()
+  expect(await readyPicker(sourcePicker)).toHaveValue('')
+  expect(await readyPicker(targetPicker)).toHaveValue('')
+  expect(screen.getByRole('button', { name: '预检配置' })).toBeDisabled()
+  await chooseConnections(user)
+  expect(screen.getByRole('button', { name: '预检配置' })).toBeEnabled()
+})
+
+test.each(['unknown', 'error'] as const)('requires manual selection when fresh source context is %s despite a cached pair', async outcome => {
+  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
+  client.setQueryData(['batch', 'original-001'], batch)
+  let finish!: () => void
+  const previews: BatchRequest[] = []
+  server.use(
+    http.get('/api/batches/original-001', async () => {
+      await new Promise<void>(resolve => { finish = resolve })
+      return outcome === 'unknown'
+        ? HttpResponse.json({ ...batch, databaseContext: null })
+        : HttpResponse.json({ code: 'TEMPORARY_FAILURE', message: '来源批次暂不可用' }, { status: 503 })
+    }),
+    http.post('/api/batches/preview', async ({ request }) => {
+      previews.push(await request.json() as BatchRequest)
+      return HttpResponse.json({ ...preview(), databaseContext: { ...databaseContext, originDatabaseId: 2, originDatabaseName: '核心新库' } })
+    })
+  )
+  const user = userEvent.setup(); renderCreate('/batches/new?sourceBatchId=original-001', client)
+  const origin = await readyPicker(sourcePicker)
+  const target = await readyPicker(targetPicker)
+  const previewButton = screen.getByRole('button', { name: '预检配置' })
+  expect(origin).toHaveValue('')
+  expect(target).toHaveValue('')
+  expect(previewButton).toBeDisabled()
+  await user.click(previewButton)
+  expect(previews).toHaveLength(0)
+  await waitFor(() => expect(finish).toBeDefined())
+  await choose(user, sourcePicker, '2', '#2 核心新库')
+
+  finish()
+  expect(await screen.findByText(outcome === 'unknown' ? /历史连接未完整记录/ : '来源批次连接读取失败')).toBeVisible()
+  expect(origin).toHaveValue('#2 核心新库')
+  expect(target).toHaveValue('')
+  expect(previewButton).toBeDisabled()
+  await choose(user, targetPicker, '2', '#2 核心新库')
+  await user.click(previewButton)
+  await screen.findByRole('region', { name: '预检结果' })
+  expect(previews).toEqual([{ scope: 'FAILED', sourceBatchId: 'original-001', originDatabaseId: 2, destinationDatabaseId: 2 }])
+})
+
 test('prefills the source batch pair and accepts an intentional change before retry preview', async () => {
   let submitted: BatchRequest | undefined
   server.use(
@@ -172,12 +294,31 @@ test('prefills the source batch pair and accepts an intentional change before re
     })
   )
   const user = userEvent.setup(); renderCreate('/batches/new?sourceBatchId=original-001')
-  expect(await readyPicker(sourcePicker)).toHaveValue('#1 核心旧库')
-  expect(await readyPicker(targetPicker)).toHaveValue('#2 核心新库')
+  await waitFor(() => expect(screen.getByRole('combobox', { name: sourcePicker })).toHaveValue('#1 核心旧库'))
+  expect(screen.getByRole('combobox', { name: targetPicker })).toHaveValue('#2 核心新库')
   await choose(user, sourcePicker, '2', '#2 核心新库')
   await user.click(screen.getByRole('button', { name: '预检配置' }))
   await screen.findByRole('region', { name: '预检结果' })
   expect(submitted).toEqual({ scope: 'FAILED', sourceBatchId: 'original-001', originDatabaseId: 2, destinationDatabaseId: 2 })
+})
+
+test('distinguishes legacy configuration versions that cannot be compared from confirmed changes', async () => {
+  server.use(
+    http.get('/api/batches/original-001', () => HttpResponse.json({ ...batch, databaseContext: null })),
+    http.post('/api/batches/preview', () => HttpResponse.json(preview([
+      { ...ready, configurationChangeUnknown: true },
+      { ...ready, bcompIndex: 9, configurationName: '已知变化的配置', configurationChanged: true }
+    ])))
+  )
+  const user = userEvent.setup(); renderCreate('/batches/new?sourceBatchId=original-001')
+  await chooseConnections(user)
+  const previewButton = screen.getByRole('button', { name: '预检配置' })
+  await user.click(previewButton)
+  const result = await screen.findByRole('region', { name: '预检结果' })
+  expect(within(result).getByText(/1 项任务的历史配置版本无法比较，按当前配置执行/)).toBeVisible()
+  expect(within(result).getByText('1 项配置已发生变化')).toBeVisible()
+  expect(within(result).getByRole('row', { name: /客户余额核对/ })).toHaveTextContent('历史配置版本无法比较')
+  expect(within(result).getByRole('row', { name: /已知变化的配置/ })).toHaveTextContent('配置已变化')
 })
 
 test('previews ALL on the server without loading a capped configuration list, then creates one batch', async () => {
@@ -258,7 +399,7 @@ test('retries failed entries using server-retained dates and time nodes and warn
   )
   const user = userEvent.setup(); renderCreate('/batches/new?sourceBatchId=original-001')
   expect(screen.queryByLabelText('任务业务日期')).not.toBeInTheDocument()
-  await readyPicker(sourcePicker)
+  await waitFor(() => expect(screen.getByRole('button', { name: '预检配置' })).toBeEnabled())
   await user.click(screen.getByRole('button', { name: '预检配置' }))
   expect(await screen.findByText('1 项配置已发生变化')).toBeVisible()
   expect(screen.getByText('20260919')).toBeVisible()

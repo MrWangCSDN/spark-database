@@ -1,6 +1,7 @@
 package cn.sunline.tss.compare.batch;
 
 import cn.sunline.tss.compare.ControlPlaneLock;
+import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.JobLauncher;
 import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.api.PageResult;
@@ -177,14 +178,18 @@ public class BatchService {
             if (time == null && configuration != null) time = configuration.value("BCOMP_TIME_NODE");
             String itemDate = source == null ? verifyDate : source.verifyDate();
             String configurationHash = hash(List.of(configuration == null ? "missing:" + id : configuration, connectionsHash));
-            boolean configurationChanged = source != null && !source.configurationHash().equals(configurationHash);
+            // Before connection snapshots existed, batch items hashed the configuration's default endpoints.
+            boolean comparable = source != null && source.hasConnectionSnapshot() && source.configurationHash() != null
+                && FINGERPRINT.matcher(source.configurationHash()).matches();
+            boolean configurationChanged = comparable && !configurationHash.equals(source.configurationHash());
             Issue issue = validateConfiguration(configuration, time, itemDate);
             if (issue == null && active.contains(id)) issue = new Issue("TASK_ALREADY_ACTIVE", "相同配置和业务日期已有等待或运行任务，请等待结束");
             String name = configuration == null ? (source == null ? "配置 #" + id : source.name()) : configuration.value("BCOMP_NAME");
             if (blank(name)) name = "配置 #" + id;
             String module = configuration == null ? (source == null ? null : source.module()) : configuration.value("BCOMP_MODULE");
             var item = new BatchPreviewItem(id, name, module, time, itemDate, issue == null,
-                issue == null ? null : issue.code(), issue == null ? null : issue.message(), configurationChanged);
+                issue == null ? null : issue.code(), issue == null ? null : issue.message(),
+                configurationChanged, source != null && !comparable);
             prepared.add(new BatchRepository.PreparedItem(item, configurationHash, context));
             if (issue != null) blocked++;
             if (configurationChanged) changed++;
@@ -208,7 +213,21 @@ public class BatchService {
         } catch (ApiException exception) {
             throw ApiException.unprocessable(exception.code(), side + exception.getMessage(), null);
         }
+        if (!usableCredentials(connection)) {
+            throw ApiException.unprocessable("CONFIGURATION_INCOMPLETE", side + "数据库连接凭据不可用，请检查密码及加密配置", null);
+        }
         return endpoint;
+    }
+
+    private static boolean usableCredentials(Database connection) {
+        if (!"1".equals(connection.encryption())) return connection.password() != null;
+        if (blank(connection.password()) || blank(connection.key())) return false;
+        try {
+            connection.plaintextPassword();
+            return true;
+        } catch (Exception exception) {
+            return false;
+        }
     }
 
     private Issue validateConfiguration(BatchRepository.Configuration configuration, String timeNode, String verifyDate) {

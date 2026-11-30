@@ -69,7 +69,7 @@
 
 **Files:** README/docs migration guide, plan checkboxes, canonical Obsidian three docs/overview/index/log, credential-free source ZIP in target.
 - [x] Read combined diffs and run full service+Spark3.4 tests with 1 external DB skip allowed; UI suite/build/E2E.
-- [ ] Fresh whole-branch code review including actual selected endpoint, metadata consistency and DDL upgrade path. Fix actionable issues with meaningful RED/GREEN.
+- [x] Fresh whole-branch code review including actual selected endpoint, metadata consistency and DDL upgrade path. Fix actionable issues with meaningful RED/GREEN.
 - [x] Document four-column migration and simultaneous service/Spark/UI upgrade, explicit old client requirement, no config/env changes and result overwrite boundary.
 - [ ] Sync approved design status/implementation evidence through isolated clean vault and non-force push per its rules.
 - [ ] Commit all verified application changes; build source ZIP embedding fresh UI, include upgrade steps, check exact source identity/CRC/hash and exclusion of runtime credentials/targets.

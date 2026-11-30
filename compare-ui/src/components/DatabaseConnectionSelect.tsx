@@ -19,8 +19,9 @@ export function DatabaseConnectionSelect({ label, options, selected, disabled, o
   const [activeIndex, setActiveIndex] = useState(-1)
   const open = search !== null && !disabled
   const keyword = search?.trim().toLowerCase() ?? ''
+  const idKeyword = keyword.replace(/^#/, '')
   const choices = keyword ? options.filter(option =>
-    String(option.databaseId).includes(keyword.replace(/^#/, '')) || option.databaseName.toLowerCase().includes(keyword)
+    String(option.databaseId).includes(idKeyword) || option.databaseName?.toLowerCase().includes(keyword)
   ) : options
   const active = open ? choices[activeIndex] : undefined
   const optionId = (option: DatabaseOption) => `${listId}-${option.databaseId}`

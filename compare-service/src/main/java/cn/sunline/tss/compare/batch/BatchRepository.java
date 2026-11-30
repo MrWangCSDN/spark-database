@@ -119,11 +119,14 @@ public class BatchRepository {
     }
 
     List<SourceItem> failedItems(String batchId) {
-        var page = dialect.limit("SELECT i.BCOMP_INDEX,i.CONFIGURATION_NAME,i.CONFIGURATION_MODULE,i.TIME_NODE,i.VERIFY_BUSINESS_DATE,i.CONFIGURATION_HASH"
-                + ITEM_JOIN + " WHERE b.BATCH_ID=? AND t.TASK_STATE='4' ORDER BY i.BCOMP_INDEX", 5001);
+        var page = dialect.limit("""
+            SELECT i.BCOMP_INDEX,i.CONFIGURATION_NAME,i.CONFIGURATION_MODULE,i.TIME_NODE,i.VERIFY_BUSINESS_DATE,i.CONFIGURATION_HASH,
+              CASE WHEN t.BCOMP_TIME_NODE=i.TIME_NODE AND t.ORIGIN_DATABASE_ID>0 AND t.DESTINATION_DATABASE_ID>0 THEN 1 ELSE 0 END
+            """ + ITEM_JOIN + " WHERE b.BATCH_ID=? AND t.TASK_STATE='4' ORDER BY i.BCOMP_INDEX", 5001);
         var params = new ArrayList<Object>(); params.add(batchId); params.addAll(page.parameters());
         return jdbc.query(page.sql(),
-            (rs, n) -> new SourceItem(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5), rs.getString(6)), params.toArray());
+            (rs, n) -> new SourceItem(rs.getLong(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
+                rs.getString(6), rs.getInt(7) == 1), params.toArray());
     }
 
     ExistingRequest findRequest(String requestId) {
@@ -236,7 +239,8 @@ public class BatchRepository {
         String value(String key) { return values.get(key); }
     }
     record DatabaseEndpoint(long id, String name, Database connection) {}
-    record SourceItem(long index, String name, String module, String timeNode, String verifyDate, String configurationHash) {}
+    record SourceItem(long index, String name, String module, String timeNode, String verifyDate,
+                      String configurationHash, boolean hasConnectionSnapshot) {}
     record ExistingRequest(String batchId, String requestHash) {}
     record PreparedItem(BatchPreviewItem preview, String configurationHash, TaskDatabaseContext databaseContext) {}
 }

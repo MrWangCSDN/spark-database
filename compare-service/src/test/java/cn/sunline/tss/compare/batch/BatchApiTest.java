@@ -5,6 +5,7 @@ import cn.sunline.tss.compare.configuration.CacheReloader;
 import cn.sunline.tss.compare.configuration.ConfigurationController;
 import cn.sunline.tss.compare.configuration.ConfigurationRepository;
 import cn.sunline.tss.compare.configuration.ConfigurationService;
+import cn.sunline.tss.compare.database.PasswordEncryption;
 import cn.sunline.tss.compare.metadata.MetadataDbType;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
 import com.fasterxml.jackson.databind.JsonNode;
@@ -12,6 +13,10 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.FileSystemResource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.ByteArrayResource;
@@ -176,6 +181,61 @@ class BatchApiTest {
         assertThat(count("TSS_BCOMP_TASK_NEW")).isZero();
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"0", "2"})
+    void missingPlaintextPasswordBlocksPreviewWhileAnEmptyPasswordCanBeQueued(String mode) throws Exception {
+        configurations(1);
+        var request = request("ALL").put("originDatabaseId", 3).put("destinationDatabaseId", 4);
+        jdbc.update("""
+            UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_ENCRYPTION=?,DATABASE_PASSWORD=NULL WHERE DATABASE_ID=3
+            """, mode);
+        previewError(request, 422, "CONFIGURATION_INCOMPLETE");
+        assertThat(count("TSS_BCOMP_TASK_NEW")).isZero();
+
+        jdbc.update("UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_PASSWORD='' WHERE DATABASE_ID=3");
+        assertDatabaseContext(create(submission(request, preview(request))), 3, "SIT", 4, "UAT");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "cipher-secret,",
+        ",MDEyMzQ1Njc4OWFiY2RlZg==",
+        "' ',MDEyMzQ1Njc4OWFiY2RlZg==",
+        "cipher-secret!,MDEyMzQ1Njc4OWFiY2RlZg==",
+        "cGFzc3dvcmQ=,MDEyMzQ1Njc4OWFiY2RlZg==",
+        "cGFzc3dvcmQ=,c2VjcmV0LWtleQ=="
+    })
+    void invalidEncryptedCredentialsBlockPreviewWithoutExposingMetadata(String ciphertext, String key) throws Exception {
+        configurations(1);
+        jdbc.update("""
+            UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_ENCRYPTION='1',DATABASE_PASSWORD=?,DATABASE_GENERATERKEY=?
+            WHERE DATABASE_ID=3
+            """, ciphertext, key);
+        var response = previewError(request("ALL").put("originDatabaseId", 3), 422, "CONFIGURATION_INCOMPLETE");
+        if (ciphertext != null && !ciphertext.isBlank()) assertThat(response).doesNotContain(ciphertext);
+        if (key != null) assertThat(response).doesNotContain(key);
+    }
+
+    @Test
+    void validEncryptedCredentialsAllowPreviewAndCredentialLossMakesCreationStale() throws Exception {
+        configurations(1);
+        String key = PasswordEncryption.generateKey();
+        String ciphertext = PasswordEncryption.encrypt("encrypted-secret", key);
+        jdbc.update("""
+            UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_ENCRYPTION='1',DATABASE_PASSWORD=?,DATABASE_GENERATERKEY=?
+            WHERE DATABASE_ID=4
+            """, ciphertext, key);
+        var request = request("ALL").put("destinationDatabaseId", 4);
+        var preview = preview(request);
+        assertThat(preview.path("readyCount").asInt()).isEqualTo(1);
+        assertThat(preview.toString()).doesNotContain(key, ciphertext, "encrypted-secret");
+
+        jdbc.update("UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_GENERATERKEY=NULL WHERE DATABASE_ID=4");
+        stale(submission(request, preview));
+        assertThat(count("TSS_BCOMP_TASK_NEW")).isZero();
+    }
+
     @Test
     void changingConnectionSelectionOrChosenMetadataRequiresFreshPreview() throws Exception {
         configurations(1);
@@ -335,6 +395,9 @@ class BatchApiTest {
         var source = create(submission(request, preview(request))).path("batchId").asText();
         jdbc.update("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4' WHERE BCOMP_INDEX IN(1,3)");
         jdbc.update("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='3',TASK_RESULT='1' WHERE BCOMP_INDEX=2");
+        var unchanged = preview(retry(source));
+        assertThat(unchanged.path("changedCount").asInt()).isZero();
+        assertThat(unchanged.path("items").get(0).has("configurationChangeUnknown")).isFalse();
         jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_NAME='更新后的配置',BCOMP_TIME_NODE='PM' WHERE BCOMP_INDEX=1");
         jdbc.update("DELETE FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=3");
         var retry = retry(source).put("originDatabaseId", 3).put("destinationDatabaseId", 4);
@@ -362,14 +425,27 @@ class BatchApiTest {
     }
 
     @Test
-    void retryWithUnknownSourceContextRequiresExplicitCurrentConnections() throws Exception {
+    void retryOfPreUpgradeBatchRequiresExplicitConnectionsAndReportsUnknownConfigurationChanges() throws Exception {
         configurations(1);
-        var request = request("ALL");
-        var id = create(submission(request, preview(request))).path("batchId").asText();
+        String id = "legacy-batch";
+        // Generated by 8ab6318's joined configuration and field projection with the fixture above.
+        String legacyConfigurationHash = "79e966a72cee51f377856a41339e996f6c64f70181152322d37906521e998a9b";
         jdbc.update("""
-            UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4',
-              ORIGIN_DATABASE_ID=NULL,ORIGIN_DATABASE_NAME=NULL,DESTINATION_DATABASE_ID=NULL,DESTINATION_DATABASE_NAME=NULL
-            """);
+            INSERT INTO TSS_BCOMP_BATCH_NEW(BATCH_ID,REQUEST_ID,REQUEST_HASH,TASK_BUSI_DATE,VERIFY_BUSINESS_DATE,CREATED_AT,TOTAL_COUNT)
+            VALUES (?,'legacy-request',?,'20260922','20260921','20260922120000',1)
+            """, id, "a".repeat(64));
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_BATCH_ITEM_NEW(BATCH_ID,BCOMP_INDEX,CONFIGURATION_NAME,TIME_NODE,VERIFY_BUSINESS_DATE,CONFIGURATION_HASH)
+            VALUES (?,1,'配置1','EOD','20260921',?)
+            """, id, legacyConfigurationHash);
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,VERIFY_BUSINESS_DATE,TASK_STATE)
+            VALUES (1,'20260922',?,'EOD','20260921','4')
+            """, id);
+        var originalPair = preview(retry(id));
+        assertThat(originalPair.path("changedCount").asInt()).isZero();
+        assertThat(originalPair.path("items").get(0).path("configurationChanged").asBoolean()).isFalse();
+        assertThat(originalPair.path("items").get(0).path("configurationChangeUnknown").asBoolean()).isTrue();
         var retry = retry(id);
         retry.remove(List.of("originDatabaseId", "destinationDatabaseId"));
         previewError(retry, 400, "BATCH_CONNECTIONS_REQUIRED");
@@ -557,11 +633,12 @@ class BatchApiTest {
         jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_MAX_PARTITION_NUM=NULL");
         assertThat(preview(request("ALL")).path("readyCount").asInt()).isEqualTo(1);
     }
-    private void previewError(ObjectNode request, int expectedStatus, String code) throws Exception {
+    private String previewError(ObjectNode request, int expectedStatus, String code) throws Exception {
         var response = mvc.perform(post("/api/batches/preview").contentType(APPLICATION_JSON).content(request.toString()))
             .andExpect(status().is(expectedStatus)).andExpect(jsonPath("$.code").value(code))
             .andReturn().getResponse().getContentAsString();
         assertThat(response).doesNotContain("private-host", "secret", "jdbc:");
+        return response;
     }
 
     private void assertMissingBatchContext(String batchId) throws Exception {
