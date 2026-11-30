@@ -26,17 +26,17 @@ export type BatchTaskStatus = 'ALL' | 'WAITING' | 'RUNNING' | 'CONSISTENT' | 'DI
 export interface BatchRequest {
   scope: BatchScope; configurationIds?: number[]; excludedIds?: number[]; taskBusinessDate?: string;
   verifyBusinessDate?: string; timeNode?: string; sourceBatchId?: string; requestId?: string; previewFingerprint?: string;
-  originDatabaseId: number; destinationDatabaseId: number
+  originDatabaseId?: number; destinationDatabaseId?: number; useConfigurationDatabases?: boolean
 }
 export interface BatchPreviewItem {
   bcompIndex: number; configurationName: string; module: string | null; timeNode: string | null;
   verifyBusinessDate: string | null; ready: boolean; issueCode: string | null; issueMessage: string | null;
-  configurationChanged: boolean; configurationChangeUnknown?: boolean
+  configurationChanged: boolean; configurationChangeUnknown?: boolean; databaseContext?: TaskDatabaseContext | null
 }
 export interface BatchPreview {
   fingerprint: string; taskBusinessDate: string; verifyBusinessDate: string | null; totalCount: number;
   readyCount: number; blockedCount: number; changedCount: number; items: BatchPreviewItem[];
-  databaseContext: TaskDatabaseContext
+  databaseContext: TaskDatabaseContext | null
 }
 export interface BatchSummary {
   batchId: string; taskBusinessDate: string; verifyBusinessDate: string | null; createdAt: string; sourceBatchId: string | null;

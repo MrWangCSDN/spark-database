@@ -318,6 +318,6 @@ Axon NEW17 脚本保留 `BCOMP_NAME` 为固定配置标识（例如 `a`、`a_1`�
 
 ### 发起批次选择两侧数据库连接
 
-全部/所选批次发起页必须明确选择原侧、目标侧连接，可按编号/名称搜索，支持超过100条连接。选择仅对本次批次生效，不改配置默认值；任务保存连接ID/名称，执行和结果标签跟随任务快照，换连接必须重新预检。失败重发预填来源统一快照，旧未知记录需手选；等待/运行任务引用的实际连接不可编辑。
+全部/所选批次发起页只有超过两条连接时才要求选择原侧、目标侧，可按编号/名称搜索并支持超过100条连接。只有两条时隐藏选择框，沿用各核对配置原有方向（允许反向或同库）；一条连接也支持配置两侧都引用该连接，零条不能发起。选择仅对本次批次生效，不改配置默认值；任务保存连接ID/名称，执行和结果标签跟随任务快照，换连接必须重新预检。失败重发在不超过两条时沿用当前配置默认，超过两条时预填来源统一快照、旧未知记录需手选；等待/运行任务引用的实际连接不可编辑。
 
-已有库先执行一次 `sql/add_bcomp_task_database_context_new.sql`（Gauss/PG）或对应 `_gdb.sql`，保留旧任务NULL，不清历史；随后同步升级service、Spark及内嵌前端。新API需传 `originDatabaseId`/`destinationDatabaseId`。无新增环境变量，21参数不变，每日结果仍为同配置同日最后一次成功。构建、迁移与验收见 [升级说明](docs/migration/batch-database-selection.md)。
+已有库检查并补齐 `sql/add_bcomp_task_database_context_new.sql`（Gauss/PG）或对应 `_gdb.sql` 的任务四列，已执行过无需重复迁移；保留旧任务NULL，不清历史，随后同步升级service、Spark及内嵌前端。手动API传 `originDatabaseId`/`destinationDatabaseId`，自动模式传 `useConfigurationDatabases=true` 且省略两ID。本次免选择规则没有新增SQL或环境变量，21参数不变，每日结果仍为同配置同日最后一次成功。构建、迁移与验收见 [升级说明](docs/migration/batch-database-selection.md)。

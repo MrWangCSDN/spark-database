@@ -113,6 +113,192 @@ class BatchApiTest {
         assertThat(count("TSS_BCOMP_BATCH_NEW")).isEqualTo(1);
     }
 
+    @ParameterizedTest
+    @CsvSource({"ALL,GAUSSDB", "SELECTED,GDB"})
+    void automaticBatchUsesEachConfigurationDirectionAndReplaysWithoutDuplicates(String scope, MetadataDbType metadataType) throws Exception {
+        if (metadataType != MetadataDbType.GAUSSDB) setup(false, metadataType);
+        keepTwoConnections();
+        configurations(3);
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET ORIG_DATABASE_ID=2,DEST_DATABASE_ID=1 WHERE BCOMP_INDEX=2");
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET DEST_DATABASE_ID=1 WHERE BCOMP_INDEX=3");
+        var request = automatic(request(scope));
+        if (scope.equals("SELECTED")) request.putArray("configurationIds").add(3).add(1).add(2);
+        var preview = preview(request);
+        assertThat(preview.path("readyCount").asInt()).isEqualTo(3);
+        assertThat(preview.path("databaseContext").isNull()).isTrue();
+        assertDatabaseContext(preview.path("items").get(0), 1, "源库", 2, "目标库");
+        assertDatabaseContext(preview.path("items").get(1), 2, "目标库", 1, "源库");
+        assertDatabaseContext(preview.path("items").get(2), 1, "源库", 1, "源库");
+
+        var submission = submission(request, preview);
+        var batch = create(submission);
+        assertThat(batch.path("databaseContext").isNull()).isTrue();
+        assertThat(create(submission).path("batchId").asText()).isEqualTo(batch.path("batchId").asText());
+        assertThat(count("TSS_BCOMP_BATCH_NEW")).isEqualTo(1);
+        assertThat(jdbc.query("""
+            SELECT ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME
+            FROM TSS_BCOMP_TASK_NEW ORDER BY BCOMP_INDEX
+            """, (row, i) -> List.of(row.getLong(1), row.getString(2), row.getLong(3), row.getString(4))))
+            .containsExactly(List.of(1L, "源库", 2L, "目标库"), List.of(2L, "目标库", 1L, "源库"),
+                List.of(1L, "源库", 1L, "源库"));
+        var explicit = submission.deepCopy().put("useConfigurationDatabases", false)
+            .put("originDatabaseId", 1).put("destinationDatabaseId", 2);
+        mvc.perform(post("/api/batches").contentType(APPLICATION_JSON).content(explicit.toString()))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("BATCH_REQUEST_CONFLICT"));
+    }
+
+    @Test
+    void automaticFailedRetryUsesCurrentDefaultsAndPreservesSourceDatesAndTime() throws Exception {
+        keepTwoConnections();
+        configurations(2);
+        var sourceRequest = request("ALL").put("verifyBusinessDate", "20260921").put("timeNode", "AM");
+        var source = create(submission(sourceRequest, preview(sourceRequest))).path("batchId").asText();
+        jdbc.update("""
+            UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4',ORIGIN_DATABASE_ID=NULL,ORIGIN_DATABASE_NAME=NULL,
+              DESTINATION_DATABASE_ID=NULL,DESTINATION_DATABASE_NAME=NULL WHERE BCOMP_INDEX=1
+            """);
+        jdbc.update("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4' WHERE BCOMP_INDEX=2");
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET ORIG_DATABASE_ID=2,DEST_DATABASE_ID=1 WHERE BCOMP_INDEX=1");
+        jdbc.update("DELETE FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=2");
+        var request = automatic(retry(source));
+        var preview = preview(request);
+        assertThat(preview.path("databaseContext").isNull()).isTrue();
+        assertThat(preview.path("items").get(0).path("configurationChangeUnknown").asBoolean()).isTrue();
+        assertDatabaseContext(preview.path("items").get(0), 2, "目标库", 1, "源库");
+        assertThat(preview.path("items").get(1).path("issueCode").asText()).isEqualTo("CONFIGURATION_NOT_FOUND");
+        assertThat(preview.path("items").get(1).has("databaseContext")).isFalse();
+
+        request.putArray("excludedIds").add(2);
+        var batch = create(submission(request, preview(request)));
+        assertDatabaseContext(batch, 2, "目标库", 1, "源库");
+        assertThat(jdbc.queryForMap("SELECT * FROM TSS_BCOMP_TASK_NEW WHERE TASK_BATCH=?", batch.path("batchId").asText()))
+            .containsEntry("BCOMP_INDEX", 1L).containsEntry("TASK_BUSI_DATE", "20260922")
+            .containsEntry("VERIFY_BUSINESS_DATE", "20260921").containsEntry("BCOMP_TIME_NODE", "AM");
+    }
+
+    @Test
+    void automaticBatchAllowsOneConnectionForBothSidesButRejectsNoConnections() throws Exception {
+        configurations(1);
+        jdbc.update("DELETE FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID<>1");
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET DEST_DATABASE_ID=1");
+        var request = automatic(request("ALL"));
+        var preview = preview(request);
+        assertDatabaseContext(preview, 1, "源库", 1, "源库");
+        assertDatabaseContext(preview.path("items").get(0), 1, "源库", 1, "源库");
+        assertDatabaseContext(create(submission(request, preview)), 1, "源库", 1, "源库");
+
+        jdbc.update("DELETE FROM TSS_BCOMP_DATABASE_CONFIG_NEW");
+        previewError(request, 400, "BATCH_CONNECTIONS_REQUIRED");
+        assertThat(count("TSS_BCOMP_TASK_NEW")).isEqualTo(1);
+    }
+
+    @Test
+    void automaticModeRequiresAnExplicitFlagWithoutEitherConnectionId() throws Exception {
+        configurations(1);
+        jdbc.update("DELETE FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID=4");
+        var automatic = automatic(request("ALL"));
+        previewError(automatic, 400, "BATCH_CONNECTIONS_REQUIRED");
+        keepTwoConnections();
+        for (String side : List.of("originDatabaseId", "destinationDatabaseId")) {
+            previewError(automatic.deepCopy().put(side, 1), 400, "INVALID_BATCH_REQUEST");
+        }
+        var explicit = automatic.deepCopy();
+        explicit.remove("useConfigurationDatabases");
+        previewError(explicit, 400, "BATCH_CONNECTIONS_REQUIRED");
+        previewError(explicit.put("useConfigurationDatabases", false), 400, "BATCH_CONNECTIONS_REQUIRED");
+        assertDatabaseContext(preview(automatic.deepCopy().putNull("originDatabaseId").putNull("destinationDatabaseId")),
+            1, "源库", 2, "目标库");
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"-1", "1.5", "bad-id", "99"})
+    void automaticBatchCanExcludeAnInvalidDefaultReference(String invalidId) throws Exception {
+        keepTwoConnections();
+        configurations(2);
+        jdbc.execute("ALTER TABLE TSS_BCOMP_TABLE_SQL_NEW ALTER COLUMN DEST_DATABASE_ID VARCHAR(30)");
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET DEST_DATABASE_ID=? WHERE BCOMP_INDEX=2", invalidId);
+        var request = automatic(request("ALL"));
+        var preview = preview(request);
+        assertThat(preview.path("databaseContext").isNull()).isTrue();
+        assertThat(preview.path("readyCount").asInt()).isEqualTo(1);
+        assertThat(preview.path("blockedCount").asInt()).isEqualTo(1);
+        assertThat(preview.path("items").get(1).path("issueCode").asText())
+            .isEqualTo("99".equals(invalidId) ? "BATCH_DATABASE_NOT_FOUND" : "CONFIGURATION_INCOMPLETE");
+        assertThat(preview.path("items").get(1).has("databaseContext")).isFalse();
+        mvc.perform(post("/api/batches").contentType(APPLICATION_JSON).content(submission(request, preview).toString()))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("BATCH_NOT_READY"));
+        assertThat(count("TSS_BCOMP_TASK_NEW")).isZero();
+
+        request.putArray("excludedIds").add(2);
+        assertDatabaseContext(create(submission(request, preview(request))), 1, "源库", 2, "目标库");
+        assertThat(jdbc.queryForList("SELECT BCOMP_INDEX FROM TSS_BCOMP_TASK_NEW", Long.class)).containsExactly(1L);
+    }
+
+    @Test
+    void automaticBatchCanExcludeAnEndpointWithUnavailableCredentials() throws Exception {
+        keepTwoConnections();
+        configurations(2);
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET DEST_DATABASE_ID=1 WHERE BCOMP_INDEX=1");
+        jdbc.update("""
+            UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_ENCRYPTION='1',DATABASE_PASSWORD='private-ciphertext',
+              DATABASE_GENERATERKEY='private-key' WHERE DATABASE_ID=2
+            """);
+        var request = automatic(request("ALL"));
+        var preview = preview(request);
+        assertThat(preview.path("readyCount").asInt()).isEqualTo(1);
+        assertThat(preview.path("items").get(1).path("issueCode").asText()).isEqualTo("CONFIGURATION_INCOMPLETE");
+        assertThat(preview.toString()).doesNotContain("private-ciphertext", "private-key", "jdbc:");
+        request.putArray("excludedIds").add(2);
+        assertDatabaseContext(create(submission(request, preview(request))), 1, "源库", 1, "源库");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME) VALUES(3,'新增连接')",
+        "DELETE FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID=2",
+        "DELETE FROM TSS_BCOMP_DATABASE_CONFIG_NEW",
+        "UPDATE TSS_BCOMP_TABLE_SQL_NEW SET DEST_DATABASE_ID=2",
+        "UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_PASSWORD='changed-secret' WHERE DATABASE_ID=1"
+    })
+    void automaticCreationRequiresFreshPreviewAfterInventoryDefaultOrEndpointChanges(String change) throws Exception {
+        keepTwoConnections();
+        configurations(1);
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET DEST_DATABASE_ID=1");
+        var request = automatic(request("ALL"));
+        var submission = submission(request, preview(request));
+        jdbc.update(change);
+        stale(submission);
+        assertThat(count("TSS_BCOMP_TASK_NEW")).isZero();
+        assertThat(count("TSS_BCOMP_BATCH_NEW")).isZero();
+    }
+
+    @Test
+    void explicitRetryIgnoresUnselectedConfigurationDefaults() throws Exception {
+        keepTwoConnections();
+        configurations(1);
+        var request = request("ALL");
+        var originalPreview = preview(request);
+        assertDatabaseContext(originalPreview.path("items").get(0), 1, "源库", 2, "目标库");
+        var submission = submission(request, originalPreview);
+        // Generated by the same request and metadata fixture at 8f117d1.
+        assertThat(submission.path("previewFingerprint").asText())
+            .isEqualTo("d885d1aded7cd72462ae7291ac3937dee971ceb5793a5269271e0e00d3e12597");
+        var source = create(submission).path("batchId").asText();
+        assertThat(jdbc.queryForObject("SELECT REQUEST_HASH FROM TSS_BCOMP_BATCH_NEW", String.class))
+            .isEqualTo("3c193c68e56d74d8c06016d3644e841bb9e160ead32735a313d741f83518ac18");
+        assertThat(jdbc.queryForObject("SELECT CONFIGURATION_HASH FROM TSS_BCOMP_BATCH_ITEM_NEW", String.class))
+            .isEqualTo("c0003f3f59cd18b170be06f3baba6f7695978dba713a369a1e34d873e4a13964");
+        jdbc.update("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4'");
+        assertThat(preview(automatic(retry(source))).path("changedCount").asInt()).isZero();
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET ORIG_DATABASE_ID=88,DEST_DATABASE_ID=NULL");
+
+        var preview = preview(retry(source));
+        assertThat(preview.path("changedCount").asInt()).isZero();
+        assertThat(preview.path("items").get(0).has("configurationChangeUnknown")).isFalse();
+        assertThat(create(submission.deepCopy().put("useConfigurationDatabases", false)).path("batchId").asText()).isEqualTo(source);
+    }
+
     @Test
     void connectionIdsRejectInvalidJsonNumbersAndCoercion() throws Exception {
         configurations(1);
@@ -658,6 +844,13 @@ class BatchApiTest {
 
     private ObjectNode request(String scope) { return withConnections(scope).put("taskBusinessDate", "20260922"); }
     private ObjectNode retry(String source) { return withConnections("FAILED").put("sourceBatchId", source); }
+    private ObjectNode automatic(ObjectNode request) {
+        request.remove(List.of("originDatabaseId", "destinationDatabaseId"));
+        return request.put("useConfigurationDatabases", true);
+    }
+    private void keepTwoConnections() {
+        jdbc.update("DELETE FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID>2");
+    }
     private ObjectNode withConnections(String scope) {
         return mapper.createObjectNode().put("scope", scope).put("originDatabaseId", 1).put("destinationDatabaseId", 2);
     }
@@ -666,11 +859,11 @@ class BatchApiTest {
     }
     private JsonNode preview(ObjectNode request) throws Exception {
         return mapper.readTree(mvc.perform(post("/api/batches/preview").contentType(APPLICATION_JSON).content(request.toString()))
-            .andExpect(status().isOk()).andReturn().getResponse().getContentAsString());
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
     }
     private JsonNode create(ObjectNode request) throws Exception {
         return mapper.readTree(mvc.perform(post("/api/batches").contentType(APPLICATION_JSON).content(request.toString()))
-            .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString());
+            .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray());
     }
     private int count(String table) { return jdbc.queryForObject("SELECT COUNT(*) FROM " + table, Integer.class); }
     private void configurations(int count) { for (int i=1;i<=count;i++) configuration(i); }

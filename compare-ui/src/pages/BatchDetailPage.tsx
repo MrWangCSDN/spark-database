@@ -40,7 +40,7 @@ export function BatchDetailPage() {
     {stop.isError && <p className="form-error" role="alert">停止失败：{stop.error.message}</p>}
     {summary.isLoading && <ContentState state="loading" title="正在加载批次" />}{summary.isError && <ContentState state="error" title="批次加载失败" description={summary.error.message} action={<button className="button ghost small" onClick={refresh}>重新加载</button>} />}
     {batch && <><div className="facts"><div><span>任务业务日期</span><strong>{batch.taskBusinessDate}</strong></div><div><span>核验业务日期</span><strong>{batch.verifyBusinessDate || '按任务配置'}</strong></div><div><span>创建时间</span><strong>{formatTime(batch.createdAt)}</strong></div><div><span>来源批次</span><strong>{batch.sourceBatchId ? <Link className="row-link" to={`/batches/${encodeURIComponent(batch.sourceBatchId)}`}>{batch.sourceBatchId}</Link> : '首次发起'}</strong></div></div>
-      <p className="database-direction">{batch.databaseContext ? databaseConnectionDirection(batch.databaseContext) : '历史连接未完整记录'}</p>
+      <p className="database-direction">{batch.databaseContext ? databaseConnectionDirection(batch.databaseContext) : '未提供统一连接，请查看各任务连接记录'}</p>
       <section className="batch-completion" aria-label="批次进度"><BatchProgress batch={batch} /><p>进度按已结束的任务数统计；有差异表示已完成比对，执行失败需要排查后重新发起。</p></section>
       <div className="batch-filters" role="group" aria-label="任务状态筛选">{filters.map(filter => <button key={filter.value} type="button" aria-pressed={status === filter.value} onClick={() => setParams(filter.value === 'ALL' ? {} : { status: filter.value })}>{filter.label}<strong>{batch[filter.count]}</strong></button>)}</div>
     </>}

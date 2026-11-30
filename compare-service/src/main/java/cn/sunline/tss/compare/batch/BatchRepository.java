@@ -6,6 +6,7 @@ import cn.sunline.tss.compare.metadata.MetadataDbType;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
 import cn.sunline.tss.compare.task.TaskDatabaseContext;
 import cn.sunline.tss.compare.task.TaskSummary;
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -22,6 +23,11 @@ import java.util.stream.Collectors;
 
 @Repository
 public class BatchRepository {
+    private static final String DATABASE_SELECT = """
+        SELECT DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,
+          DATABASE_ENCRYPTION,DATABASE_GENERATERKEY
+        FROM TSS_BCOMP_DATABASE_CONFIG_NEW
+        """;
     private static final String ITEM_JOIN = """
          FROM TSS_BCOMP_BATCH_NEW b
          JOIN TSS_BCOMP_BATCH_ITEM_NEW i ON i.BATCH_ID=b.BATCH_ID
@@ -78,7 +84,7 @@ public class BatchRepository {
     Map<Long, Configuration> configurations(List<Long> ids) {
         String placeholders = placeholders(ids.size());
         List<Map<String, String>> basics = jdbc.query("""
-            SELECT c.*,s.ORIG_SQL,s.DEST_SQL
+            SELECT c.*,s.ORIG_SQL,s.DEST_SQL,s.ORIG_DATABASE_ID,s.DEST_DATABASE_ID
             FROM TSS_BCOMP_CONF_NEW c
             LEFT JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=c.BCOMP_INDEX
             WHERE c.BCOMP_TYPE='2' AND c.BCOMP_INDEX IN (
@@ -91,23 +97,29 @@ public class BatchRepository {
         var result = new HashMap<Long, Configuration>();
         for (var row : basics) {
             long id = Long.parseLong(row.get("BCOMP_INDEX"));
-            result.put(id, new Configuration(row, fields.getOrDefault(id, List.of())));
+            var defaults = new ConnectionDefaults(row.remove("ORIG_DATABASE_ID"), row.remove("DEST_DATABASE_ID"));
+            result.put(id, new Configuration(row, fields.getOrDefault(id, List.of()), defaults));
         }
         return result;
     }
 
     Map<Long, DatabaseEndpoint> databases(long originId, long destinationId) {
-        var endpoints = new HashMap<Long, DatabaseEndpoint>();
-        jdbc.query("""
-            SELECT DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,
-              DATABASE_ENCRYPTION,DATABASE_GENERATERKEY
-            FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID IN (?,?)
-            """, rs -> {
-                long id = rs.getLong(1);
-                var database = new Database(rs.getString(3), rs.getString(4), rs.getString(5),
-                    rs.getString(6), rs.getString(7), rs.getString(8));
-                endpoints.put(id, new DatabaseEndpoint(id, rs.getString(2), database));
-            }, originId, destinationId);
+        return readDatabases(DATABASE_SELECT + " WHERE DATABASE_ID IN (?,?)", originId, destinationId);
+    }
+
+    Map<Long, DatabaseEndpoint> databaseInventory(int limit) {
+        var page = dialect.limit(DATABASE_SELECT + " ORDER BY DATABASE_ID", limit);
+        return readDatabases(page.sql(), page.parameters().toArray());
+    }
+
+    private Map<Long, DatabaseEndpoint> readDatabases(String sql, Object... parameters) {
+        var endpoints = new TreeMap<Long, DatabaseEndpoint>();
+        jdbc.query(sql, rs -> {
+            long id = rs.getLong(1);
+            var database = new Database(rs.getString(3), rs.getString(4), rs.getString(5),
+                rs.getString(6), rs.getString(7), rs.getString(8));
+            endpoints.put(id, new DatabaseEndpoint(id, rs.getString(2), database));
+        }, parameters);
         return endpoints;
     }
 
@@ -235,9 +247,12 @@ public class BatchRepository {
         return new TaskDatabaseContext(originId, originName, destinationId, destinationName);
     }
 
-    record Configuration(Map<String, String> values, List<Map<String, String>> fields) {
+    // The configuration hash includes the resolved endpoints separately from this projection.
+    record Configuration(Map<String, String> values, List<Map<String, String>> fields,
+                         @JsonIgnore ConnectionDefaults connectionDefaults) {
         String value(String key) { return values.get(key); }
     }
+    record ConnectionDefaults(String originId, String destinationId) {}
     record DatabaseEndpoint(long id, String name, Database connection) {}
     record SourceItem(long index, String name, String module, String timeNode, String verifyDate,
                       String configurationHash, boolean hasConnectionSnapshot) {}

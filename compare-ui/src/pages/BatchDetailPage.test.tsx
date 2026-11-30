@@ -16,10 +16,10 @@ test('shows the recorded connection direction on the batch', async () => {
   expect(await screen.findByText(/原侧 #3 SIT → 目标侧 #4 UAT/)).toBeVisible()
 })
 
-test('identifies a batch whose historical connection summary is unknown', async () => {
+test('directs readers to task records when the batch has no common connection direction', async () => {
   server.use(http.get('/api/batches/:batchId', () => HttpResponse.json({ ...batch, databaseContext: null })))
   renderDetail()
-  expect(await screen.findByText('历史连接未完整记录')).toBeVisible()
+  expect(await screen.findByText('未提供统一连接，请查看各任务连接记录')).toBeVisible()
 })
 
 test('uses ended-task progress and separates differences from failed execution with status filters', async () => {

@@ -11,8 +11,9 @@ const task = {
 const batchDatabaseContext = { originDatabaseId: 3, originDatabaseName: 'SIT', destinationDatabaseId: 4, destinationDatabaseName: 'UAT' }
 const batchDatabasePage = { items: [
   { databaseId: 3, databaseName: 'SIT', url: 'jdbc:postgresql://sit.fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true },
-  { databaseId: 4, databaseName: 'UAT', url: 'jdbc:postgresql://uat.fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true }
-], page: 0, size: 100, total: 2 }
+  { databaseId: 4, databaseName: 'UAT', url: 'jdbc:postgresql://uat.fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true },
+  { databaseId: 5, databaseName: 'DEV', url: 'jdbc:postgresql://dev.fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true }
+], page: 0, size: 100, total: 3 }
 
 async function chooseBatchConnection(page: Page, side: '原侧' | '目标侧', keyword: string, option: string) {
   const picker = page.getByRole('combobox', { name: `${side}数据库连接` })
@@ -292,7 +293,44 @@ test('tests and saves a database connection, then retries cache refresh', async 
 })
 
 
-test('previews all configurations, excludes a blocked item, creates a batch and opens the task', async ({ page }) => {
+test('uses configuration directions and creates a batch without connection selectors when there are two connections', async ({ page }, testInfo) => {
+  const requests: BatchRequest[] = []
+  const batchId = '20260922-002'
+  const summary = { batchId, taskBusinessDate: '20260922', verifyBusinessDate: '20260922', createdAt: '20260922120000', sourceBatchId: null, totalCount: 2, waitingCount: 2, runningCount: 0, consistentCount: 0, differenceCount: 0, failedCount: 0, cancelledCount: 0, otherCount: 0, endedCount: 0, databaseContext: null }
+  const ready = { bcompIndex: 8, configurationName: '客户余额核对', module: 'CORE', timeNode: 'D', verifyBusinessDate: '20260922', ready: true, issueCode: null, issueMessage: null, configurationChanged: false, databaseContext: batchDatabaseContext }
+  const reverse = { originDatabaseId: 4, originDatabaseName: 'UAT', destinationDatabaseId: 3, destinationDatabaseName: 'SIT' }
+  const items = [ready, { ...ready, bcompIndex: 9, configurationName: '反向核对', databaseContext: reverse }]
+  await page.route(/^http:\/\/127\.0\.0\.1:4173\/api\//, async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/api/databases') return route.fulfill({ json: { ...batchDatabasePage, items: batchDatabasePage.items.slice(0, 2), total: 2 } })
+    if (path === '/api/batches/preview') {
+      requests.push(route.request().postDataJSON())
+      return route.fulfill({ json: { fingerprint: 'preview-auto', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', totalCount: 2, readyCount: 2, blockedCount: 0, changedCount: 0, items, databaseContext: null } })
+    }
+    if (path === '/api/batches' && route.request().method() === 'POST') {
+      requests.push(route.request().postDataJSON())
+      return route.fulfill({ status: 201, json: summary })
+    }
+    if (path === `/api/batches/${batchId}`) return route.fulfill({ json: summary })
+    if (path === `/api/batches/${batchId}/tasks`) return route.fulfill({ json: { items: [task, { ...task, bcompIndex: 9, configurationName: '反向核对' }], page: 0, size: 20, total: 2 } })
+    return route.fulfill({ status: 404, json: { code: 'NOT_FOUND', message: 'not found', traceId: 'e2e' } })
+  })
+  await page.goto('/batches/new')
+  await page.getByLabel('任务业务日期').fill('20260922')
+  await expect(page.getByText(/沿用各核对配置原有的两侧连接/)).toBeVisible()
+  await expect(page.getByRole('combobox', { name: /原侧数据库连接|目标侧数据库连接/ })).toHaveCount(0)
+  await page.getByRole('button', { name: '预检配置' }).click()
+  await expect(page.getByRole('row', { name: /客户余额核对/ })).toContainText('原侧 #3 SIT → 目标侧 #4 UAT')
+  await expect(page.getByRole('row', { name: /反向核对/ })).toContainText('原侧 #4 UAT → 目标侧 #3 SIT')
+  await page.getByRole('button', { name: '确认发起' }).click()
+  await expect(page).toHaveURL(`/batches/${batchId}`)
+  await expect(page.getByText('未提供统一连接，请查看各任务连接记录')).toBeVisible()
+  expect(requests[0]).toEqual({ scope: 'ALL', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', useConfigurationDatabases: true })
+  expect(requests[1]).toEqual({ ...requests[0], requestId: expect.any(String), previewFingerprint: 'preview-auto' })
+  await testInfo.attach('automatic-batch-requests', { body: JSON.stringify(requests), contentType: 'application/json' })
+})
+
+test('previews all configurations, excludes a blocked item, creates a batch and opens the task', async ({ page }, testInfo) => {
   const requests: Record<string, unknown>[] = []
   const switchedContext = { ...batchDatabaseContext, destinationDatabaseId: 3, destinationDatabaseName: 'SIT' }
   const summary = { batchId: '20260922-001', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', createdAt: '20260922120000', sourceBatchId: null, totalCount: 1, waitingCount: 1, runningCount: 0, consistentCount: 0, differenceCount: 0, failedCount: 0, cancelledCount: 0, otherCount: 0, endedCount: 0, databaseContext: switchedContext }
@@ -340,6 +378,8 @@ test('previews all configurations, excludes a blocked item, creates a batch and 
   expect(requests[2]).toMatchObject({ ...requests[1], destinationDatabaseId: 3 })
   expect(requests[3]).toMatchObject({ ...requests[2], previewFingerprint: 'preview-2' })
   expect(requests[3].requestId).toBeTruthy()
+  expect(requests.every(body => !('useConfigurationDatabases' in body))).toBe(true)
+  await testInfo.attach('manual-batch-requests', { body: JSON.stringify(requests), contentType: 'application/json' })
   await expect(page.getByRole('link', { name: '查看任务' })).toHaveAttribute('href', '/tasks/8/20260920/1/D?batchId=20260922-001')
 })
 
