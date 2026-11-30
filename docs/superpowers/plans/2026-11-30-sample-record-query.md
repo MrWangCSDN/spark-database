@@ -29,7 +29,7 @@
 
 ### Task 1: Schema and delivery (root)
 - [x] Add additive two-column migrations/new+gdb full schemas; preservation/schema behavior tests owned backend.
-- [ ] After delegated work, fresh review; fix material findings with regression; docsvault sync; sourceZIP and main normalpush verifyingSHA. No actual intranetdeploy.
+- [x] Complete independent review and regression fixes, sync canonical vault, and audit source ZIP against git source/UI/CRC/SHA with curated offline dependency. Final delivery regenerates the archive at this bookkeeping commit and confirms normal main push/remote SHA. No actual intranetdeploy.
 
 ### Task 2: Spark immutable query context and sample keys
 **Files:** compare-spark only. No service/sql/rootpom edits.
