@@ -51,4 +51,4 @@
 **Files:** migration guide/README, this plan, canonical design three docs/overview/index/log; source archive under target.
 - [x] Inspect combined changes, one fresh final review; fix material findings with regression evidence. Service/UI full suites each once after final changes; unchanged Spark suite need not repeat without concern.
 - [x] Update guide: conditional selection, same four-column migration only when not already applied; no new config. Record evidence in canonical vault and non-force push.
-- [ ] Commit, normal push to main after ancestor check, fresh UI source ZIP including deployment steps; verify source bytes/HEAD/UI/CRC/SHA and absence of runtime credentials, deliver link.
+- [x] Commit, verify source ZIP against HEAD/UI/CRC/SHA with no runtime credentials, and integrate through a normal main push after ancestor check. Final delivery regenerates the audited archive at this final bookkeeping commit and confirms remote SHA before returning the link.
