@@ -56,6 +56,9 @@ public final class MetadataLifecycleDriver implements Driver {
                             if(scenario.stateBeforePublication!=null)try(var c=DriverManager.getConnection(actual,"sa","");var s=c.createStatement()) {
                                 s.executeUpdate("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='"+scenario.stateBeforePublication+"'");
                             }
+                            if(scenario.editBeforePublication!=null)try(var c=DriverManager.getConnection(actual,"sa","");var s=c.createStatement()) {
+                                s.executeUpdate(scenario.editBeforePublication);
+                            }
                         }
                         if(metadata&&normalized.startsWith("INSERT INTO TSS_BCOMP_RESULT_NEW")&&scenario.publicationFailure!=null)throw scenario.publicationFailure;
                         if(metadata&&normalized.startsWith("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4'"))scenario.failureWrittenBeforeSparkClose=SparkSession.getDefaultSession().isDefined()&&!SparkSession.getDefaultSession().get().sparkContext().isStopped();
@@ -92,6 +95,7 @@ public final class MetadataLifecycleDriver implements Driver {
         final AtomicInteger sourceCounts=new AtomicInteger(),distributedReads=new AtomicInteger(),publications=new AtomicInteger();
         volatile SQLException publicationFailure,commitFailure,strategyFailure,strategyOpenFailure,strategyCloseFailure;
         volatile String stateBeforePublication;
+        volatile String editBeforePublication;
         volatile Boolean failureWrittenBeforeSparkClose;
         void checkClosed(String stage,String... roles) {
             for(var connection:connections) if(Arrays.asList(roles).contains(connection.role)&&!connection.closed) violations.add(stage+":"+connection.role);

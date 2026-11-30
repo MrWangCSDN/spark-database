@@ -11,26 +11,43 @@ final class DailyResultPublisher {
         TaskDatabaseContextException(String reason) {super("TASK_DATABASE_CONTEXT_INVALID: "+reason);}
     }
     record Context(String code,String module,String reviserName,String reviserUsername,Long originId,String originName,Long destinationId,String destinationName,
-                   String sourceTableName,String configurationDisplayName,String configurationScope) {
+                   String sourceTableName,String configurationDisplayName,String configurationScope,String queryContextJson) {
+        Context(String code,String module,String reviserName,String reviserUsername,Long originId,String originName,Long destinationId,String destinationName,
+                String sourceTableName,String configurationDisplayName,String configurationScope) {
+            this(code,module,reviserName,reviserUsername,originId,originName,destinationId,destinationName,
+                sourceTableName,configurationDisplayName,configurationScope,null);
+        }
         Context(String code,String module,String reviserName,String reviserUsername,Long originId,String originName,Long destinationId,String destinationName) {
             this(code,module,reviserName,reviserUsername,originId,originName,destinationId,destinationName,code,code,null);
         }
         Context(String name,String module,Long originId,String originName,Long destinationId,String destinationName) {
             this(name,module,null,null,originId,originName,destinationId,destinationName);
         }
+        Context withQueryContext(String queryContextJson) {
+            return new Context(code,module,reviserName,reviserUsername,originId,originName,destinationId,destinationName,
+                sourceTableName,configurationDisplayName,configurationScope,queryContextJson);
+        }
     }
+    record RunConfiguration(Context context,String recordQueryConfig) {}
+
     static Context context(Connection connection,long index) throws SQLException {
-        try(var ps=connection.prepareStatement("SELECT c.BCOMP_NAME,c.BCOMP_MODULE,c.REVISER_NAME,c.REVISER_USERNAME,s.ORIG_DATABASE_ID,o.DATABASE_NAME,s.DEST_DATABASE_ID,d.DATABASE_NAME,COALESCE(c.SOURCE_TABLE_NAME,c.BCOMP_NAME),COALESCE(c.CONFIGURATION_NAME,c.BCOMP_NAME),c.CONFIGURATION_SCOPE FROM TSS_BCOMP_CONF_NEW c JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=c.BCOMP_INDEX LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW o ON o.DATABASE_ID=s.ORIG_DATABASE_ID LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW d ON d.DATABASE_ID=s.DEST_DATABASE_ID WHERE c.BCOMP_INDEX=?")) {
+        return configuration(connection,index).context();
+    }
+
+    private static RunConfiguration configuration(Connection connection,long index) throws SQLException {
+        try(var ps=connection.prepareStatement("SELECT c.BCOMP_NAME,c.BCOMP_MODULE,c.REVISER_NAME,c.REVISER_USERNAME,s.ORIG_DATABASE_ID,o.DATABASE_NAME,s.DEST_DATABASE_ID,d.DATABASE_NAME,COALESCE(c.SOURCE_TABLE_NAME,c.BCOMP_NAME),COALESCE(c.CONFIGURATION_NAME,c.BCOMP_NAME),c.CONFIGURATION_SCOPE,s.RECORD_QUERY_CONFIG FROM TSS_BCOMP_CONF_NEW c JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=c.BCOMP_INDEX LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW o ON o.DATABASE_ID=s.ORIG_DATABASE_ID LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW d ON d.DATABASE_ID=s.DEST_DATABASE_ID WHERE c.BCOMP_INDEX=?")) {
             ps.setLong(1,index);
             try(var rs=ps.executeQuery()) {
                 if(!rs.next()) throw new SQLException("任务结果配置不存在");
-                return new Context(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getObject(5,Long.class),rs.getString(6),rs.getObject(7,Long.class),rs.getString(8),rs.getString(9),rs.getString(10),rs.getString(11));
+                Context context=new Context(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getObject(5,Long.class),rs.getString(6),rs.getObject(7,Long.class),rs.getString(8),rs.getString(9),rs.getString(10),rs.getString(11));
+                return new RunConfiguration(context,rs.getString(12));
             }
         }
     }
-    static Context context(Connection connection,String[] args) throws SQLException {
+    static RunConfiguration runConfiguration(Connection connection,String[] args) throws SQLException {
         long index=Long.parseLong(args[6]);
-        Context configured=context(connection,index);
+        RunConfiguration configuration=configuration(connection,index);
+        Context configured=configuration.context();
         try(var ps=connection.prepareStatement("SELECT ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME FROM TSS_BCOMP_TASK_NEW WHERE BCOMP_INDEX=? AND TASK_BUSI_DATE=? AND TASK_BATCH=? AND BCOMP_TIME_NODE=?")) {
             ps.setLong(1,index);ps.setString(2,args[7]);ps.setString(3,args[8]);ps.setString(4,args[9]);
             try(var rs=ps.executeQuery()) {
@@ -38,12 +55,13 @@ final class DailyResultPublisher {
                 Long origin=rs.getObject(1,Long.class),destination=rs.getObject(3,Long.class);
                 String originName=rs.getString(2),destinationName=rs.getString(4);
                 if(rs.next())throw new TaskDatabaseContextException("任务连接记录不唯一");
-                if(origin==null && destination==null)return configured;
+                if(origin==null && destination==null)return configuration;
                 if(origin==null || destination==null || origin<=0 || destination<=0)
                     throw new TaskDatabaseContextException("任务两侧连接快照不完整");
-                return new Context(configured.code(),configured.module(),configured.reviserName(),configured.reviserUsername(),
+                Context taskContext=new Context(configured.code(),configured.module(),configured.reviserName(),configured.reviserUsername(),
                     origin,originName,destination,destinationName,configured.sourceTableName(),
                     configured.configurationDisplayName(),configured.configurationScope());
+                return new RunConfiguration(taskContext,configuration.recordQueryConfig());
             }
         }
     }
@@ -107,13 +125,14 @@ final class DailyResultPublisher {
             for(String table:new String[]{"TSS_BCOMP_DTL_NEW","TSS_BCOMP_FIELD_DIFF_NEW","TSS_BCOMP_FIELD_COUNT_NEW","TSS_BCOMP_RESULT_NEW"}) {
                 try(var ps=c.prepareStatement("DELETE FROM "+table+" WHERE BCOMP_INDEX=? AND RESULT_DATE=?")) { ps.setLong(1,index);ps.setString(2,date);ps.execute(); }
             }
-            try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,CONFIGURATION_MODULE,SOURCE_TABLE_NAME,CONFIGURATION_DISPLAY_NAME,CONFIGURATION_SCOPE,REVISER_NAME,REVISER_USERNAME,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,DETAILS_EXPIRED,FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'0',1,?)")) {
+            try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,CONFIGURATION_MODULE,SOURCE_TABLE_NAME,CONFIGURATION_DISPLAY_NAME,CONFIGURATION_SCOPE,REVISER_NAME,REVISER_USERNAME,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,DETAILS_EXPIRED,FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,QUERY_CONTEXT_JSON) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'0',1,?,?)")) {
                 int i=1;ps.setLong(i++,index);ps.setString(i++,date);ps.setString(i++,runId);ps.setString(i++,args[7]);ps.setString(i++,args[8]);ps.setString(i++,args[9]);ps.setString(i++,context.code());ps.setString(i++,context.module());
                 ps.setString(i++,context.sourceTableName());ps.setString(i++,context.configurationDisplayName());ps.setString(i++,context.configurationScope());
                 ps.setString(i++,context.reviserName());ps.setString(i++,context.reviserUsername());
                 ps.setObject(i++,context.originId());ps.setString(i++,context.originName());ps.setObject(i++,context.destinationId());ps.setString(i++,context.destinationName());
                 ps.setLong(i++,result.originCount());ps.setLong(i++,result.destinationCount());ps.setLong(i++,result.matched);ps.setLong(i++,result.onlyOrigin);ps.setLong(i++,result.onlyDestination);ps.setLong(i++,result.different);
-                ps.setInt(i++,detailLimit);ps.setLong(i++,originSaved);ps.setLong(i++,destinationSaved);ps.setLong(i++,differentSaved);ps.setString(i++,now);ps.setInt(i,fieldCounts.size());ps.executeUpdate();
+                ps.setInt(i++,detailLimit);ps.setLong(i++,originSaved);ps.setLong(i++,destinationSaved);ps.setLong(i++,differentSaved);ps.setString(i++,now);ps.setInt(i++,fieldCounts.size());
+                ps.setString(i,context.queryContextJson());ps.executeUpdate();
             }
             try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_FIELD_COUNT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,FIELD_NAME,DIFFERENT_COUNT) VALUES(?,?,?,?,?)")) {
                 for(var field:fieldCounts.entrySet()) {

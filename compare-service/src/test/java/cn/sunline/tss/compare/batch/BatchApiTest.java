@@ -894,7 +894,7 @@ class BatchApiTest {
     private void configurations(int count) { for (int i=1;i<=count;i++) configuration(i); }
     private void configuration(int id) {
         jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE,BCOMP_DATE_MODE,BCOMP_TIME_NODE,BCOMP_STATE,BCOMP_PARTITION_NUM) VALUES(?,?,'2','2','EOD','1',4)", id, "配置"+id);
-        jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW VALUES(?,1,2,'SELECT id FROM source','SELECT id FROM dest')", id);
+        jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL) VALUES(?,1,2,'SELECT id FROM source','SELECT id FROM dest')", id);
         jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_PARTITION_FLAG,FIELD_IGNORE_FLAG) VALUES(?,'id','1',1,1,'1','0','0')", id);
     }
 }

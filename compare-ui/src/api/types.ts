@@ -9,7 +9,13 @@ export interface TaskSummary {
 export interface DifferenceSummary { businessKey: string; oldContent: string; newContent: string; lineResult: string; reason: string }
 export interface DashboardSummary { serviceStatus: string; runningCount: number; todayCompletedCount: number; todayDifferenceCount: number; updatedAt: string; recentTasks: TaskSummary[] }
 export interface BasicConfiguration { sourceTableName?: string | null; configurationName?: string | null; configurationScope?: string | null; bcompIndex: number; name: string; module: string; memo: string; range: string; timeNode: string; state: string; partitionNum: number | null; maxPartitionNum?: number | null; dateMode: string | null }
-export interface TableSqlConfiguration { origDatabaseId: number; destDatabaseId: number; origSql: string; destSql: string }
+export type RecordQuerySide = 'origin' | 'destination'
+export interface RecordQueryLookup { table: string; keys: Record<string, string> }
+export type RecordQueryConfiguration = Partial<Record<RecordQuerySide, RecordQueryLookup>>
+export interface TableSqlConfiguration {
+  origDatabaseId: number; destDatabaseId: number; origSql: string; destSql: string;
+  recordQuery?: RecordQueryConfiguration | null
+}
 export interface FieldRule { name: string; type: string; memo: string; oldIndex: number; newIndex: number; indexFlag: string; enumFlag: string; enumIndex: number | null; partitionFlag: string; ignoreValue: string | null; ignoreFlag: string }
 export interface ConfigurationDetail { basic: BasicConfiguration; tableSql: TableSqlConfiguration; fields: FieldRule[] }
 export interface ConfigurationSaveResult { configuration: ConfigurationDetail; saved: boolean; cacheRefreshed: boolean; warning?: string | null }
@@ -64,8 +70,37 @@ export interface DailyResults {
   connections: Array<TaskDatabaseContext & { objectCount: number }>
 }
 export interface DailySamples {
-  summary: DailyResult; items: Array<{ businessKey: string; detail: { fields: Array<{ name: string; label?: string | null; originValue: string | null; destinationValue: string | null }>; truncated: boolean } }>;
+  summary: DailyResult; items: DailySample[];
   page: number; size: number; total: number
+}
+export interface SampleKeyField { name: string; label?: string | null }
+export interface SampleKey extends SampleKeyField {
+  value: string | null; originRawValue: string | null; destinationRawValue: string | null
+}
+export interface DailySample {
+  businessKey: string; sampleNo?: number | null;
+  detail: {
+    keys?: SampleKey[] | null; rawKeysAvailable?: boolean | null; truncated: boolean;
+    fields: Array<{ name: string; label?: string | null; originValue: string | null; destinationValue: string | null }>
+  }
+}
+export type SampleDifferenceType = '2' | '3' | '4'
+export interface SampleQueryContext {
+  available: boolean; unavailableReason?: string | null; keys: SampleKeyField[];
+  originSql?: string | null; destinationSql?: string | null
+}
+export interface RecordQueryRequest {
+  version: string; type: SampleDifferenceType; sampleNo: number; allFields: boolean
+}
+export interface RecordQueryParameter { type: string; value: string | null }
+export interface RecordQuerySideResult {
+  side: RecordQuerySide; databaseId: number | null; databaseName: string | null;
+  sql: string | null; parameters: RecordQueryParameter[]; columns: Array<{ name: string; type: string }>;
+  rows: Array<Array<string | null>>; hasMore: boolean; truncated: boolean;
+  errorCode?: string | null; errorMessage?: string | null
+}
+export interface RecordQueryResult {
+  queriedAt: string; allFields: boolean; sides: RecordQuerySideResult[]
 }
 export interface FieldPattern {
   patternId: string; fields: string[]; differentCount: number; sampleCount: number; collapsedPatternCount: number

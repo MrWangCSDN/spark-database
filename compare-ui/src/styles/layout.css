@@ -128,6 +128,78 @@ td strong { display: block; }.row-link { color: var(--accent); font-weight: 750;
 .sample-value-pair .sample-origin-value { color: var(--text-strong); }
 .sample-value-pair .sample-destination-value { color: var(--accent); font-weight: 700; }
 .sample-compare-arrow { color: var(--muted); font-weight: 500; }
+.sample-key-list { display: grid; gap: 5px; margin: 0; }
+.sample-key-list > div { display: grid; grid-template-columns: minmax(68px, 2fr) minmax(60px, 3fr); gap: 8px; align-items: baseline; }
+.sample-key-list dt { font-weight: 650; }
+.sample-key-list dt small { margin-top: 0; }
+.sample-key-list dd { margin: 0; white-space: pre-wrap; }
+.daily-sample-grid .sample-query-action { position: sticky; right: 0; min-width: 100px; width: 100px; padding-inline: 8px; background: var(--surface); text-align: center; box-shadow: -1px 0 var(--line); z-index: 2; }
+.daily-sample-grid th.sample-query-action { background: var(--surface-2); z-index: 3; }
+.sample-query-action .button { white-space: nowrap; }
+
+.snapshot-sql { margin: 12px 0; }
+.snapshot-sql h2 { margin-bottom: 6px; font-size: 13px; }
+.snapshot-sql-sides { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: start; }
+.snapshot-sql-status { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; }
+.snapshot-sql-status[role='alert'] { color: var(--danger); }
+.sql-readonly { min-width: 0; padding: 7px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); }
+.sql-readonly-toolbar, .sql-readonly-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.sql-readonly-toolbar { font-size: 12px; }
+.sql-readonly-toolbar > strong { margin-right: auto; overflow-wrap: anywhere; }
+.sql-copy-status { color: var(--muted-strong); font-size: 11px; }
+.sql-source { max-height: 260px; overflow: auto; margin: 8px 0 0; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface-2); white-space: pre; line-height: 1.55; }
+.sql-clipboard-selection { position: fixed; inset: 0 auto auto 0; opacity: 0; width: 1px; height: 1px; pointer-events: none; }
+.sql-binding { margin-top: 10px; font-size: 12px; }
+.sql-binding strong { display: block; margin-bottom: 6px; }
+.sql-binding p { margin: 4px 0; }
+.sql-binding .table-wrap { max-height: 185px; overflow: auto; }
+.sql-binding th, .sql-binding td { padding: 5px 8px; }
+.sql-bound-value { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.record-query-dialog { width: min(1320px, calc(100% - 36px)); max-width: none; max-height: min(88dvh, 900px); padding: 0; overflow: auto; border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.record-query-dialog::backdrop { background: rgb(12 19 34 / 50%); }
+html:has(.record-query-dialog[open]) { overflow: hidden; }
+.record-query-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 18px 20px 12px; }
+.record-query-header h2 { margin-bottom: 3px; }
+.record-query-header p { margin: 0; font-size: 12px; }
+.record-query-header .button { flex-shrink: 0; }
+.record-query-toolbar { display: flex; align-items: center; flex-wrap: wrap; gap: 5px 14px; padding: 9px 20px; border-block: 1px solid var(--line); background: var(--surface-2); }
+.record-query-toolbar label { display: inline-flex; align-items: center; gap: 7px; color: var(--text-strong); }
+.record-query-toolbar input { width: 16px; min-height: auto; height: 16px; margin: 0; padding: 0; accent-color: var(--accent); }
+.record-query-toolbar span, .record-query-toolbar time { font-size: 12px; color: var(--muted); }
+.record-query-toolbar time { margin-inline-start: auto; }
+.record-query-body { padding: 12px 20px 20px; }
+.record-query-sides { display: grid; gap: 12px; align-items: start; }
+.record-query-sides.dual { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.record-query-side { min-width: 0; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); overflow: hidden; }
+.record-side-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding: 8px 10px; background: var(--surface-2); }
+.record-query-side .record-side-header h3 { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.record-side-header h3 small { flex-shrink: 0; margin: 0; font-size: 11px; }
+.record-side-header > span { color: var(--muted); font-size: 11px; }
+.record-query-side > .sql-readonly { border: 0; border-radius: 0; }
+.record-query-side > .content-state { margin: 6px 10px; }
+.record-query-grid { max-height: min(43dvh, 480px); overflow: auto; }
+.record-query-grid table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
+.record-query-grid th, .record-query-grid td { padding: 6px 10px; border-right: 1px solid var(--line); }
+.record-query-grid th { white-space: nowrap; text-transform: none; }
+.record-query-grid th small { margin-top: 2px; }
+.record-query-grid th:first-child { left: 0; text-align: right; }
+.record-query-grid thead th:first-child { z-index: 2; }
+.record-query-grid tbody th { top: auto; }
+.record-query-grid tr:nth-child(even) td { background: var(--surface-2); }
+.record-query-value { min-width: 94px; max-width: 330px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.record-null { color: var(--muted); font-style: italic; }
+.record-query-empty { margin: 0; padding: 10px; font-size: 12px; }
+
+.record-lookup-fields { min-width: 0; margin: 0; padding: 12px 14px 14px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
+.record-lookup-fields legend { padding-inline: 4px; font-size: 13px; font-weight: 700; }
+.record-lookup-inputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(145px, 1fr)); gap: 10px; }
+.record-lookup-fields > .button { margin-top: 10px; }
+@media (max-width: 800px) {
+  .snapshot-sql-sides, .record-query-sides.dual { grid-template-columns: minmax(0, 1fr); }
+  .record-query-header, .record-query-toolbar, .record-query-body { padding-inline: 12px; }
+  .record-query-toolbar time { margin-left: 0; }
+}
 @media (max-width: 560px) {
   .daily-result-page .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .daily-result-page .facts > div:nth-child(2) { border-right: 0; }

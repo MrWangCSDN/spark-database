@@ -113,6 +113,15 @@ public class ConfigurationService {
             if("1".equals(f.indexFlag()))keys++;
         }
         if(keys==0)throw ApiException.badRequest("BUSINESS_KEY_REQUIRED","至少配置一个业务键字段");
+        if (s.recordQuery() != null) {
+            Set<String> keyNames = new HashSet<>();
+            for (FieldRule field : command.fields()) {
+                if ("1".equals(field.indexFlag()) && !keyNames.add(field.name()))
+                    throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","配置物理回查时业务键字段名必须唯一");
+            }
+            if (!s.recordQuery().validFor(keyNames))
+                throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","物理表回查映射必须使用合法标识符，并覆盖全部业务键字段");
+        }
     }
     private static boolean blank(String value){return value==null||value.isBlank();}
 }

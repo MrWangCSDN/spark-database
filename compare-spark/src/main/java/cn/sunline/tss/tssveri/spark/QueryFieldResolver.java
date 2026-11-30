@@ -21,19 +21,30 @@ import java.util.Set;
 final class QueryFieldResolver {
     private QueryFieldResolver() {}
 
+    record Column(String label,int jdbcType,String typeName) {}
+    record Resolution(List<Row> fields,List<Column> columns) {}
+
     static List<Row> resolve(Connection connection,String source,List<Row> fields,String sideIndex,
                              String sideDescription,boolean matchByName) throws SQLException {
+        return resolveProjection(connection,source,fields,sideIndex,sideDescription,matchByName).fields();
+    }
+
+    static Resolution resolveProjection(Connection connection,String source,List<Row> fields,String sideIndex,
+                                        String sideDescription,boolean matchByName) throws SQLException {
         Map<String,Integer> positions=new HashMap<>();
         Set<String> ambiguous=new HashSet<>();
-        int columnCount;
+        List<Column> columns=new ArrayList<>();
         try(var statement=connection.createStatement();var result=statement.executeQuery("SELECT * FROM "+source+" WHERE 1=0")) {
             ResultSetMetaData metadata=result.getMetaData();
-            columnCount=metadata.getColumnCount();
+            int columnCount=metadata.getColumnCount();
             for(int index=1;index<=columnCount;index++) {
-                String label=normalized(metadata.getColumnLabel(index));
-                if(positions.putIfAbsent(label,index)!=null) ambiguous.add(label);
+                String label=metadata.getColumnLabel(index);
+                columns.add(new Column(label,metadata.getColumnType(index),metadata.getColumnTypeName(index)));
+                String normalizedLabel=normalized(label);
+                if(positions.putIfAbsent(normalizedLabel,index)!=null) ambiguous.add(normalizedLabel);
             }
         }
+        int columnCount=columns.size();
         if(columnCount==0) throw failure(sideDescription,"","SQL结果没有输出字段");
         if(matchByName && !ambiguous.isEmpty()) {
             String duplicate=ambiguous.stream().sorted().findFirst().orElseThrow();
@@ -71,7 +82,7 @@ final class QueryFieldResolver {
             else values[positionIndex]=position;
             resolved.add(new GenericRowWithSchema(values,field.schema()));
         }
-        return resolved;
+        return new Resolution(List.copyOf(resolved),List.copyOf(columns));
     }
 
     private static String normalized(String name) {

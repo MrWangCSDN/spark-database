@@ -50,7 +50,7 @@ public class DailyResultController {
         if(patternId!=null&&!patternId.matches("[a-f0-9]{64}")) throw ApiException.badRequest("INVALID_PATTERN","字段组合编号不合法");
         return repository.samples(index,date,type,version,patternId,page,size);
     }
-    private static void validate(String date,long page,int size) {
+    static void validate(String date,long page,int size) {
         try { if(!date.matches("[0-9]{8}")) throw new IllegalArgumentException();LocalDate.parse(date,DateTimeFormatter.BASIC_ISO_DATE); }
         catch(RuntimeException e) { throw ApiException.badRequest("INVALID_DATE","核对日期必须是有效的8位日期"); }
         if(page<0||size<1||size>100||page>Long.MAX_VALUE/size) throw ApiException.badRequest("INVALID_PAGE","分页参数不合法");

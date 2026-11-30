@@ -25,7 +25,7 @@ class TaskWorkerTest {
         jdbc = new JdbcTemplate(ds); repository = new LegacyRepository(ds, 30); configs = new ConfigStore(repository);
         jdbc.update("insert into TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE) values(2,'table','2')");
         jdbc.update("insert into TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION,DATABASE_GENERATERKEY) values(1,'jdbc:source','sa','','D','0',null)");
-        jdbc.update("insert into TSS_BCOMP_TABLE_SQL_NEW values(2,1,1,'T','T')");
+        jdbc.update("insert into TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL) values(2,1,1,'T','T')");
         jdbc.update("insert into TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME) values(2,'ID')");
         env = new MockEnvironment().withProperty("tssveritask.executor.thread.enable", "false")
             .withProperty("spark.datasource.url", "jdbc:meta").withProperty("spark.datasource.username", "sa")

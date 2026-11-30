@@ -48,6 +48,44 @@ class ConfigurationApiTest {
             .setControllerAdvice(new ApiExceptionHandler()).build();
     }
 
+    @Test void savesCopiesUpdatesAndClearsPhysicalLookupMappingsOnLegacyImport() throws Exception {
+        var mvc=mvc(()->{});
+        String mapping="\"origin\":{\"table\":\"SCHEMA.OLD_TABLE\",\"keys\":{\"ID\":\"ORIG_ID\"}}";
+        String withMapping=valid(1,"record_table").replace("\"tableSql\":{","\"tableSql\":{\"recordQuery\":{"+mapping+"},");
+        mvc.perform(post("/api/configurations").contentType(APPLICATION_JSON).content(withMapping))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.configuration.tableSql.recordQuery.origin.keys.ID").value("ORIG_ID"));
+        mvc.perform(get("/api/configurations/1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.tableSql.recordQuery.origin.table").value("SCHEMA.OLD_TABLE"));
+        mvc.perform(post("/api/configurations/1/copy").contentType(APPLICATION_JSON)
+                .content("{\"newIndex\":2,\"newName\":\"copied_table\"}"))
+            .andExpect(status().isCreated())
+            .andExpect(jsonPath("$.configuration.tableSql.recordQuery.origin.keys.ID").value("ORIG_ID"));
+        mvc.perform(put("/api/configurations/1").contentType(APPLICATION_JSON)
+                .content(withMapping.replace("ORIG_ID","CHANGED_ID")))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.configuration.tableSql.recordQuery.origin.keys.ID").value("CHANGED_ID"));
+        mvc.perform(multipart("/api/configurations/import").file(scriptFile(axonScript("record_table"))))
+            .andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT RECORD_QUERY_CONFIG FROM TSS_BCOMP_TABLE_SQL_NEW WHERE BCOMP_INDEX=1",String.class)).isNull();
+        mvc.perform(get("/api/configurations/1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.tableSql.recordQuery").doesNotExist());
+    }
+
+    @Test void rejectsUnsafeIncompleteOrNonKeyPhysicalMappings() throws Exception {
+        var mvc=mvc(()->{});
+        for (String tableLookup : new String[]{
+            "{\"table\":\"PUBLIC.main; DROP TABLE main\",\"keys\":{\"ID\":\"p_id\"}}",
+            "{\"table\":\"main\",\"keys\":{\"ID\":\"p_id -- comment\"}}",
+            "{\"table\":\"main\",\"keys\":{}}",
+            "{\"table\":\"main\",\"keys\":{\"ID\":\"p_id\",\"NOT_KEY\":\"p_other\"}}"}) {
+            String body=valid(1,"record_table").replace("\"tableSql\":{","\"tableSql\":{\"recordQuery\":{\"destination\":"+tableLookup+"},");
+            mvc.perform(post("/api/configurations").contentType(APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_RECORD_QUERY_MAPPING"));
+        }
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_TABLE_SQL_NEW",Integer.class)).isZero();
+    }
+
     @Test void createsReadsListsAndCopiesTableHashPartitionLimits() throws Exception {
         var mvc=mvc(()->{});
         for(int limit:new int[]{1,64,100,128,256}) {

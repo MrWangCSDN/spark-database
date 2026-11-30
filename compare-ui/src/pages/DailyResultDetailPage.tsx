@@ -1,19 +1,41 @@
 import { useEffect, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
-import { useQuery } from '@tanstack/react-query'
-import { api, query } from '../api/client'
-import type { DailyResult, DailySamples, FieldPattern } from '../api/types'
+import { useMutation, useQuery } from '@tanstack/react-query'
+import { api, query, RequestError } from '../api/client'
+import type { DailyResult, DailySamples, FieldPattern, RecordQueryRequest, RecordQueryResult, SampleDifferenceType, SampleQueryContext } from '../api/types'
 import { databaseLabels } from '../database/labels'
 import { Pagination } from '../components/Pagination'
 import { ContentState } from '../components/ContentState'
+import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
 import { formatTime } from './TasksPage'
 import { DailySampleGrid } from './DailySampleGrid'
+import { RecordQueryDialog } from './RecordQueryDialog'
+
+const unavailableContext = '历史结果缺少回查快照，重新核对后可用。'
+const refreshableRecordErrors = new Set(['RESULT_REPLACED', 'RESULT_CHANGED', 'RESULT_EXPIRED', 'SAMPLE_NOT_FOUND'])
+const blockedRecordErrors = new Set([...refreshableRecordErrors, 'QUERY_CONTEXT_CHANGED', 'KEY_LOOKUP_UNAVAILABLE'])
 
 export function DailyResultDetailPage() {
   const parts = useLocation().pathname.split('/'), identity = parts.slice(2, 4).map(p => encodeURIComponent(decodeURIComponent(p))).join('/')
-  const [params] = useSearchParams(), [type, setType] = useState('3'), [page, setPage] = useState(0)
+  const [params] = useSearchParams(), [type, setType] = useState<SampleDifferenceType>('3'), [page, setPage] = useState(0)
   const [patternId, setPatternId] = useState<string | null>(null)
+  const [activeRecord, setActiveRecord] = useState<{ identity: string; request: RecordQueryRequest } | null>(null)
+  const [refreshingRecordData, setRefreshingRecordData] = useState(false)
   const result = useQuery({ queryKey: ['daily-result', identity], queryFn: () => api<DailyResult>(`/api/results/${identity}`), refetchInterval: 15000 })
+  const version = result.data?.runId
+  const context = useQuery({
+    queryKey: ['daily-query-context', identity, version],
+    queryFn: ({ signal }) => api<SampleQueryContext>(query(`/api/results/${identity}/query-context`, { version }), { signal }),
+    enabled: !!version,
+    retry: false,
+    staleTime: Infinity
+  })
+  const record = useMutation({
+    mutationFn: (request: RecordQueryRequest) => api<RecordQueryResult>(`/api/results/${identity}/record-query`, {
+      method: 'POST', body: JSON.stringify(request)
+    }),
+    gcTime: 0
+  })
   const fullDetails = result.data?.detailLimit === -1
   const patterns = useQuery({ queryKey: ['daily-field-patterns', identity, result.data?.runId], queryFn: () => api<FieldPattern[]>(query(`/api/results/${identity}/field-patterns`, { version: result.data?.runId })), enabled: !!result.data && type === '4', refetchInterval: 15000 })
   const selectablePatterns = patterns.data?.filter(pattern => pattern.patternId !== '__OTHER__') ?? []
@@ -38,12 +60,63 @@ export function DailyResultDetailPage() {
   const collapsedDetailDescription = fullDetails
     ? item.detailsExpired === '1' ? '；明细已按保留期限清理。' : '；请在“全部字段差异”中查看明细。'
     : '，未保存样本'
+  const contextReason = context.isLoading ? '正在读取核对 SQL 来源'
+    : context.error instanceof RequestError && context.error.status === 404 ? unavailableContext
+    : context.isError ? context.error.message
+    : !context.data?.available ? context.data?.unavailableReason || unavailableContext : undefined
+  const queryDisabledReason = refreshingRecordData ? '正在刷新结果'
+    : contextReason || (samples.data?.summary.runId !== item.runId ? '样本版本已更新，请刷新结果' : undefined)
+  const request = activeRecord?.identity === identity ? activeRecord.request : undefined
+  const obsoleteRequest = !!request && request.version !== item.runId
+  const expiredRequest = !!request && item.detailsExpired === '1'
+  const errorCode = record.error instanceof RequestError ? record.error.code : ''
+  const blockedRequest = obsoleteRequest || expiredRequest || blockedRecordErrors.has(errorCode)
+  const recordError = obsoleteRequest ? '当天结果已更新，请刷新后查看。'
+    : expiredRequest ? '差异明细已过期，请刷新结果。' : record.error?.message
+
+  function runRecord(request: RecordQueryRequest) {
+    setActiveRecord({ identity, request })
+    record.mutate(request)
+  }
+
+  function closeRecord() {
+    setActiveRecord(null)
+    record.reset()
+  }
+
+  async function refreshRecordData() {
+    setRefreshingRecordData(true)
+    try {
+      const latest = await result.refetch()
+      if (latest.data?.runId === version) await Promise.all([context.refetch(), samples.refetch()])
+    } finally {
+      setRefreshingRecordData(false)
+    }
+  }
+
+  const tabs: Array<{ value: SampleDifferenceType; label: string; count: number }> = [
+    { value: '3', label: `仅 ${names.origin} 存在`, count: item.onlyOriginCount },
+    { value: '2', label: `仅 ${names.destination} 存在`, count: item.onlyDestinationCount },
+    { value: '4', label: '主键相同、字段不同', count: item.differentCount }
+  ]
   return <div className="page daily-result-page"><Link className="back-link" to={`/results?date=${item.resultDate}`}>← 返回每日结果</Link>
     <div className="page-heading compact"><div><span className="eyebrow">DAILY RESULT</span><h1>{item.configurationDisplayName || item.configurationName}</h1><p>核对日期 {item.resultDate} · 最近成功批次 {item.taskBatch} · 完成于 {formatTime(item.publishedAt)}</p></div></div>
-    {(item.sourceTableName || item.configurationDisplayName || item.configurationScope) && <section className="facts" aria-label="配置快照"><div><span>固定配置标识</span><strong>{item.configurationName}</strong></div><div><span>真实表名</span><strong>{item.sourceTableName || item.configurationName}</strong></div><div><span>查询条件</span><span className="multiline">{item.configurationScope || '—'}</span></div></section>}
+    {(item.sourceTableName || item.configurationDisplayName || item.configurationScope) && <section className="facts" aria-label="配置快照"><div><span>固定配置标识</span><strong>{item.configurationName}</strong></div><div><span>真实表名</span><strong>{item.sourceTableName || item.configurationName}</strong></div></section>}
+    <section className="snapshot-sql" aria-label="核对 SQL 来源" key={version}>
+      <h2>核对 SQL 来源</h2>
+      {contextReason && <div className="snapshot-sql-status" role={context.isError ? 'alert' : 'status'}>
+        <span>{contextReason}</span>
+        {context.isError && !(context.error instanceof RequestError && context.error.status === 404) &&
+          <button type="button" className="button ghost small" disabled={refreshingRecordData} onClick={() => void refreshRecordData()}>刷新核对 SQL</button>}
+      </div>}
+      {(context.data?.originSql || context.data?.destinationSql) && <div className="snapshot-sql-sides">
+        {context.data.originSql && <SqlReadOnlyView title={names.origin} kind="核对" sql={context.data.originSql} />}
+        {context.data.destinationSql && <SqlReadOnlyView title={names.destination} kind="核对" sql={context.data.destinationSql} />}
+      </div>}
+    </section>
     {replaced && <div className="notice" role="status">原任务的明细已被同一核对日期后续成功执行替换，当前展示当天最新成功结果。</div>}
     <section className="facts"><div><span>{names.origin} 总量</span><strong>{item.originCount.toLocaleString()}</strong></div><div><span>{names.destination} 总量</span><strong>{item.destinationCount.toLocaleString()}</strong></div><div><span>主键相同且核对一致</span><strong>{item.matchedCount.toLocaleString()}</strong></div><div><span>{fullDetails ? '明细保存方式' : '每组样本上限'}</span><strong>{fullDetails ? '全量' : `${item.detailLimit.toLocaleString()} 条`}</strong></div></section>
-    <div className="detail-tabs" role="tablist" aria-label="差异分类">{[{ value: '3', label: `仅 ${names.origin} 存在`, count: item.onlyOriginCount }, { value: '2', label: `仅 ${names.destination} 存在`, count: item.onlyDestinationCount }, { value: '4', label: '主键相同、字段不同', count: item.differentCount }].map(tab => <button key={tab.value} role="tab" aria-selected={type === tab.value} onClick={() => { setType(tab.value); setPage(0); setPatternId(null) }}>{tab.label} <span>{tab.count.toLocaleString()}</span></button>)}</div>
+    <div className="detail-tabs" role="tablist" aria-label="差异分类">{tabs.map(tab => <button key={tab.value} role="tab" aria-selected={type === tab.value} onClick={() => { setType(tab.value); setPage(0); setPatternId(null) }}>{tab.label} <span>{tab.count.toLocaleString()}</span></button>)}</div>
     <section className="detail-panel"><div className="section-heading"><div><h2>{fullDetails ? '差异明细' : type === '4' && !legacyFields ? '字段差异组合' : '差异样本'}</h2><p>实际差异 {total.toLocaleString()} {type === '4' ? '行' : '条'} · 已保存明细 {saved.toLocaleString()} 条。{detailDescription}</p>{fullDetails && <p>全量保存差异行；过长字段值或过多字段仍可能截断展示，具体行标记“展示已截断”。</p>}</div></div>
       {item.detailsExpired === '1' && <div className="notice" role="status">{fullDetails ? '明细' : '样本'}已按保留期限清理，全量汇总仍保留。</div>}
       {type === '4' && patterns.isLoading && <ContentState state="loading" title="正在读取字段组合" />}
@@ -57,8 +130,15 @@ export function DailyResultDetailPage() {
       {showSamples && samples.isLoading && <ContentState state="loading" title={fullDetails ? '正在读取明细' : '正在读取样本'} />}
       {showSamples && samples.isError && <ContentState state="error" title={fullDetails ? '明细读取失败' : '样本读取失败'} description={samples.error.message} action={<button className="button ghost" onClick={() => { void result.refetch(); void samples.refetch() }}>刷新结果</button>} />}
       {showSamples && samples.data && !samples.data.items.length && <ContentState state="empty" title={fullDetails ? '没有已保存的明细' : '没有已保存的样本'} description={emptyDescription} />}
-      {showSamples && item.detailsExpired !== '1' && !!samples.data?.items.length && <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields} />}
+      {showSamples && item.detailsExpired !== '1' && !!samples.data?.items.length && <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields}
+        queryDisabledReason={queryDisabledReason} onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false })} />}
       {showSamples && samples.data && <Pagination page={page} size={100} total={samples.data.total} onChange={setPage} />}
     </section>
+    {request && <RecordQueryDialog request={request} names={names} data={blockedRequest ? undefined : record.data}
+      error={recordError} blocked={blockedRequest} isPending={!blockedRequest && record.isPending} onClose={closeRecord}
+      onModeChange={allFields => runRecord({ ...request, allFields })}
+      recovery={obsoleteRequest || expiredRequest || refreshableRecordErrors.has(errorCode)
+        ? { label: '刷新结果', onClick: () => { closeRecord(); void refreshRecordData() } }
+        : recordError && !blockedRequest ? { label: '重试查询', onClick: () => runRecord(request) } : undefined} />}
   </div>
 }

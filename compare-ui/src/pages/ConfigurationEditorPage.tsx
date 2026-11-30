@@ -5,6 +5,7 @@ import { api } from '../api/client'
 import type { ConfigurationDetail, ConfigurationOptions, ConfigurationSaveResult, DatabaseSummary, PageResult } from '../api/types'
 import { databaseLabels } from '../database/labels'
 import { FieldRulesEditor } from '../components/FieldRulesEditor'
+import { normalizeRecordQuery, RecordQueryMappingEditor } from '../components/RecordQueryMappingEditor'
 import { SaveWarning } from '../components/SaveWarning'
 
 const empty: ConfigurationDetail = { basic: { bcompIndex: 0, name: '', module: '', memo: '', range: '', timeNode: '', state: '', partitionNum: 1, maxPartitionNum: 64, dateMode: '1' }, tableSql: { origDatabaseId: 0, destDatabaseId: 0, origSql: '', destSql: '' }, fields: [{ name: '', type: '1', memo: '', oldIndex: 1, newIndex: 1, indexFlag: '1', enumFlag: '0', enumIndex: null, partitionFlag: '0', ignoreValue: null, ignoreFlag: '0' }] }
@@ -17,7 +18,7 @@ export function ConfigurationEditorPage() {
   const options = useQuery({ queryKey: ['configuration-options'], queryFn: () => api<ConfigurationOptions>('/api/configuration-options') })
   const databases = useQuery({ queryKey: ['databases-all'], queryFn: () => api<PageResult<DatabaseSummary>>('/api/databases?page=0&size=100') })
   useEffect(() => { if (detail.data) setModel({ ...detail.data, basic: { ...detail.data.basic, maxPartitionNum: detail.data.basic.maxPartitionNum ?? 64, configurationName: detail.data.basic.configurationName ?? detail.data.basic.name } }) }, [detail.data])
-  const save = useMutation({ mutationFn: () => api<ConfigurationSaveResult>(creating ? '/api/configurations' : `/api/configurations/${index}`, { method: creating ? 'POST' : 'PUT', body: JSON.stringify(model) }), onSuccess: result => { setWarning(result.warning ?? null); if (creating) navigate(`/configurations/${result.configuration.basic.bcompIndex}`, { replace: true }) }, onError: (error: Error) => setValidation(error.message) })
+  const save = useMutation({ mutationFn: (configuration: ConfigurationDetail) => api<ConfigurationSaveResult>(creating ? '/api/configurations' : `/api/configurations/${index}`, { method: creating ? 'POST' : 'PUT', body: JSON.stringify(configuration) }), onSuccess: result => { setWarning(result.warning ?? null); if (creating) navigate(`/configurations/${result.configuration.basic.bcompIndex}`, { replace: true }) }, onError: (error: Error) => setValidation(error.message) })
   const fieldMatchByName = options.data?.fieldMatchByName ?? false
   const localError = useMemo(() => {
     const old = model.fields.map(field => field.oldIndex), next = model.fields.map(field => field.newIndex)
@@ -35,7 +36,14 @@ export function ConfigurationEditorPage() {
     if (!model.fields.some(field => field.indexFlag === '1')) return '至少配置一个业务键字段'
     return ''
   }, [model, fieldMatchByName])
-  const submit = (event: FormEvent) => { event.preventDefault(); setValidation(localError); if (!localError) save.mutate() }
+  const keyFields = [...new Set(model.fields.filter(field => field.indexFlag === '1').map(field => field.name.trim()).filter(Boolean))]
+  const submit = (event: FormEvent) => {
+    event.preventDefault()
+    const mapping = normalizeRecordQuery(model.tableSql.recordQuery, keyFields)
+    const error = localError || mapping.error || ''
+    setValidation(error)
+    if (!error) save.mutate({ ...model, tableSql: { ...model.tableSql, recordQuery: mapping.value } })
+  }
   const basic = (patch: Partial<ConfigurationDetail['basic']>) => setModel(value => ({ ...value, basic: { ...value.basic, ...patch } }))
   const sql = (patch: Partial<ConfigurationDetail['tableSql']>) => setModel(value => ({ ...value, tableSql: { ...value.tableSql, ...patch } }))
   const names = databaseLabels({
@@ -50,5 +58,6 @@ export function ConfigurationEditorPage() {
       <label className="span-2">查询条件<textarea rows={3} readOnly value={model.basic.configurationScope ?? ''} /></label><label className="span-2">备注<input value={model.basic.memo} onChange={e => basic({ memo: e.target.value })} /></label></div></section>
     <section className="section-block" aria-label="两侧查询"><div className="section-heading"><div><h2>两侧查询</h2><p>SQL 原样保存，不在页面执行或格式化。</p></div></div><div className="sql-grid"><div><label>数据库 A<select value={model.tableSql.origDatabaseId || ''} onChange={e => sql({ origDatabaseId: Number(e.target.value) })}><option value="">请选择</option>{databases.data?.items.map(db => <option key={db.databaseId} value={db.databaseId}>{db.databaseId} · {db.databaseName}</option>)}</select></label><label>{names.origin} SQL<textarea rows={10} value={model.tableSql.origSql} onChange={e => sql({ origSql: e.target.value })} /></label></div><div><label>数据库 B<select value={model.tableSql.destDatabaseId || ''} onChange={e => sql({ destDatabaseId: Number(e.target.value) })}><option value="">请选择</option>{databases.data?.items.map(db => <option key={db.databaseId} value={db.databaseId}>{db.databaseId} · {db.databaseName}</option>)}</select></label><label>{names.destination} SQL<textarea rows={10} value={model.tableSql.destSql} onChange={e => sql({ destSql: e.target.value })} /></label></div></div></section>
     <FieldRulesEditor fieldMatchByName={fieldMatchByName} names={names} fields={model.fields} onChange={fields => setModel(value => ({ ...value, fields }))} />
+    <RecordQueryMappingEditor names={names} mapping={model.tableSql.recordQuery} keyFields={keyFields} onChange={recordQuery => sql({ recordQuery })} />
   </form>
 }

@@ -1,17 +1,31 @@
 package cn.sunline.tss.tssveri.spark;
 
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.apache.spark.sql.Row;
+
 import java.io.Serializable;
+import java.nio.charset.StandardCharsets;
 import java.util.*;
 
 /** Bounded display values; all comparison happens before this projection. */
 public class SampleRow implements Serializable {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final int RAW_KEY_BYTES=16*1024;
+    private static final int QUERY_FIELD_BYTES=64*1024;
     public String key;
     public String type;
     public List<FieldValue> fields = new ArrayList<>();
     public boolean truncated;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Boolean rawKeysAvailable;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public List<KeyValue> keys;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Boolean queryFieldsAvailable;
+    public List<String> queryFields;
+
     public SampleRow() {}
     public static class FieldValue implements Serializable {
         public String name;
@@ -21,6 +35,92 @@ public class SampleRow implements Serializable {
         public FieldValue() {}
         FieldValue(String name,String label,String a,String b) { this.name=name;this.label=label;originValue=a;destinationValue=b; }
     }
+    public static class KeyValue implements Serializable {
+        public String name;
+        public String label;
+        public String value;
+        public String originRawValue;
+        public String destinationRawValue;
+        public KeyValue() {}
+        KeyValue(String name,String label,String value,String originRawValue,String destinationRawValue) {
+            this.name=name;this.label=label;this.value=value;this.originRawValue=originRawValue;this.destinationRawValue=destinationRawValue;
+        }
+    }
+
+    /** Configured field order is shared by the canonical key and both row value arrays. */
+    record Projection(List<String> names,List<String> labels,List<Integer> keyPositions) {
+        static Projection from(List<Row> fields) {
+            var names=new ArrayList<String>(fields.size());
+            var labels=new ArrayList<String>(fields.size());
+            var keyPositions=new ArrayList<Integer>();
+            for(int index=0;index<fields.size();index++) {
+                Row field=fields.get(index);
+                String name=field.getAs("FIELD_NAME");
+                names.add(name);
+                labels.add(fieldLabel(name,field.getAs("FIELD_MEMO")));
+                if("1".equals(field.getAs("FIELD_INDEX_FLAG"))) keyPositions.add(index);
+            }
+            return new Projection(names,labels,keyPositions);
+        }
+
+        SampleRow sample(String type,CountedRow origin,CountedRow destination,List<String> different) {
+            String key=(origin==null?destination:origin).businessKey;
+            String[] a=origin==null?null:origin.values;
+            String[] b=destination==null?null:destination.values;
+            SampleRow row=of(key,type,names,labels,a,b,different);
+            try {
+                if(!keyPositions.isEmpty()) fillKeys(row,a,b);
+            } catch(JsonProcessingException e) {
+                throw new IllegalArgumentException("样本核对键无法解析",e);
+            }
+            if("4".equals(type)) {
+                row.queryFieldsAvailable=queryFieldsFit(different);
+                if(row.queryFieldsAvailable) row.queryFields=new ArrayList<>(different);
+            }
+            return row;
+        }
+
+        private void fillKeys(SampleRow row,String[] a,String[] b) throws JsonProcessingException {
+            var canonical=JSON.readTree(row.key);
+            row.rawKeysAvailable=rawKeysFit(a,b);
+            row.keys=new ArrayList<>(keyPositions.size());
+            for(int index=0;index<keyPositions.size();index++) {
+                int position=keyPositions.get(index);
+                row.keys.add(new KeyValue(names.get(position),labels.get(position),canonical.get(index).textValue(),
+                    row.rawKeysAvailable?value(a,position):null,row.rawKeysAvailable?value(b,position):null));
+            }
+        }
+
+        private boolean rawKeysFit(String[] a,String[] b) {
+            int remaining=RAW_KEY_BYTES;
+            for(int position:keyPositions) {
+                remaining=consumeBytes(value(a,position),remaining);
+                remaining=consumeBytes(value(b,position),remaining);
+                if(remaining<0) return false;
+            }
+            return true;
+        }
+    }
+
+    private static boolean queryFieldsFit(List<String> different) {
+        int remaining=QUERY_FIELD_BYTES;
+        for(String name:different) {
+            remaining=consumeBytes(name,remaining);
+            if(remaining<0) return false;
+        }
+        return true;
+    }
+
+    private static int consumeBytes(String raw,int remaining) {
+        if(raw==null) return remaining;
+        if(raw.length()>remaining) return -1;
+        return remaining-raw.getBytes(StandardCharsets.UTF_8).length;
+    }
+
+    private static String value(String[] values,int index) { return values==null?null:values[index]; }
+
+    static String fieldLabel(String name,String memo) { return memo==null||memo.isBlank()?name:memo.trim(); }
+
     static String keyValue(String value,String fieldType) {
         if(value==null) return null;
         String trimmed=value.trim();
@@ -41,8 +141,7 @@ public class SampleRow implements Serializable {
         int remaining=8192;
         for(int i=0;i<names.size();i++) {
             if("4".equals(type) && !different.contains(names.get(i))) continue;
-            String memo=labels.get(i);
-            String label=memo==null||memo.isBlank()?names.get(i):memo.trim();
+            String label=fieldLabel(names.get(i),labels.get(i));
             if(label.length()>80) {label=clip(label,80);row.truncated=true;}
             if(row.fields.size()>=200 || remaining<names.get(i).length()+label.length()+2) { row.truncated=true;break; }
             remaining-=names.get(i).length()+label.length();

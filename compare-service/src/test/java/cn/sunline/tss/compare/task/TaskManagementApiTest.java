@@ -35,7 +35,7 @@ class TaskManagementApiTest {
 
         jdbc.update("insert into TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE,BCOMP_DATE_MODE,BCOMP_TIME_NODE,BCOMP_STATE) values(22,'客户余额核对','2','2','EOD','1')");
         jdbc.update("insert into TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION) values(1,'old','jdbc:old','u','p','D','0'),(2,'new','jdbc:new','u','p','D','0')");
-        jdbc.update("insert into TSS_BCOMP_TABLE_SQL_NEW values(22,1,2,'OLD_SQL','NEW_SQL')");
+        jdbc.update("insert into TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL) values(22,1,2,'OLD_SQL','NEW_SQL')");
         jdbc.update("insert into TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_PARTITION_FLAG,FIELD_IGNORE_FLAG) values(22,'ID','1',1,1,'1','1','0')");
     }
 

@@ -1,19 +1,132 @@
 package cn.sunline.tss.tssveri.spark;
 
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.spark.sql.SparkSession;
 import org.h2.tools.RunScript;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.MessageDigest;
 import java.sql.*;
 import java.util.*;
 
 import static org.junit.jupiter.api.Assertions.*;
 
 class TaskDatabaseSnapshotTest {
+    private static final ObjectMapper JSON=new ObjectMapper();
+
+    @ParameterizedTest @ValueSource(ints={100,-1})
+    void freezesQueryProjectionAndPublishesUnnormalizedKeysInSampleAndFullModes(int limit) throws Exception {
+        try(var f=new Fixture(limit)) {
+            String originSource="(SELECT t.TEXT_KEY AS \"sku\",t.V AS \"amount\",t.NUM_KEY AS \"seq\" FROM SOURCE_T t "
+                + "LEFT JOIN (SELECT 1 AS K) x ON x.K=1 WHERE t.ROW_DATE='${HDRQ}') origin_src";
+            String destinationSource="(SELECT NUM_KEY AS \"seq\",TEXT_KEY AS \"SKU\",V AS \"AMOUNT\" FROM TARGET_T WHERE ROW_DATE='${HDRQ}') destination_src";
+            try(var sql=f.metadata.createStatement()) {
+                sql.execute("DELETE FROM TSS_BCOMP_FIELD_NEW");
+                sql.execute("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_MEMO,FIELD_TYPE,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_IGNORE_FLAG) VALUES(7,'SEQ',' 序号 ','2',8,8,'1','0'),(7,'AMOUNT',NULL,'1',24,24,'0','0'),(7,'SKU','商品','1',66,66,'1','0')");
+                sql.execute("""
+                    UPDATE TSS_BCOMP_TABLE_SQL_NEW SET RECORD_QUERY_CONFIG='{"origin":{"table":"PUBLIC.SOURCE_T","keys":{"SEQ":"NUM_KEY","SKU":"TEXT_KEY"}}}'
+                    """);
+            }
+            try(var sql=f.origin.createStatement()) {
+                sql.execute("CREATE TABLE SOURCE_T(TEXT_KEY VARCHAR(30000),NUM_KEY DECIMAL(18,4),V VARCHAR(32),ROW_DATE VARCHAR(8),HIDDEN_COLUMN VARCHAR(10))");
+                sql.execute("INSERT INTO SOURCE_T VALUES(' tenant-A ',7,'old','20261129','hidden'),(' origin-only ',NULL,'value','20261129','hidden'),('offdate',11,'off','20261130','hidden')");
+            }
+            try(var insert=f.origin.prepareStatement("INSERT INTO SOURCE_T VALUES(?,9,'wide','20261129','hidden')")) {
+                insert.setString(1,"wide"+" ".repeat(16*1024));
+                insert.executeUpdate();
+            }
+            try(var sql=f.destination.createStatement()) {
+                sql.execute("CREATE TABLE TARGET_T(TEXT_KEY VARCHAR(30000),NUM_KEY VARCHAR(32),V VARCHAR(32),ROW_DATE VARCHAR(8),HIDDEN_COLUMN VARCHAR(10))");
+                sql.execute("INSERT INTO TARGET_T VALUES('tenant-A',' 7.0 ','new','20261129','hidden'),(' destination-only ',NULL,'value','20261129','hidden')");
+            }
+            String[] args=f.arguments();
+            args[14]=originSource;args[19]=destinationSource;args[20]="20261129";
+            run(args);
+
+            try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("SELECT QUERY_CONTEXT_JSON FROM TSS_BCOMP_RESULT_NEW WHERE RESULT_DATE='20261129'")) {
+                assertTrue(rows.next());
+                String persisted=rows.getString(1);
+                assertNotNull(persisted,"Publication must save the date-expanded query and physical lookup snapshot");
+                var context=JSON.readTree(persisted);
+                assertEquals(1,context.path("version").asInt());
+                assertEquals(JSON.readTree("""
+                    [{"name":"SEQ","label":"序号","key":true,"comparisonType":"2","originPosition":3,"destinationPosition":1},
+                     {"name":"AMOUNT","label":"AMOUNT","key":false,"comparisonType":"1","originPosition":2,"destinationPosition":3},
+                     {"name":"SKU","label":"商品","key":true,"comparisonType":"1","originPosition":1,"destinationPosition":2}]
+                    """),context.path("fields"));
+                var origin=context.path("origin");
+                var destination=context.path("destination");
+                assertFrozenSide(origin,originSource.replace("${HDRQ}","20261129"),f.originUrl);
+                assertFrozenSide(destination,destinationSource.replace("${HDRQ}","20261129"),f.destinationUrl);
+                assertEquals(JSON.readTree("""
+                    [{"label":"sku","jdbcType":12,"typeName":"CHARACTER VARYING"},
+                     {"label":"amount","jdbcType":12,"typeName":"CHARACTER VARYING"},
+                     {"label":"seq","jdbcType":3,"typeName":"DECIMAL"}]
+                    """), origin.path("columns"));
+                assertEquals(JSON.readTree("""
+                    [{"label":"seq","jdbcType":12,"typeName":"CHARACTER VARYING"},
+                     {"label":"SKU","jdbcType":12,"typeName":"CHARACTER VARYING"},
+                     {"label":"AMOUNT","jdbcType":12,"typeName":"CHARACTER VARYING"}]
+                    """), destination.path("columns"));
+                assertEquals(JSON.readTree("""
+                    {"table":"PUBLIC.SOURCE_T","keys":{"SEQ":"NUM_KEY","SKU":"TEXT_KEY"}}
+                    """),origin.path("lookup"));
+                assertFalse(destination.has("lookup"));
+                assertFalse(persisted.contains(f.originUrl));
+                assertFalse(persisted.contains(f.destinationUrl));
+                assertFalse(persisted.contains(Fixture.ORIGIN_PASSWORD));
+                assertFalse(persisted.contains(Fixture.DESTINATION_PASSWORD));
+                assertFalse(rows.next());
+            }
+
+            var samples=new HashMap<String,JsonNode>();
+            try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("SELECT COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW")) {
+                while(rows.next())samples.put(rows.getString(1),JSON.readTree(rows.getString(2)));
+            }
+            assertEquals(Set.of("[\"7\",\"tenant-A\"]","[null,\"origin-only\"]","[null,\"destination-only\"]","[\"9\",\"wide\"]"),samples.keySet());
+            JsonNode changed=samples.get("[\"7\",\"tenant-A\"]");
+            assertRawKeys(changed,"4", """
+                [{"name":"SEQ","label":"序号","value":"7","originRawValue":"7.0000","destinationRawValue":" 7.0 "},
+                 {"name":"SKU","label":"商品","value":"tenant-A","originRawValue":" tenant-A ","destinationRawValue":"tenant-A"}]
+                """);
+            assertTrue(changed.path("queryFieldsAvailable").asBoolean());
+            assertEquals(JSON.readTree("[\"AMOUNT\"]"),changed.path("queryFields"));
+            assertRawKeys(samples.get("[null,\"origin-only\"]"),"3", """
+                [{"name":"SEQ","label":"序号","value":null,"originRawValue":null,"destinationRawValue":null},
+                 {"name":"SKU","label":"商品","value":"origin-only","originRawValue":" origin-only ","destinationRawValue":null}]
+                """);
+            assertRawKeys(samples.get("[null,\"destination-only\"]"),"2", """
+                [{"name":"SEQ","label":"序号","value":null,"originRawValue":null,"destinationRawValue":null},
+                 {"name":"SKU","label":"商品","value":"destination-only","originRawValue":null,"destinationRawValue":" destination-only "}]
+                """);
+            var wide=samples.get("[\"9\",\"wide\"]");
+            assertEquals("3",wide.path("type").asText());
+            assertEquals(JSON.readTree("false"),wide.path("rawKeysAvailable"));
+            assertEquals(JSON.readTree("""
+                [{"name":"SEQ","label":"序号","value":"9","originRawValue":null,"destinationRawValue":null},
+                 {"name":"SKU","label":"商品","value":"wide","originRawValue":null,"destinationRawValue":null}]
+                """),wide.path("keys"));
+        }
+    }
+
+    private static void assertFrozenSide(JsonNode side,String source,String url) throws Exception {
+        assertEquals(source,side.path("source").asText());
+        assertEquals("SELECT * FROM "+source,side.path("sql").asText());
+        assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256")
+            .digest(("org.h2.Driver\n"+url+"\nsa").getBytes(StandardCharsets.UTF_8))),side.path("endpointFingerprint").asText());
+    }
+
+    private static void assertRawKeys(JsonNode sample,String type,String expected) throws Exception {
+        assertEquals(type,sample.path("type").asText());
+        assertTrue(sample.path("rawKeysAvailable").asBoolean());
+        assertEquals(JSON.readTree(expected),sample.path("keys"));
+    }
     @ParameterizedTest @ValueSource(ints={100,-1})
     void readsChosenDatabasesAndPublishesTheirTaskSnapshotInSampleAndFullModes(int limit) throws Exception {
         try(var f=new Fixture(limit)) {
@@ -74,12 +187,14 @@ class TaskDatabaseSnapshotTest {
     }
 
     private static class Fixture implements AutoCloseable {
+        static final String ORIGIN_PASSWORD="synthetic-origin-password";
+        static final String DESTINATION_PASSWORD="synthetic-destination-password";
         final String metadataUrl="jdbc:h2:mem:task_meta_"+UUID.randomUUID();
         final String originUrl="jdbc:h2:mem:task_origin_"+UUID.randomUUID();
         final String destinationUrl="jdbc:h2:mem:task_dest_"+UUID.randomUUID();
         final Connection metadata=DriverManager.getConnection(metadataUrl,"sa","");
-        final Connection origin=DriverManager.getConnection(originUrl,"sa","");
-        final Connection destination=DriverManager.getConnection(destinationUrl,"sa","");
+        final Connection origin=DriverManager.getConnection(originUrl,"sa",ORIGIN_PASSWORD);
+        final Connection destination=DriverManager.getConnection(destinationUrl,"sa",DESTINATION_PASSWORD);
         Fixture(int limit) throws Exception {
             try(var reader=Files.newBufferedReader(Path.of("../sql/create_bcomp_new.sql"))) {RunScript.execute(metadata,reader);}
             try(var sql=metadata.createStatement()) {
@@ -92,7 +207,7 @@ class TaskDatabaseSnapshotTest {
             try(var sql=origin.createStatement()) {sql.execute("CREATE TABLE A(ID VARCHAR(10),AMOUNT VARCHAR(20))");sql.execute("INSERT INTO A VALUES('1','100'),('2','200'),('3','300')");}
             try(var sql=destination.createStatement()) {sql.execute("CREATE TABLE A(ID VARCHAR(10),AMOUNT VARCHAR(20))");sql.execute("INSERT INTO A VALUES('1','100'),('2','201'),('4','400')");}
         }
-        String[] arguments() {return new String[]{"task-selection",metadataUrl,"sa","","org.h2.Driver","100","7","20261130","chosen","D",originUrl,"sa","","org.h2.Driver","A",destinationUrl,"sa","","org.h2.Driver","A","20261130"};}
+        String[] arguments() {return new String[]{"task-selection",metadataUrl,"sa","","org.h2.Driver","100","7","20261130","chosen","D",originUrl,"sa",ORIGIN_PASSWORD,"org.h2.Driver","A",destinationUrl,"sa",DESTINATION_PASSWORD,"org.h2.Driver","A","20261130"};}
         @Override public void close() throws SQLException {destination.close();origin.close();metadata.close();}
     }
 }

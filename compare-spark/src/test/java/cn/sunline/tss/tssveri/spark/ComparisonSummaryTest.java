@@ -1,6 +1,9 @@
 package cn.sunline.tss.tssveri.spark;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.types.*;
 import org.apache.spark.sql.catalyst.expressions.GenericRowWithSchema;
@@ -9,9 +12,32 @@ import java.util.*;
 import static org.junit.jupiter.api.Assertions.*;
 
 class ComparisonSummaryTest {
+    @ParameterizedTest @ValueSource(ints={201,700})
+    void preservesFullDifferentFieldListUntilItsSeparateQueryBudgetIsExceeded(int count) throws Exception {
+        List<Row> fields=new ArrayList<>();
+        List<String> names=new ArrayList<>();
+        String[] origin=new String[count],destination=new String[count];
+        for(int i=0;i<count;i++) {
+            String name="field_"+i+"x".repeat(90);
+            names.add(name);
+            fields.add(field(name,"1",null));
+            origin[i]="a";
+            destination[i]="b";
+        }
+        var groups=List.of(group("key",Collections.singletonList(origin),Collections.singletonList(destination)));
+        var result=SparkHandlerTable.comparePartition(groups.iterator(),fields,Map.of(),new HashMap<>(),1);
+        var mapper=new ObjectMapper();
+        var detail=mapper.readTree(result.samples("4").get(0).json());
+        assertTrue(detail.path("truncated").asBoolean());
+        assertTrue(detail.path("fields").size()<count);
+        var available=count==201;
+        assertEquals(mapper.valueToTree(available),detail.path("queryFieldsAvailable"));
+        assertEquals(mapper.valueToTree(available?names:null),detail.path("queryFields"));
+    }
+
     private static Row field(String name,String type,String ignore) {
-        StructType schema=new StructType().add("FIELD_NAME",DataTypes.StringType).add("FIELD_MEMO",DataTypes.StringType).add("FIELD_TYPE",DataTypes.StringType).add("FIELD_IGNORE_FLAG",DataTypes.StringType).add("FIELD_IGNORE_VALUE",DataTypes.StringType).add("FIELD_ENUM_INDEX",DataTypes.IntegerType);
-        return new GenericRowWithSchema(new Object[]{name,name+"中文",type,"0",ignore,null},schema);
+        StructType schema=new StructType().add("FIELD_NAME",DataTypes.StringType).add("FIELD_MEMO",DataTypes.StringType).add("FIELD_TYPE",DataTypes.StringType).add("FIELD_IGNORE_FLAG",DataTypes.StringType).add("FIELD_IGNORE_VALUE",DataTypes.StringType).add("FIELD_ENUM_INDEX",DataTypes.IntegerType).add("FIELD_INDEX_FLAG",DataTypes.StringType);
+        return new GenericRowWithSchema(new Object[]{name,name+"中文",type,"0",ignore,null,"0"},schema);
     }
     private static Tuple2<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>> group(String key,List<String[]> a,List<String[]> b) {
         List<CountedRow> origin=a.stream().map(values->new CountedRow(key,values,false)).toList();

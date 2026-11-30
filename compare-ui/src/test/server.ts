@@ -12,6 +12,9 @@ export const task = {
 export const batchDatabaseContext = { originDatabaseId: 1, originDatabaseName: '核心旧库', destinationDatabaseId: 2, destinationDatabaseName: '核心新库' }
 export const batch = { batchId: '20260922-001', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', createdAt: '20260922120000', sourceBatchId: null, totalCount: 200, waitingCount: 49, runningCount: 1, consistentCount: 142, differenceCount: 6, failedCount: 2, cancelledCount: 0, otherCount: 0, endedCount: 150, databaseContext: batchDatabaseContext }
 export const handlers = [
+  http.get('/api/results/:index/:date/query-context', () => HttpResponse.json({
+    available: false, unavailableReason: '历史结果缺少回查快照，重新核对后可用。', keys: []
+  })),
   http.get('/api/tasks/8/20260920/1/D/database-context', () => HttpResponse.json({ originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat', contextSource: 'TASK_SNAPSHOT' })),
   http.get('/api/batches/runtime', () => HttpResponse.json({ tasksEnabled: true, concurrency: 1, maxBatchSize: 5000 })),
   http.get('/api/batches', () => HttpResponse.json({ items: [batch], page: 0, size: 20, total: 1 })),

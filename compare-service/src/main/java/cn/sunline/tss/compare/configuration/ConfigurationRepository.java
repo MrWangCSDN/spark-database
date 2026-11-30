@@ -2,6 +2,8 @@ package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -23,6 +25,7 @@ import java.util.Objects;
 
 @Repository
 public class ConfigurationRepository {
+    private static final ObjectMapper JSON = new ObjectMapper();
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final MetadataSqlDialect dialect;
@@ -44,8 +47,8 @@ public class ConfigurationRepository {
         List<BasicConfiguration> basics=jdbc.query("SELECT BCOMP_INDEX,BCOMP_NAME,BCOMP_MODULE,BCOMP_MEMO,BCOMP_RANGE,BCOMP_TIME_NODE,BCOMP_STATE,BCOMP_PARTITION_NUM,BCOMP_DATE_MODE,BCOMP_MAX_PARTITION_NUM,SOURCE_TABLE_NAME,CONFIGURATION_NAME,CONFIGURATION_SCOPE FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",
             (rs,n)->new BasicConfiguration(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),rs.getString(7),(Integer)rs.getObject(8),rs.getString(9),MaxPartitionNum.fromMetadata(rs.getObject(10)),rs.getString(11),rs.getString(12),rs.getString(13)),index);
         if(basics.isEmpty())return null;
-        TableSqlConfiguration sql=jdbc.queryForObject("SELECT ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL FROM TSS_BCOMP_TABLE_SQL_NEW WHERE BCOMP_INDEX=?",
-            (rs,n)->new TableSqlConfiguration(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4)),index);
+        TableSqlConfiguration sql=jdbc.queryForObject("SELECT ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL,RECORD_QUERY_CONFIG FROM TSS_BCOMP_TABLE_SQL_NEW WHERE BCOMP_INDEX=?",
+            (rs,n)->new TableSqlConfiguration(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4),readMapping(rs.getString(5))),index);
         List<FieldRule> fields=jdbc.query("SELECT FIELD_NAME,FIELD_TYPE,FIELD_MEMO,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_ENUM_FLAG,FIELD_ENUM_INDEX,FIELD_PARTITION_FLAG,FIELD_IGNORE_VALUE,FIELD_IGNORE_FLAG FROM TSS_BCOMP_FIELD_NEW WHERE BCOMP_INDEX=? ORDER BY FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_NAME",
             (rs,n)->new FieldRule(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getLong(5),rs.getString(6),rs.getString(7),(Long)rs.getObject(8),rs.getString(9),rs.getString(10),rs.getString(11)),index);
         return new ConfigurationDetail(basics.get(0),sql,fields);
@@ -136,7 +139,22 @@ public class ConfigurationRepository {
     });}
 
     private void insertBasic(BasicConfiguration b){jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE,BCOMP_MODULE,BCOMP_MEMO,BCOMP_RANGE,BCOMP_TIME_NODE,BCOMP_STATE,BCOMP_PARTITION_NUM,BCOMP_DATE_MODE,BCOMP_MAX_PARTITION_NUM,SOURCE_TABLE_NAME,CONFIGURATION_NAME,CONFIGURATION_SCOPE) VALUES(?,?,'2',?,?,?,?,?,?,?,?,?,?,?)",b.bcompIndex(),b.name(),b.module(),b.memo(),b.range(),b.timeNode(),b.state(),1,b.dateMode(),MaxPartitionNum.effective(b.maxPartitionNum()),b.sourceTableName()==null?b.name():b.sourceTableName(),b.configurationName()==null?b.name():b.configurationName(),b.configurationScope());}
-    private void insertSql(long index,TableSqlConfiguration s){jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL) VALUES(?,?,?,?,?)",index,s.origDatabaseId(),s.destDatabaseId(),s.origSql(),s.destSql());}
+    private void insertSql(long index,TableSqlConfiguration sql) {
+        jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL,RECORD_QUERY_CONFIG) VALUES(?,?,?,?,?,?)",
+            index,sql.origDatabaseId(),sql.destDatabaseId(),sql.origSql(),sql.destSql(),writeMapping(sql.recordQuery()));
+    }
+
+    private static RecordQueryMapping readMapping(String value) throws java.sql.SQLException {
+        if (value == null) return null;
+        try { return JSON.readValue(value,RecordQueryMapping.class); }
+        catch (JsonProcessingException error) { throw new java.sql.SQLException("物理表回查映射格式错误",error); }
+    }
+
+    private static String writeMapping(RecordQueryMapping mapping) {
+        if (mapping == null || (mapping.origin() == null && mapping.destination() == null)) return null;
+        try { return JSON.writeValueAsString(mapping); }
+        catch (JsonProcessingException error) { throw new IllegalArgumentException("物理表回查映射无法编码",error); }
+    }
     private void insertFields(long index,List<FieldRule> fields){for(FieldRule f:fields)jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_MEMO,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_ENUM_FLAG,FIELD_ENUM_INDEX,FIELD_PARTITION_FLAG,FIELD_IGNORE_VALUE,FIELD_IGNORE_FLAG) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",index,f.name(),f.type(),f.memo(),f.oldIndex(),f.newIndex(),f.indexFlag(),f.enumFlag(),f.enumIndex(),"0",f.ignoreValue(),f.ignoreFlag());}
 
     ConfigurationOptions options(){

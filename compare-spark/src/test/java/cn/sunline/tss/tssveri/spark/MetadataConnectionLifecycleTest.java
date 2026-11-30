@@ -1,5 +1,6 @@
 package cn.sunline.tss.tssveri.spark;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
@@ -85,6 +86,27 @@ class MetadataConnectionLifecycleTest {
             "The publication connection must be created after distributed reads");
         assertTrue(scenario.connections.stream().allMatch(c->c.closed),"Every metadata connection must close");
         assertTrue(events.stream().anyMatch(e->e.getMessage().getFormattedMessage().contains("phase=COMPLETE")));
+    }
+
+    @Test void freezesMappingBeforeMetadataEditsAndKeepsComparisonUsableWithInvalidSideMapping() throws Exception {
+        execute("""
+            UPDATE TSS_BCOMP_TABLE_SQL_NEW SET RECORD_QUERY_CONFIG='{"origin":{"table":"PHASE_OLD","keys":{"ID":"ID"}},"destination":false}'
+            """);
+        scenario.editBeforePublication="""
+            UPDATE TSS_BCOMP_TABLE_SQL_NEW SET ORIG_SQL='WRONG_TABLE',RECORD_QUERY_CONFIG='{"origin":{"table":"WRONG_TABLE","keys":{"ID":"WRONG_ID"}}}'
+            """;
+
+        SparkHandlerTable.main(arguments());
+
+        assertEquals("3",value("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW"));
+        assertEquals("WRONG_TABLE",value("SELECT ORIG_SQL FROM TSS_BCOMP_TABLE_SQL_NEW"));
+        String persisted=value("SELECT QUERY_CONTEXT_JSON FROM TSS_BCOMP_RESULT_NEW");
+        assertNotNull(persisted,"Publication must persist an immutable context captured before the edit");
+        var mapper=new ObjectMapper();
+        var context=mapper.readTree(persisted);
+        assertEquals("(SELECT ID,VAL FROM PHASE_OLD) old_src",context.path("origin").path("source").asText());
+        assertEquals(mapper.readTree("{\"table\":\"PHASE_OLD\",\"keys\":{\"ID\":\"ID\"}}"),context.path("origin").path("lookup"));
+        assertEquals(mapper.readTree("{\"table\":\"\",\"keys\":{}}"),context.path("destination").path("lookup"));
     }
 
     @Test void doesNotReplayFailedPublicationAndRollsBackToPreviousResult() throws Exception {

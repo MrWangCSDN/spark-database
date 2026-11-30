@@ -15,8 +15,8 @@ import static org.junit.jupiter.api.Assertions.*;
 
 class PatternOverflowPipelineTest {
     private static Row field(String name) {
-        StructType schema=new StructType().add("FIELD_NAME",DataTypes.StringType).add("FIELD_MEMO",DataTypes.StringType).add("FIELD_TYPE",DataTypes.StringType).add("FIELD_IGNORE_FLAG",DataTypes.StringType).add("FIELD_IGNORE_VALUE",DataTypes.StringType).add("FIELD_ENUM_INDEX",DataTypes.IntegerType);
-        return new GenericRowWithSchema(new Object[]{name,name,"1","0",null,null},schema);
+        StructType schema=new StructType().add("FIELD_NAME",DataTypes.StringType).add("FIELD_MEMO",DataTypes.StringType).add("FIELD_TYPE",DataTypes.StringType).add("FIELD_IGNORE_FLAG",DataTypes.StringType).add("FIELD_IGNORE_VALUE",DataTypes.StringType).add("FIELD_ENUM_INDEX",DataTypes.IntegerType).add("FIELD_INDEX_FLAG",DataTypes.StringType);
+        return new GenericRowWithSchema(new Object[]{name,name,"1","0",null,null,"0"},schema);
     }
 
     private static JavaPairRDD<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>> groups(JavaSparkContext spark,int count) {

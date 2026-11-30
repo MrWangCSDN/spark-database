@@ -130,7 +130,7 @@ class DatabaseManagementApiTest {
     @Test void rejectsUpdateWhenWaitingTaskReferencesConnection() throws Exception {
         jdbc.update("insert into TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION) values(7,'db','jdbc:x','u','p','D','0')");
         jdbc.update("insert into TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE) values(22,'c','2')");
-        jdbc.update("insert into TSS_BCOMP_TABLE_SQL_NEW values(22,7,7,'O','N')");
+        jdbc.update("insert into TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL) values(22,7,7,'O','N')");
         jdbc.update("insert into TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE) values(22,'20260920','1','EOD','1')");
 
         mvc.perform(put("/api/databases/7").contentType(APPLICATION_JSON).content("""
@@ -284,7 +284,7 @@ class DatabaseManagementApiTest {
             jdbc.update("INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW VALUES (?,'db','jdbc:x','u','p','D','0',NULL)", id);
         }
         jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE) VALUES(22,'c','2')");
-        jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW VALUES(22,7,8,'O','N')");
+        jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL) VALUES(22,7,8,'O','N')");
     }
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder editConnection(long id) {

@@ -1,0 +1,79 @@
+# 差异样本主键与数据库记录回查升级
+
+本版在每日结果差异样本的每一行增加DB查询。核对主键显示字段名及对应值；“主键相同、字段不同”查两侧，“仅某库存在”只查并展示有数据的那一侧。
+
+默认不勾选“全字段”：按原核对SQL来源和样本原始主键查询，返回主键及本条差异字段（单侧存在时返回配置的核对字段）。勾选后按该主键查询主表的全部物理字段，包括原SQL没有选择的列。复选框不取消主键过滤，不会查询整张业务表。
+
+弹框是只读结果网格，展示列名、行号、NULL、查询时间和每侧状态，支持横向滚动。SQL只能展开和复制，不能修改。查到的是数据库当前记录；业务数据变化后，可能与核对时的差异样本不同。
+
+## 存量库升级
+
+1. 在独立目录使用JDK17及现场BES/openGauss制品库构建。源码ZIP已经内置前端，内网无需Node/npm：
+
+   ```bash
+   bash bin/package.sh -Pspark-3.4 -Dskip.installnodenpm=true -Dskip.npm=true clean
+   ```
+
+2. 构建成功后停止新增任务，等待在途Spark结束，停止BD；备份服务/Spark JAR、现场配置与元数据库。
+3. 连接服务与Spark共用的元数据库/schema，检查以下列，未添加时只执行对应的一份增量：
+
+   - GaussDB/PostgreSQL：`sql/add_bcomp_record_query_context_new.sql`
+   - GDB/MySQL：`sql/add_bcomp_record_query_context_gdb.sql`
+
+   新增`TSS_BCOMP_RESULT_NEW.QUERY_CONTEXT_JSON`和`TSS_BCOMP_TABLE_SQL_NEW.RECORD_QUERY_CONFIG`两个可空文本列。已执行过不得重复执行；GDB DDL隐式提交，部分执行过只补缺列。不要清历史或重跑完整建表脚本。更早版本升级还须按实际结构补齐既有迁移。
+
+4. 同时更新服务JAR、实际`app_resource`指向的Spark JAR和随服务内置的前端，保留现场`config/bd.env`、密码、Jasypt口令、驱动和Spark路径。
+5. 按原流程启动，浏览器强制刷新。用小配置重新比对后验收主键、SQL及DB查询。
+
+服务新增SQL解析依赖`com.github.jsqlparser:jsqlparser:4.9`，源码ZIP的`offline-maven/`附官方JAR、原始POM及校验值。按其中README安装到现场Maven本地仓库，或将相同坐标导入内网制品库后再构建。其余既有依赖沿用现场原制品库。
+
+本次没有新增必填配置参数。新建空库的最新`create_bcomp_new.sql`和`create_bcomp_gdb.sql`已包含两列。
+
+结构检查（GDB/MySQL用`database()`代替`current_schema()`）：
+
+```sql
+SELECT table_name, column_name, data_type
+FROM information_schema.columns
+WHERE table_schema = current_schema()
+  AND ((LOWER(table_name) = 'tss_bcomp_result_new' AND LOWER(column_name) = 'query_context_json')
+    OR (LOWER(table_name) = 'tss_bcomp_table_sql_new' AND LOWER(column_name) = 'record_query_config'))
+ORDER BY table_name;
+```
+
+## 主表和主键映射
+
+简单SQL在所有主键都能准确追踪到同一主表的直接字段时自动识别。联表、别名或计算字段无法可靠追踪时，进入核对配置编辑页，在记录回查设置中分别维护原侧、目标侧的主表和每个核对主键的物理列。
+
+例如配置核对主键为`ACCOUNT_ID`、`SUB_ID`，物理列为`account_no`、`sub_no`：
+
+```json
+{
+  "origin": {
+    "table": "business.account",
+    "keys": {"ACCOUNT_ID": "account_no", "SUB_ID": "sub_no"}
+  },
+  "destination": {
+    "table": "business.account",
+    "keys": {"ACCOUNT_ID": "account_no", "SUB_ID": "sub_no"}
+  }
+}
+```
+
+映射必须覆盖完整复合主键。设置保存后重新执行核对，结果会冻结本次映射。Axon旧格式导入不携带这项可选映射，重新导入后需要重新维护或使用自动识别。映射不改原核对SQL和字段比较规则。
+
+## 历史与查询边界
+
+旧结果没有执行SQL/字段定义/原始键快照，仍能查看原差异数据，但不能可靠回查。页面会明确提示重新核对，不拿当前配置冒充历史SQL。样本过期或同日期被新成功结果替换后，旧样本查询会拒绝。
+
+新结果保存各侧原始键值，NULL用`IS NULL`，保留文本空白和数值类型。NULL/空键可能对应多行，最多返回100行并提示是否还有记录。大文本/二进制值在数据库返回前裁剪，弹框保留全部列名与原类型并明确标记值截断；样本过期后仍可展开复制已保留的执行SQL。单侧返回有界数据；超时、字段过多或不支持的键类型明确提示，不取消过滤降级查询。不能建立服务端只读事务的数据库连接拒绝回查。
+
+后续修改连接URL、用户名或驱动会使旧结果回查提示连接已变化；只轮换密码可以继续查询。后续修改SQL或字段配置不会改写已有结果SQL快照。
+
+## 验收
+
+- 复合主键每个字段名和值正确对应，包括NULL、带空格文本和数值键。
+- 三个差异类别都有逐行DB查询按钮；单侧类别不连接另一侧。
+- 新开弹框全字段默认未勾选；勾选后可见原SQL省略的主表列，仍只查询该主键。
+- 原SQL含JOIN/EXISTS时，默认模式保留查询语义；物理模式依赖明确主表映射。
+- SQL展开/复制在内网HTTP页面可用，结果及SQL不可编辑。
+- 一侧查询失败时保留另一侧成功网格；旧版本、样本已清理和端点变化有明确提示。

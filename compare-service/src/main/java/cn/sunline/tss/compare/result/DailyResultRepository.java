@@ -1,5 +1,6 @@
 package cn.sunline.tss.compare.result;
 
+import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataDbType;
@@ -24,6 +25,7 @@ public class DailyResultRepository {
     private final JdbcTemplate maintenance;
     private final TransactionTemplate transaction;
     private final TransactionTemplate exportTransaction;
+    private final TransactionTemplate recordQueryTransaction;
     private final ObjectMapper json;
     private final MetadataSqlDialect dialect;
     private static final RowMapper<DailyResultSummary> MAPPER=(rs,n)->new DailyResultSummary(
@@ -45,10 +47,14 @@ public class DailyResultRepository {
         exportTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
         exportTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         exportTransaction.setTimeout(30);
+        recordQueryTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
+        recordQueryTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        recordQueryTransaction.setReadOnly(true);
+        recordQueryTransaction.setTimeout(3);
     }
     public record ConnectionGroup(Long originDatabaseId,String originDatabaseName,Long destinationDatabaseId,String destinationDatabaseName,long objectCount) {}
     public record Results(PageResult<DailyResultSummary> results,List<ConnectionGroup> connections) {}
-    public record Sample(String businessKey,JsonNode detail) {}
+    public record Sample(String businessKey,JsonNode detail,long sampleNo) {}
     public record Samples(DailyResultSummary summary,List<Sample> items,long page,int size,long total) {}
     public Results list(String date,int page,int size) {
         return list(date,page,size,null,null,null);
@@ -190,11 +196,11 @@ public class DailyResultRepository {
                 if(counts.isEmpty()) throw ApiException.notFound("PATTERN_NOT_FOUND","该字段组合不存在或结果已更新");
                 total=counts.get(0);
             } else total=switch(type) { case "2" -> summary.destinationSamples();case "3" -> summary.originSamples();default -> summary.differentSamples(); };
-            String sql="SELECT COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND LINE_RESULT=?"
+            String sql="SELECT COMP_INDEX_STR,DETAIL_JSON,SAMPLE_NO FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND LINE_RESULT=?"
                 +(patternId==null?"":" AND PATTERN_ID=?")+" ORDER BY SAMPLE_NO";
             var pageSql=dialect.page(sql,Math.multiplyExact(page,size),size);
             RowMapper<Sample> mapper=(rs,n)->{
-                try { return new Sample(rs.getString(1),json.readTree(rs.getString(2))); }
+                try { return new Sample(rs.getString(1),json.readTree(rs.getString(2)),rs.getLong(3)); }
                 catch(java.io.IOException e){ throw new java.sql.SQLException("差异样本格式错误",e); }
             };
             var pageParams=new ArrayList<Object>();pageParams.add(index);pageParams.add(date);pageParams.add(type);
@@ -204,6 +210,61 @@ public class DailyResultRepository {
             return new Samples(summary,rows,page,size,total);
         });
     }
+    record QueryRun(DailyResultSummary summary,RecordQuerySnapshot context) {}
+    record QueryData(RecordQuerySnapshot context,RecordQuerySnapshot.Sample sample,List<QueryTarget> targets) {}
+    record QueryTarget(boolean origin,Long databaseId,String databaseName,Database database) {
+        String side() { return origin ? "origin" : "destination"; }
+    }
+
+    QueryRun queryRun(long index,String date,String version) {
+        var rows=jdbc.query("SELECT * FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=?",
+            (rs,n)->new QueryRun(MAPPER.mapRow(rs,n),RecordQuerySnapshot.parse(json,rs.getString("QUERY_CONTEXT_JSON"))),index,date);
+        if (rows.isEmpty()) throw ApiException.notFound("RESULT_NOT_FOUND","该核对日期尚无成功发布的结果");
+        var row=rows.get(0);
+        requireVersion(row.summary(),version);
+        return row;
+    }
+
+    void requireCurrentQueryRun(long index,String date,String version) {
+        var summary=exact(index,date);
+        requireVersion(summary,version);
+        requireUnexpired(summary);
+    }
+
+    QueryData recordQueryData(long index,String date,String version,String type,long sampleNo) {
+        return recordQueryTransaction.execute(status->{
+            var run=queryRun(index,date,version);
+            requireUnexpired(run.summary());
+            if (run.context()==null)
+                throw ApiException.unprocessable("KEY_LOOKUP_UNAVAILABLE",RecordQuerySnapshot.unavailableReason(),null);
+            var rows=jdbc.query("""
+                SELECT DETAIL_JSON FROM TSS_BCOMP_DTL_NEW
+                WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND LINE_RESULT=? AND SAMPLE_NO=?
+                """,(rs,n)->rs.getString(1),index,date,type,sampleNo);
+            if (rows.isEmpty()) throw ApiException.notFound("SAMPLE_NOT_FOUND","此样本不存在或已过期");
+            var sample=run.context().sample(json,rows.get(0));
+            var summary=run.summary();
+            var targets=new ArrayList<QueryTarget>(2);
+            if (!"2".equals(type)) targets.add(queryTarget(true,summary.originDatabaseId(),summary.originDatabaseName()));
+            if (!"3".equals(type)) targets.add(queryTarget(false,summary.destinationDatabaseId(),summary.destinationDatabaseName()));
+            return new QueryData(run.context(),sample,List.copyOf(targets));
+        });
+    }
+
+    private static void requireUnexpired(DailyResultSummary summary) {
+        if ("1".equals(summary.detailsExpired())) throw ApiException.conflict("RESULT_EXPIRED","此结果的差异样本已过期");
+    }
+
+    private QueryTarget queryTarget(boolean origin,Long databaseId,String databaseName) {
+        if (databaseId==null) return new QueryTarget(origin,null,databaseName,null);
+        var records=jdbc.query("""
+            SELECT DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION,DATABASE_GENERATERKEY
+            FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID=?
+            """,(rs,n)->new Database(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6)),
+            databaseId);
+        return new QueryTarget(origin,databaseId,databaseName,records.isEmpty()?null:records.get(0));
+    }
+
     /** Only terminal or removed tasks release orphaned attempts; long-running jobs keep their staging rows. */
     public void removeFinishedStages() {
         String terminal=" NOT EXISTS (SELECT 1 FROM TSS_BCOMP_TASK_NEW t"

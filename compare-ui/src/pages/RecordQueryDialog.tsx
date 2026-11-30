@@ -1,0 +1,91 @@
+import { useEffect, useId, useRef } from 'react'
+import type { RecordQueryRequest, RecordQueryResult, RecordQuerySide, RecordQuerySideResult } from '../api/types'
+import { ContentState } from '../components/ContentState'
+import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
+import type { DatabaseLabels } from '../database/labels'
+
+type RecoveryAction = { label: string; onClick: () => void }
+
+export function RecordQueryDialog({ request, names, isPending, data, error, blocked, recovery, onModeChange, onClose }: {
+  request: RecordQueryRequest
+  names: DatabaseLabels
+  isPending: boolean
+  data?: RecordQueryResult
+  error?: string
+  blocked: boolean
+  recovery?: RecoveryAction
+  onModeChange: (allFields: boolean) => void
+  onClose: () => void
+}) {
+  const dialogRef = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  const descriptionId = useId()
+  useEffect(() => {
+    const dialog = dialogRef.current
+    if (!dialog) return
+    const trigger = document.activeElement
+    dialog.showModal()
+    return () => {
+      dialog.close()
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true })
+    }
+  }, [])
+
+  const visibleSides: RecordQuerySide[] = request.type === '3' ? ['origin'] : request.type === '2' ? ['destination'] : ['origin', 'destination']
+  return <dialog className="record-query-dialog" ref={dialogRef} aria-labelledby={titleId} aria-describedby={descriptionId}
+    onCancel={event => { event.preventDefault(); onClose() }}>
+    <header className="record-query-header">
+      <div>
+        <h2 id={titleId}>DB 查询</h2>
+        <p id={descriptionId}>按样本主键只读查询数据库当前记录。核对时的差异值保存在样本表格中。</p>
+      </div>
+      <button type="button" className="button ghost small" onClick={onClose}>关闭</button>
+    </header>
+    <div className="record-query-toolbar">
+      <label><input type="checkbox" checked={request.allFields} disabled={blocked || isPending}
+        onChange={event => onModeChange(event.target.checked)} />主表全部物理字段</label>
+      <span>{request.allFields ? '包含原 SQL 未投影的列' : request.type === '4' ? '显示主键与差异字段' : '显示主键与核对字段'}</span>
+      {data && <time dateTime={data.queriedAt}>查询于 {new Date(data.queriedAt).toLocaleString('zh-CN', { hour12: false })}</time>}
+    </div>
+    <div className="record-query-body" aria-busy={isPending}>
+      {isPending && <ContentState state="loading" title="正在查询数据库" />}
+      {error && <ContentState state="error" title="记录回查失败" description={error}
+        action={recovery && <button type="button" className="button ghost small" onClick={recovery.onClick}>{recovery.label}</button>} />}
+      {data && <div className={visibleSides.length === 2 ? 'record-query-sides dual' : 'record-query-sides'}>
+        {visibleSides.map(side => <RecordQueryResultPanel key={side} name={names[side]} side={side}
+          result={data.sides.find(item => item.side === side)} />)}
+      </div>}
+    </div>
+  </dialog>
+}
+
+function RecordQueryResultPanel({ name, side, result }: {
+  name: string; side: RecordQuerySide; result?: RecordQuerySideResult
+}) {
+  const titleId = useId()
+  return <section className="record-query-side" aria-labelledby={titleId}>
+    <header className="record-side-header">
+      <h3 id={titleId}><small>{side === 'origin' ? '原侧' : '目标侧'}</small>{result?.databaseName?.trim() || name}</h3>
+      {result && !result.errorCode && <span>{result.rows.length.toLocaleString()} 行{result.hasMore ? ' · 还有更多记录' : ''}{result.truncated ? ' · 结果已截断' : ''}</span>}
+    </header>
+    {!result || result.errorCode
+      ? <ContentState state="error" title="数据库查询失败" description={result?.errorMessage || '未取得该侧的查询结果。'} />
+      : <>
+        {!!result.columns.length && <div className="table-wrap record-query-grid" role="region" aria-label="查询结果" tabIndex={0}>
+          <table>
+            <thead><tr><th scope="col">行号</th>{result.columns.map((column, index) => <th key={index} scope="col" title={column.type}>
+              {column.name}<small>{column.type}</small>
+            </th>)}</tr></thead>
+            <tbody>{result.rows.map((row, index) => <tr key={index}>
+              <th scope="row">{index + 1}</th>
+              {row.map((value, column) => <td key={column} className="mono record-query-value">
+                {value === null ? <span className="record-null">NULL</span> : value === '' ? <span className="record-null">（空字符串）</span> : value}
+              </td>)}
+            </tr>)}</tbody>
+          </table>
+        </div>}
+        {!result.rows.length && <p className="record-query-empty">数据库当前没有匹配记录。</p>}
+      </>}
+    {result?.sql && <SqlReadOnlyView sql={result.sql} kind="查询" parameters={result.parameters} />}
+  </section>
+}

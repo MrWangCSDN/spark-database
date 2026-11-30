@@ -128,11 +128,11 @@ public class SparkHandlerTable {
                 Class.forName(args[tssDataSourceDriver]);
                 int maxPartitionNum;
                 int limit;
-                DailyResultPublisher.Context resultContext;
+                DailyResultPublisher.RunConfiguration runConfiguration;
                 try (Connection connectionOut=DriverManager.getConnection(args[tssDataSourceUrl],args[tssDataSourceUser],args[tssDataSourcePassword])) {
                     maxPartitionNum=readMaxPartitionNum(connectionOut,Long.parseLong(args[bcompIndex]));
                     limit=readSampleLimit(connectionOut,Long.parseLong(args[bcompIndex]),sc.conf().get("spark.compare.detailLimit","100"));
-                    resultContext=DailyResultPublisher.context(connectionOut,args);
+                    runConfiguration=DailyResultPublisher.runConfiguration(connectionOut,args);
                 }
                 //获取tssBcompField字段信息（需在获取数据源配置之前，因为分区列从field表中读取）
                 List<Row> tssBcompFieldDataRows = getTssBcompFieldData(sc,args);
@@ -150,16 +150,21 @@ public class SparkHandlerTable {
                 boolean matchByName=Boolean.parseBoolean(sc.conf().get("spark.compare.fieldMatchByName","true"));
                 var classSource=SparkHandlerTable.class.getProtectionDomain().getCodeSource();
                 log.info("字段匹配模式={}, 作业类来源={}",matchByName?"NAME":"POSITION",classSource==null?"unknown":classSource.getLocation());
+                QueryFieldResolver.Resolution originResolution;
+                QueryFieldResolver.Resolution destinationResolution;
                 Class.forName(args[OLD_DRIVER_INDEX]);
                 try(Connection connection=DriverManager.getConnection(args[OLD_URL_INDEX],args[OLD_USER_INDEX],args[OLD_PASSWORD_INDEX])) {
-                    tssBcompFieldDataRows=QueryFieldResolver.resolve(connection,args[OLD_TABLE_INDEX],tssBcompFieldDataRows,
+                    originResolution=QueryFieldResolver.resolveProjection(connection,args[OLD_TABLE_INDEX],tssBcompFieldDataRows,
                         FIELD_OLD_INDEX,"数据库A（源）",matchByName);
                 }
                 Class.forName(args[NEW_DRIVER_INDEX]);
                 try(Connection connection=DriverManager.getConnection(args[NEW_URL_INDEX],args[NEW_USER_INDEX],args[NEW_PASSWORD_INDEX])) {
-                    tssBcompFieldDataRows=QueryFieldResolver.resolve(connection,args[NEW_TABLE_INDEX],tssBcompFieldDataRows,
+                    destinationResolution=QueryFieldResolver.resolveProjection(connection,args[NEW_TABLE_INDEX],originResolution.fields(),
                         FIELD_NEW_INDEX,"数据库B（目标）",matchByName);
                 }
+                tssBcompFieldDataRows=destinationResolution.fields();
+                DailyResultPublisher.Context resultContext=runConfiguration.context().withQueryContext(
+                    RecordQueryContext.freeze(args,tssBcompFieldDataRows,originResolution.columns(),destinationResolution.columns(),runConfiguration.recordQueryConfig()));
 
                 //先校验两侧业务键，避免无效配置触发大表计数。
                 PrimaryKeyHashPlanner.keyPositions(tssBcompFieldDataRows, FIELD_OLD_INDEX);
@@ -289,8 +294,7 @@ public class SparkHandlerTable {
     static FullDifferenceStage.PartitionManifest stagePartition(Connection connection,String run,int part,long attempt,
             Iterator<Tuple2<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>>> groups,List<Row> fields,
             Map<Integer,Set<String>> ignore,HashMap<Integer,HashMap<String,String>> enums) throws Exception {
-        List<String> names=fields.stream().map(field->(String)field.getAs("FIELD_NAME")).toList();
-        List<String> labels=fields.stream().map(field->(String)field.getAs("FIELD_MEMO")).toList();
+        var projection=SampleRow.Projection.from(fields);
         var manifest=new FullDifferenceStage.PartitionManifest(part,attempt);
         try(var writer=new FullDifferenceStage.Writer(connection,run,part,attempt)) {
             while(groups.hasNext()) {
@@ -298,10 +302,7 @@ public class SparkHandlerTable {
                 manifest.totals.matched=Math.addExact(manifest.totals.matched,compared.matched);
                 if(compared.type==null) continue;
                 manifest.totals.countDifference(compared.type,compared.differingFields,compared.differences);
-                CountedRow displayed=compared.origin==null?compared.destination:compared.origin;
-                SampleRow row=SampleRow.of(displayed.businessKey,compared.type,names,labels,
-                    compared.origin==null?null:compared.origin.values,
-                    compared.destination==null?null:compared.destination.values,compared.differingFields);
+                SampleRow row=projection.sample(compared.type,compared.origin,compared.destination,compared.differingFields);
                 FieldPattern pattern="4".equals(compared.type)?new FieldPattern(compared.differingFields):null;
                 writer.append(row,pattern,compared.differences);
             }
@@ -331,17 +332,13 @@ public class SparkHandlerTable {
             List<Row> fields,Map<Integer,Set<String>> ignoreData,HashMap<Integer,HashMap<String,String>> enumMap,int limit,
             Set<String> retainedPatternIds,int patternSampleLimit) {
         ResultAggregate result=new ResultAggregate(limit,retainedPatternIds,patternSampleLimit);
-        List<String> names=fields.stream().map(row -> (String)row.getAs("FIELD_NAME")).collect(Collectors.toList());
-        List<String> labels=fields.stream().map(row -> (String)row.getAs("FIELD_MEMO")).collect(Collectors.toList());
+        var projection=SampleRow.Projection.from(fields);
         while(groups.hasNext()) {
             var compared=compareGroup(groups.next(),fields,ignoreData,enumMap);
             result.matched=Math.addExact(result.matched,compared.matched);
             if(compared.type!=null) {
-                CountedRow displayed=compared.origin==null?compared.destination:compared.origin;
                 result.difference(compared.type,compared.key,compared.differingFields,compared.differences,
-                    ()->SampleRow.of(displayed.businessKey,compared.type,names,labels,
-                        compared.origin==null?null:compared.origin.values,
-                        compared.destination==null?null:compared.destination.values,compared.differingFields));
+                    ()->projection.sample(compared.type,compared.origin,compared.destination,compared.differingFields));
             }
         }
         return result;
