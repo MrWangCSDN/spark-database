@@ -10,7 +10,7 @@ public record BatchRequest(String scope,
                            String sourceBatchId, String requestId, String previewFingerprint,
                            @JsonDeserialize(using = StrictBatchIdDeserializer.class) Long originDatabaseId,
                            @JsonDeserialize(using = StrictBatchIdDeserializer.class) Long destinationDatabaseId,
-                           Boolean useConfigurationDatabases) {
+                           @JsonDeserialize(using = StrictBatchBooleanDeserializer.class) Boolean useConfigurationDatabases) {
     public BatchRequest(String scope, List<Long> configurationIds, List<Long> excludedIds,
                         String taskBusinessDate, String verifyBusinessDate, String timeNode,
                         String sourceBatchId, String requestId, String previewFingerprint,

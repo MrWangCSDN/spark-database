@@ -14,7 +14,9 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.FileSystemResource;
@@ -33,6 +35,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
@@ -206,8 +209,29 @@ class BatchApiTest {
         explicit.remove("useConfigurationDatabases");
         previewError(explicit, 400, "BATCH_CONNECTIONS_REQUIRED");
         previewError(explicit.put("useConfigurationDatabases", false), 400, "BATCH_CONNECTIONS_REQUIRED");
+        previewError(explicit.putNull("useConfigurationDatabases"), 400, "BATCH_CONNECTIONS_REQUIRED");
         assertDatabaseContext(preview(automatic.deepCopy().putNull("originDatabaseId").putNull("destinationDatabaseId")),
             1, "源库", 2, "目标库");
+    }
+
+    @ParameterizedTest
+    @MethodSource("invalidAutomaticConnectionFlags")
+    void automaticConnectionFlagRejectsNonBooleanJson(String endpoint, String invalidValue) throws Exception {
+        keepTwoConnections();
+        configurations(1);
+        var request = automatic(request("ALL"));
+        if (endpoint.equals("/api/batches")) request = submission(request, preview(request));
+        request.set("useConfigurationDatabases", mapper.readTree(invalidValue));
+
+        mvc.perform(post(endpoint).contentType(APPLICATION_JSON).content(request.toString()))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_BATCH_REQUEST"));
+        assertThat(count("TSS_BCOMP_BATCH_NEW")).isZero();
+        assertThat(count("TSS_BCOMP_TASK_NEW")).isZero();
+    }
+
+    private static Stream<Arguments> invalidAutomaticConnectionFlags() {
+        return Stream.of("0", "1", "2", "-1", "1.0", "\"true\"", "\"false\"", "\"1\"", "\"\"", "[]", "[true]", "{}")
+            .flatMap(value -> Stream.of("/api/batches/preview", "/api/batches").map(endpoint -> Arguments.of(endpoint, value)));
     }
 
     @ParameterizedTest
@@ -297,6 +321,7 @@ class BatchApiTest {
         assertThat(preview.path("changedCount").asInt()).isZero();
         assertThat(preview.path("items").get(0).has("configurationChangeUnknown")).isFalse();
         assertThat(create(submission.deepCopy().put("useConfigurationDatabases", false)).path("batchId").asText()).isEqualTo(source);
+        assertThat(create(submission.deepCopy().putNull("useConfigurationDatabases")).path("batchId").asText()).isEqualTo(source);
     }
 
     @Test
