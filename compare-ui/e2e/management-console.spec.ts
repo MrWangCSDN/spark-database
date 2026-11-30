@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { expect, test, type Page } from '@playwright/test'
 import type { BasicConfiguration, BatchRequest, ConfigScriptImportResult, ConfigurationDetail } from '../src/api/types'
 
 const task = {
@@ -6,6 +6,19 @@ const task = {
   taskBatch: '1', timeNode: 'D', createdAt: '20260920120000', startedAt: null, endedAt: null,
   taskState: '1', taskResult: null, failureReason: null, file1Count: null, file2Count: null,
   file1SuccessCount: null, file2SuccessCount: null, file1FailureCount: null, file2FailureCount: null, readMode: '1'
+}
+
+const batchDatabaseContext = { originDatabaseId: 3, originDatabaseName: 'SIT', destinationDatabaseId: 4, destinationDatabaseName: 'UAT' }
+const batchDatabasePage = { items: [
+  { databaseId: 3, databaseName: 'SIT', url: 'jdbc:postgresql://sit.fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true },
+  { databaseId: 4, databaseName: 'UAT', url: 'jdbc:postgresql://uat.fixture.invalid/core?currentSchema=business', user: 'reader', driver: 'org.postgresql.Driver', encryption: '1', passwordConfigured: true }
+], page: 0, size: 100, total: 2 }
+
+async function chooseBatchConnection(page: Page, side: '原侧' | '目标侧', keyword: string, option: string) {
+  const picker = page.getByRole('combobox', { name: `${side}数据库连接` })
+  await picker.click()
+  await picker.fill(keyword)
+  await page.getByRole('option', { name: option, exact: true }).click()
 }
 
 const importResult: ConfigScriptImportResult = {
@@ -128,11 +141,12 @@ for (const theme of ['light', 'dark']) {
         const currentPage = Number(url.searchParams.get('page')), size = Number(url.searchParams.get('size'))
         return route.fulfill({ json: { items: matches.slice(currentPage * size, (currentPage + 1) * size), page: currentPage, size, total: matches.length } })
       }
+      if (url.pathname === '/api/databases') return route.fulfill({ json: batchDatabasePage })
       if (url.pathname === '/api/batches/preview') {
         const body = route.request().postDataJSON() as BatchRequest
         previews.push(body)
         const items = body.configurationIds!.map(id => ({ bcompIndex: id, configurationName: configurations.find(item => item.bcompIndex === id)!.name, module: 'CORE', verifyBusinessDate: body.verifyBusinessDate, timeNode: 'D', ready: true, issueCode: null, issueMessage: null, configurationChanged: false }))
-        return route.fulfill({ json: { fingerprint: 'selected-search', taskBusinessDate: body.taskBusinessDate, verifyBusinessDate: body.verifyBusinessDate, totalCount: items.length, readyCount: items.length, blockedCount: 0, changedCount: 0, items } })
+        return route.fulfill({ json: { fingerprint: 'selected-search', taskBusinessDate: body.taskBusinessDate, verifyBusinessDate: body.verifyBusinessDate, totalCount: items.length, readyCount: items.length, blockedCount: 0, changedCount: 0, items, databaseContext: batchDatabaseContext } })
       }
       return route.fulfill({ status: 404, json: { code: 'NOT_FOUND', message: 'not found', traceId: 'e2e' } })
     })
@@ -166,10 +180,14 @@ for (const theme of ['light', 'dark']) {
     await expect(page.getByRole('checkbox', { name: '选择 初始配置', exact: true })).toBeChecked()
     await page.getByRole('button', { name: '发起所选比对' }).click()
     await expect(page.getByText('已选 22 项配置')).toBeVisible()
+    await expect(page.getByRole('button', { name: '预检配置' })).toBeDisabled()
+    await chooseBatchConnection(page, '原侧', '3', '#3 SIT')
+    await chooseBatchConnection(page, '目标侧', 'uat', '#4 UAT')
     await page.getByRole('button', { name: '预检配置' }).click()
     await expect(page.getByRole('button', { name: '确认发起' })).toBeEnabled()
     expect(previews[0].scope).toBe('SELECTED')
     expect(previews[0].configurationIds).toEqual([8, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121])
+    expect(previews[0]).toMatchObject({ originDatabaseId: 3, destinationDatabaseId: 4 })
   })
 }
 
@@ -276,16 +294,20 @@ test('tests and saves a database connection, then retries cache refresh', async 
 
 test('previews all configurations, excludes a blocked item, creates a batch and opens the task', async ({ page }) => {
   const requests: Record<string, unknown>[] = []
-  const summary = { batchId: '20260922-001', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', createdAt: '20260922120000', sourceBatchId: null, totalCount: 1, waitingCount: 1, runningCount: 0, consistentCount: 0, differenceCount: 0, failedCount: 0, otherCount: 0, endedCount: 0 }
+  const switchedContext = { ...batchDatabaseContext, destinationDatabaseId: 3, destinationDatabaseName: 'SIT' }
+  const summary = { batchId: '20260922-001', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', createdAt: '20260922120000', sourceBatchId: null, totalCount: 1, waitingCount: 1, runningCount: 0, consistentCount: 0, differenceCount: 0, failedCount: 0, cancelledCount: 0, otherCount: 0, endedCount: 0, databaseContext: switchedContext }
   const ready = { bcompIndex: 8, configurationName: '客户余额核对', module: 'CORE', timeNode: 'D', verifyBusinessDate: '20260922', ready: true, issueCode: null, issueMessage: null, configurationChanged: false }
   await page.route(/^http:\/\/127\.0\.0\.1:4173\/api\//, async route => {
     const url = new URL(route.request().url())
-    if (url.pathname.endsWith('/database-context')) return route.fulfill({ json: { originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat' } })
+    if (url.pathname === '/api/databases') return route.fulfill({ json: batchDatabasePage })
+    if (url.pathname.endsWith('/database-context')) return route.fulfill({ json: { ...switchedContext, contextSource: 'TASK_SNAPSHOT' } })
     if (url.pathname === '/api/batches/preview') {
       const body = route.request().postDataJSON(); requests.push(body)
       const excluded = body.excludedIds?.includes(9)
       const items = excluded ? [ready] : [ready, { ...ready, bcompIndex: 9, configurationName: '未配置主键表', ready: false, issueCode: 'BUSINESS_KEY_REQUIRED', issueMessage: '请设置核对主键' }]
-      return route.fulfill({ json: { fingerprint: 'preview-1', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', totalCount: items.length, readyCount: 1, blockedCount: excluded ? 0 : 1, changedCount: 0, items } })
+      const databaseContext = body.destinationDatabaseId === 3 ? switchedContext : batchDatabaseContext
+      const fingerprint = body.destinationDatabaseId === 3 ? 'preview-2' : 'preview-1'
+      return route.fulfill({ json: { fingerprint, taskBusinessDate: '20260922', verifyBusinessDate: '20260922', totalCount: items.length, readyCount: 1, blockedCount: excluded ? 0 : 1, changedCount: 0, items, databaseContext } })
     }
     if (url.pathname === '/api/batches' && route.request().method() === 'POST') { requests.push(route.request().postDataJSON()); return route.fulfill({ json: summary, status: 201 }) }
     if (url.pathname === '/api/batches/20260922-001') return route.fulfill({ json: summary })
@@ -294,18 +316,30 @@ test('previews all configurations, excludes a blocked item, creates a batch and 
   })
   await page.goto('/batches/new')
   await page.getByLabel('任务业务日期').fill('20260922')
+  await expect(page.getByRole('button', { name: '预检配置' })).toBeDisabled()
+  await chooseBatchConnection(page, '原侧', 'sit', '#3 SIT')
+  await chooseBatchConnection(page, '目标侧', '4', '#4 UAT')
   await page.getByRole('button', { name: '预检配置' }).click()
+  const preview = page.getByRole('region', { name: '预检结果' })
+  await expect(preview).toContainText('原侧 #3 SIT → 目标侧 #4 UAT')
   await expect(page.getByRole('button', { name: '确认发起' })).toBeDisabled()
   await page.getByRole('checkbox', { name: '排除 未配置主键表' }).check()
   await page.getByRole('button', { name: '排除勾选的 1 项并重新预检' }).click()
   await expect(page.getByRole('button', { name: '确认发起' })).toBeEnabled()
+  await chooseBatchConnection(page, '目标侧', 'SIT', '#3 SIT')
+  await expect(preview).toHaveCount(0)
+  await page.getByRole('button', { name: '预检配置' }).click()
+  await expect(preview).toContainText('原侧 #3 SIT → 目标侧 #3 SIT')
   await page.getByRole('button', { name: '确认发起' }).click()
   await expect(page).toHaveURL('/batches/20260922-001')
   await expect(page.getByRole('heading', { name: '批次详情' })).toBeVisible()
   await expect(page.getByRole('progressbar')).toHaveAttribute('value', '0')
-  expect(requests[0]).toEqual({ scope: 'ALL', taskBusinessDate: '20260922', verifyBusinessDate: '20260922' })
-  expect(requests[2]).toMatchObject({ excludedIds: [9], previewFingerprint: 'preview-1' })
-  expect(requests[2].requestId).toBeTruthy()
+  await expect(page.getByText('原侧 #3 SIT → 目标侧 #3 SIT')).toBeVisible()
+  expect(requests[0]).toEqual({ scope: 'ALL', taskBusinessDate: '20260922', verifyBusinessDate: '20260922', originDatabaseId: 3, destinationDatabaseId: 4 })
+  expect(requests[1]).toMatchObject({ ...requests[0], excludedIds: [9] })
+  expect(requests[2]).toMatchObject({ ...requests[1], destinationDatabaseId: 3 })
+  expect(requests[3]).toMatchObject({ ...requests[2], previewFingerprint: 'preview-2' })
+  expect(requests[3].requestId).toBeTruthy()
   await expect(page.getByRole('link', { name: '查看任务' })).toHaveAttribute('href', '/tasks/8/20260920/1/D?batchId=20260922-001')
 })
 

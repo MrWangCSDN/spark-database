@@ -1,8 +1,10 @@
 package cn.sunline.tss.compare.batch;
 
+import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataDbType;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import cn.sunline.tss.compare.task.TaskDatabaseContext;
 import cn.sunline.tss.compare.task.TaskSummary;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -36,7 +38,18 @@ public class BatchRepository {
           SUM(CASE WHEN t.TASK_STATE='4' THEN 1 ELSE 0 END),
           SUM(CASE WHEN t.TASK_STATE='5' THEN 1 ELSE 0 END),
           SUM(CASE WHEN
-        """ + KNOWN_STATE + " THEN 0 ELSE 1 END) " + ITEM_JOIN;
+        """ + KNOWN_STATE + """
+          THEN 0 ELSE 1 END),
+          COUNT(*) AS joined_items,
+          COUNT(CASE WHEN t.BCOMP_TIME_NODE=i.TIME_NODE
+            AND t.ORIGIN_DATABASE_ID>0 AND t.DESTINATION_DATABASE_ID>0
+            AND NULLIF(TRIM(t.ORIGIN_DATABASE_NAME),'') IS NOT NULL
+            AND NULLIF(TRIM(t.DESTINATION_DATABASE_NAME),'') IS NOT NULL THEN 1 END) AS recorded_items,
+          MIN(t.ORIGIN_DATABASE_ID) AS min_origin_id, MAX(t.ORIGIN_DATABASE_ID) AS max_origin_id,
+          MIN(t.ORIGIN_DATABASE_NAME) AS min_origin_name, MAX(t.ORIGIN_DATABASE_NAME) AS max_origin_name,
+          MIN(t.DESTINATION_DATABASE_ID) AS min_destination_id, MAX(t.DESTINATION_DATABASE_ID) AS max_destination_id,
+          MIN(t.DESTINATION_DATABASE_NAME) AS min_destination_name, MAX(t.DESTINATION_DATABASE_NAME) AS max_destination_name
+        """ + ITEM_JOIN;
     private static final String SUMMARY_GROUP = " GROUP BY b.BATCH_ID,b.TASK_BUSI_DATE,b.VERIFY_BUSINESS_DATE,b.CREATED_AT,b.SOURCE_BATCH_ID,b.TOTAL_COUNT ";
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
@@ -65,17 +78,9 @@ public class BatchRepository {
     Map<Long, Configuration> configurations(List<Long> ids) {
         String placeholders = placeholders(ids.size());
         List<Map<String, String>> basics = jdbc.query("""
-            SELECT c.*,s.ORIG_DATABASE_ID,s.DEST_DATABASE_ID,s.ORIG_SQL,s.DEST_SQL,
-              o.DATABASE_ID AS O_ID,o.DATABASE_NAME AS O_NAME,o.DATABASE_URL AS O_URL,
-              o.DATABASE_USER AS O_USER,o.DATABASE_PASSWORD AS O_PASSWORD,o.DATABASE_DRIVER AS O_DRIVER,
-              o.DATABASE_ENCRYPTION AS O_ENCRYPTION,o.DATABASE_GENERATERKEY AS O_KEY,
-              d.DATABASE_ID AS D_ID,d.DATABASE_NAME AS D_NAME,d.DATABASE_URL AS D_URL,
-              d.DATABASE_USER AS D_USER,d.DATABASE_PASSWORD AS D_PASSWORD,d.DATABASE_DRIVER AS D_DRIVER,
-              d.DATABASE_ENCRYPTION AS D_ENCRYPTION,d.DATABASE_GENERATERKEY AS D_KEY
+            SELECT c.*,s.ORIG_SQL,s.DEST_SQL
             FROM TSS_BCOMP_CONF_NEW c
             LEFT JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=c.BCOMP_INDEX
-            LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW o ON o.DATABASE_ID=s.ORIG_DATABASE_ID
-            LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW d ON d.DATABASE_ID=s.DEST_DATABASE_ID
             WHERE c.BCOMP_TYPE='2' AND c.BCOMP_INDEX IN (
             """ + placeholders + ") ORDER BY c.BCOMP_INDEX", (rs, n) -> strings(rs), ids.toArray());
         var fields = new HashMap<Long, List<Map<String, String>>>();
@@ -89,6 +94,21 @@ public class BatchRepository {
             result.put(id, new Configuration(row, fields.getOrDefault(id, List.of())));
         }
         return result;
+    }
+
+    Map<Long, DatabaseEndpoint> databases(long originId, long destinationId) {
+        var endpoints = new HashMap<Long, DatabaseEndpoint>();
+        jdbc.query("""
+            SELECT DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,
+              DATABASE_ENCRYPTION,DATABASE_GENERATERKEY
+            FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID IN (?,?)
+            """, rs -> {
+                long id = rs.getLong(1);
+                var database = new Database(rs.getString(3), rs.getString(4), rs.getString(5),
+                    rs.getString(6), rs.getString(7), rs.getString(8));
+                endpoints.put(id, new DatabaseEndpoint(id, rs.getString(2), database));
+            }, originId, destinationId);
+        return endpoints;
     }
 
     Set<Long> activeConfigurationIds(List<Long> ids, String date) {
@@ -120,11 +140,17 @@ public class BatchRepository {
         var taskRows = new ArrayList<Object[]>();
         for (var prepared : items) {
             var item = prepared.preview();
+            var context = prepared.databaseContext();
             itemRows.add(new Object[]{batchId, item.bcompIndex(), item.configurationName(), item.module(), item.timeNode(), item.verifyBusinessDate(), prepared.configurationHash()});
-            taskRows.add(new Object[]{item.bcompIndex(), date, batchId, item.timeNode(), item.verifyBusinessDate(), createdAt});
+            taskRows.add(new Object[]{item.bcompIndex(), date, batchId, item.timeNode(), item.verifyBusinessDate(), createdAt,
+                context.originDatabaseId(), context.originDatabaseName(), context.destinationDatabaseId(), context.destinationDatabaseName()});
         }
         jdbc.batchUpdate("INSERT INTO TSS_BCOMP_BATCH_ITEM_NEW(BATCH_ID,BCOMP_INDEX,CONFIGURATION_NAME,CONFIGURATION_MODULE,TIME_NODE,VERIFY_BUSINESS_DATE,CONFIGURATION_HASH) VALUES(?,?,?,?,?,?,?)", itemRows);
-        jdbc.batchUpdate("INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,VERIFY_BUSINESS_DATE,CREATE_DATETIME,TASK_STATE) VALUES(?,?,?,?,?,?,'1')", taskRows);
+        jdbc.batchUpdate("""
+            INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,VERIFY_BUSINESS_DATE,
+              CREATE_DATETIME,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,TASK_STATE)
+            VALUES(?,?,?,?,?,?,?,?,?,?,'1')
+            """, taskRows);
     }
 
     BatchSummary find(String batchId) {
@@ -188,13 +214,29 @@ public class BatchRepository {
     }
     private static BatchSummary summary(ResultSet rs) throws SQLException {
         return new BatchSummary(rs.getString(1), rs.getString(2), rs.getString(3), rs.getString(4), rs.getString(5),
-            rs.getInt(6), rs.getInt(7), rs.getInt(8), rs.getInt(9), rs.getInt(10), rs.getInt(11), rs.getInt(12), rs.getInt(13), rs.getInt(9)+rs.getInt(10)+rs.getInt(11)+rs.getInt(12));
+            rs.getInt(6), rs.getInt(7), rs.getInt(8), rs.getInt(9), rs.getInt(10), rs.getInt(11), rs.getInt(12), rs.getInt(13),
+            rs.getInt(9)+rs.getInt(10)+rs.getInt(11)+rs.getInt(12), summaryDatabaseContext(rs));
+    }
+
+    private static TaskDatabaseContext summaryDatabaseContext(ResultSet rs) throws SQLException {
+        int count = rs.getInt("TOTAL_COUNT");
+        if (count <= 0 || rs.getInt("joined_items") != count || rs.getInt("recorded_items") != count) return null;
+        long originId = rs.getLong("min_origin_id");
+        long destinationId = rs.getLong("min_destination_id");
+        String originName = rs.getString("min_origin_name");
+        String destinationName = rs.getString("min_destination_name");
+        if (originId != rs.getLong("max_origin_id") || destinationId != rs.getLong("max_destination_id")
+            || !originName.equals(rs.getString("max_origin_name")) || !destinationName.equals(rs.getString("max_destination_name"))) {
+            return null;
+        }
+        return new TaskDatabaseContext(originId, originName, destinationId, destinationName);
     }
 
     record Configuration(Map<String, String> values, List<Map<String, String>> fields) {
         String value(String key) { return values.get(key); }
     }
+    record DatabaseEndpoint(long id, String name, Database connection) {}
     record SourceItem(long index, String name, String module, String timeNode, String verifyDate, String configurationHash) {}
     record ExistingRequest(String batchId, String requestHash) {}
-    record PreparedItem(BatchPreviewItem preview, String configurationHash) {}
+    record PreparedItem(BatchPreviewItem preview, String configurationHash, TaskDatabaseContext databaseContext) {}
 }

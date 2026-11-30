@@ -25,7 +25,8 @@ export type BatchScope = 'ALL' | 'SELECTED' | 'FAILED'
 export type BatchTaskStatus = 'ALL' | 'WAITING' | 'RUNNING' | 'CONSISTENT' | 'DIFFERENCE' | 'FAILED' | 'CANCELLED' | 'OTHER'
 export interface BatchRequest {
   scope: BatchScope; configurationIds?: number[]; excludedIds?: number[]; taskBusinessDate?: string;
-  verifyBusinessDate?: string; timeNode?: string; sourceBatchId?: string; requestId?: string; previewFingerprint?: string
+  verifyBusinessDate?: string; timeNode?: string; sourceBatchId?: string; requestId?: string; previewFingerprint?: string;
+  originDatabaseId: number; destinationDatabaseId: number
 }
 export interface BatchPreviewItem {
   bcompIndex: number; configurationName: string; module: string | null; timeNode: string | null;
@@ -33,18 +34,21 @@ export interface BatchPreviewItem {
 }
 export interface BatchPreview {
   fingerprint: string; taskBusinessDate: string; verifyBusinessDate: string | null; totalCount: number;
-  readyCount: number; blockedCount: number; changedCount: number; items: BatchPreviewItem[]
+  readyCount: number; blockedCount: number; changedCount: number; items: BatchPreviewItem[];
+  databaseContext: TaskDatabaseContext
 }
 export interface BatchSummary {
   batchId: string; taskBusinessDate: string; verifyBusinessDate: string | null; createdAt: string; sourceBatchId: string | null;
   totalCount: number; waitingCount: number; runningCount: number; consistentCount: number; differenceCount: number;
-  failedCount: number; cancelledCount: number; otherCount: number; endedCount: number
+  failedCount: number; cancelledCount: number; otherCount: number; endedCount: number;
+  databaseContext: TaskDatabaseContext | null
 }
 export interface BatchRuntime { tasksEnabled: boolean; concurrency: number; maxBatchSize: number }
 
 export interface TaskDatabaseContext {
   originDatabaseId: number | null; originDatabaseName: string | null;
-  destinationDatabaseId: number | null; destinationDatabaseName: string | null
+  destinationDatabaseId: number | null; destinationDatabaseName: string | null;
+  contextSource?: 'TASK_SNAPSHOT' | 'CONFIGURATION_FALLBACK'
 }
 
 export interface DailyResult extends TaskDatabaseContext {

@@ -25,6 +25,14 @@ export function databaseLabels(context?: TaskDatabaseContext): DatabaseLabels {
   return { origin, destination }
 }
 
+export function databaseConnectionLabel(id: number | null, name: string | null): string {
+  return [id == null ? null : `#${id}`, name?.trim()].filter(Boolean).join(' ') || '名称不可用'
+}
+
+export function databaseConnectionDirection(context: TaskDatabaseContext): string {
+  return `原侧 ${databaseConnectionLabel(context.originDatabaseId, context.originDatabaseName)} → 目标侧 ${databaseConnectionLabel(context.destinationDatabaseId, context.destinationDatabaseName)}`
+}
+
 // SparkHandlerTable: 2 = origin missing, 3 = destination missing, 4 = differing values.
 export function differenceLabel(code: string, names: DatabaseLabels): string {
   return ({ '2': `仅 ${names.destination} 存在`, '3': `仅 ${names.origin} 存在`, '4': '值不一致', '5': '可解释差异' } as Record<string, string>)[code] ?? `未知结果（${code}）`

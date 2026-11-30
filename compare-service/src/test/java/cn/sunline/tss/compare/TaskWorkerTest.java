@@ -39,6 +39,36 @@ class TaskWorkerTest {
         worker = new TaskWorker(repository, configs, new JobArguments(env), launcher, env); worker.start();
     }
     @AfterEach void cleanup() { if(worker != null) worker.stop(); }
+    @Test void chosenConnectionsSurviveWorkerRecreationAndLeaveConfigurationDefaultsUnchanged() {
+        jdbc.update("insert into TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION) values(3,'jdbc:chosen-origin','origin-user','','D','0'),(4,'jdbc:chosen-destination','destination-user','','D','0')");
+        addTask("chosen");
+        jdbc.update("update TSS_BCOMP_TASK_NEW set ORIGIN_DATABASE_ID=3,ORIGIN_DATABASE_NAME='SIT',DESTINATION_DATABASE_ID=4,DESTINATION_DATABASE_NAME='UAT'");
+        repository=new LegacyRepository(jdbc.getDataSource(),30);configs=new ConfigStore(repository);
+        var submitted=new java.util.concurrent.atomic.AtomicReference<String[]>();
+        start(args->{submitted.set(args.clone());jdbc.update("update TSS_BCOMP_TASK_NEW set TASK_STATE='3',TASK_RESULT='2',FILE1_ACOUNT=1,FILE2_ACOUNT=1");});
+        worker.runOne();
+        assertThat(submitted.get()).hasSize(21);
+        assertThat(submitted.get()[10]).isEqualTo("jdbc:chosen-origin");
+        assertThat(submitted.get()[15]).isEqualTo("jdbc:chosen-destination");
+        assertThat(submitted.get()[11]).isEqualTo("origin-user");
+        assertThat(submitted.get()[16]).isEqualTo("destination-user");
+        assertThat(submitted.get()[14]).isEqualTo("T");assertThat(submitted.get()[19]).isEqualTo("T");
+        assertThat(jdbc.queryForObject("select ORIG_DATABASE_ID from TSS_BCOMP_TABLE_SQL_NEW",Long.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select DEST_DATABASE_ID from TSS_BCOMP_TABLE_SQL_NEW",Long.class)).isEqualTo(1);
+    }
+    @Test void incompleteConnectionSnapshotFailsWithoutLaunchingDefaultDatabases() {
+        addTask("partial");jdbc.update("update TSS_BCOMP_TASK_NEW set ORIGIN_DATABASE_ID=3");
+        var launched=new java.util.concurrent.atomic.AtomicBoolean();start(args->launched.set(true));worker.runOne();
+        assertThat(launched).isFalse();
+        assertThat(jdbc.queryForObject("select TASK_STATE from TSS_BCOMP_TASK_NEW",String.class)).isEqualTo("4");
+        assertThat(jdbc.queryForObject("select FTASK_REASON from TSS_BCOMP_TASK_NEW",String.class)).contains("TASK_DATABASE_CONTEXT_INVALID");
+    }
+    @Test void missingSelectedDatabaseNeverFallsBackToExistingDefaultConnection() {
+        addTask("missing");jdbc.update("update TSS_BCOMP_TASK_NEW set ORIGIN_DATABASE_ID=30,DESTINATION_DATABASE_ID=40");
+        var launched=new java.util.concurrent.atomic.AtomicBoolean();start(args->launched.set(true));worker.runOne();
+        assertThat(launched).isFalse();
+        assertThat(jdbc.queryForObject("select TASK_STATE from TSS_BCOMP_TASK_NEW",String.class)).isEqualTo("4");
+    }
     @Test void failedSubmissionIsRecordedWithoutKillingWorker() {
         var logger=(Logger)LoggerFactory.getLogger(TaskWorker.class);var events=new ListAppender<ILoggingEvent>();events.start();logger.addAppender(events);
         try {

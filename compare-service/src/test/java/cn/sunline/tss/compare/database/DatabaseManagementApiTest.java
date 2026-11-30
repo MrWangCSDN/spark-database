@@ -138,6 +138,39 @@ class DatabaseManagementApiTest {
             """)).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("DATABASE_IN_USE"));
     }
 
+    @Test void activeTasksProtectSelectedConnectionsInsteadOfDefaults() throws Exception {
+        insertConnectionsAndDefaults();
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE,ORIGIN_DATABASE_ID,DESTINATION_DATABASE_ID)
+            VALUES (22,'20260920','snapshot','EOD','1',9,10)
+            """);
+        expectConnectionInUse(9);
+        expectConnectionInUse(10);
+        mvc.perform(editConnection(7)).andExpect(status().isOk());
+        mvc.perform(editConnection(8)).andExpect(status().isOk());
+
+        jdbc.update("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='2'");
+        jdbc.update("DELETE FROM TSS_BCOMP_TABLE_SQL_NEW WHERE BCOMP_INDEX=22");
+        expectConnectionInUse(9);
+        expectConnectionInUse(10);
+
+        jdbc.update("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4'");
+        mvc.perform(editConnection(9)).andExpect(status().isOk());
+        mvc.perform(editConnection(10)).andExpect(status().isOk());
+    }
+
+    @Test void partialTaskSnapshotProtectsKnownConnectionAndBothDefaults() throws Exception {
+        insertConnectionsAndDefaults();
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE,ORIGIN_DATABASE_ID)
+            VALUES (22,'20260920','partial','EOD','1',9)
+            """);
+        expectConnectionInUse(7);
+        expectConnectionInUse(8);
+        expectConnectionInUse(9);
+        mvc.perform(editConnection(10)).andExpect(status().isOk());
+    }
+
     @Test void listsWithoutPasswordOrKeyProperties() throws Exception {
         jdbc.update("insert into TSS_BCOMP_DATABASE_CONFIG_NEW values(7,'db','jdbc:x','u','cipher','D','1','key')");
         String response = mvc.perform(get("/api/databases"))
@@ -244,5 +277,24 @@ class DatabaseManagementApiTest {
             {"databaseId":7,"databaseName":"saved","url":"jdbc:test","user":"reader","driver":"test.Driver","encryption":"1","newPassword":"secret"}
             """))
             .andExpect(status().isCreated());
+    }
+
+    private void insertConnectionsAndDefaults() {
+        for (int id : new int[]{7, 8, 9, 10}) {
+            jdbc.update("INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW VALUES (?,'db','jdbc:x','u','p','D','0',NULL)", id);
+        }
+        jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE) VALUES(22,'c','2')");
+        jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW VALUES(22,7,8,'O','N')");
+    }
+
+    private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder editConnection(long id) {
+        return put("/api/databases/{id}", id).contentType(APPLICATION_JSON).content("""
+            {"databaseId":%d,"databaseName":"updated","url":"jdbc:y","user":"u","driver":"D","encryption":"0"}
+            """.formatted(id));
+    }
+
+    private void expectConnectionInUse(long id) throws Exception {
+        mvc.perform(editConnection(id))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("DATABASE_IN_USE"));
     }
 }

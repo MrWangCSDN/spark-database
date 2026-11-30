@@ -5,7 +5,7 @@ import { api, query } from '../api/client'
 import type { DifferenceSummary, PageResult, TaskSummary, TaskDatabaseContext } from '../api/types'
 import { ContentState } from '../components/ContentState'
 import { StatusBadge } from '../components/StatusBadge'
-import { databaseLabels, differenceLabel, differenceReason } from '../database/labels'
+import { databaseConnectionDirection, databaseLabels, differenceLabel, differenceReason } from '../database/labels'
 import { Pagination } from '../components/Pagination'
 import { formatTime } from './TasksPage'
 
@@ -18,11 +18,16 @@ export function TaskDetailPage() {
   const [page, setPage] = useState(0), [expanded, setExpanded] = useState<string | null>(null), [tab, setTab] = useState<DetailTab>(searchParams.get('tab') === 'execution' ? 'execution' : 'differences')
   const task = useQuery({ queryKey: ['task', identity], queryFn: () => api<TaskSummary>(`/api/tasks/${identity}`) })
   const differences = useQuery({ queryKey: ['differences', identity, page], queryFn: () => api<PageResult<DifferenceSummary>>(query(`/api/tasks/${identity}/differences`, { page, size: 20 })), enabled: task.isSuccess && !task.data?.resultDate })
-  const context = useQuery({ queryKey: ['task-database-context', identity], queryFn: () => api<TaskDatabaseContext>(`/api/tasks/${identity}/database-context`), enabled: task.isSuccess && !task.data?.resultDate })
+  const context = useQuery({ queryKey: ['task-database-context', identity], queryFn: () => api<TaskDatabaseContext>(`/api/tasks/${identity}/database-context`), enabled: task.isSuccess })
   const names = databaseLabels(context.data)
+  const databaseInfo = context.data ? <>
+    <p className="database-direction">{databaseConnectionDirection(context.data)}</p>
+    {context.data.contextSource === 'CONFIGURATION_FALLBACK' && <p className="muted">当前配置回退值，原任务连接未记录。</p>}
+  </> : <p className="muted">{context.isError ? '数据库名称读取失败，暂以数据库 A / B 标识。' : '正在读取数据库名称…'}</p>
   const item = task.data
   if (item?.resultDate) return <div className="page"><Link className="back-link" to={sourceBatch ? `/batches/${encodeURIComponent(sourceBatch)}` : '/tasks'}>← 返回任务列表</Link>
     <div className="page-heading compact"><div><h1>{item.configurationName}</h1><p>核对业务日期 {item.resultDate} · 批次 {item.taskBatch}</p></div><StatusBadge value={item.taskState} /></div>
+    {databaseInfo}
     <div className="notice"><div><strong>该任务采用每日汇总和限额明细</strong><p>同一核对日期仅保留最近一次成功执行的明细。重新执行失败时保留上一次成功结果；首次执行尚未成功时没有可查看的结果。</p></div></div>
     {item.failureReason && <div className="notice error" role="alert">{item.failureReason}</div>}
     <Link className="button primary" to={`/results/${item.bcompIndex}/${item.resultDate}?sourceBatch=${encodeURIComponent(item.taskBatch)}&sourceDate=${item.taskBusinessDate}`}>查看该日期最新成功结果</Link>
@@ -32,7 +37,7 @@ export function TaskDetailPage() {
     <div className="page-heading compact"><div><span className="eyebrow">TASK DETAIL</span><h1>{item?.configurationName ?? '任务详情'}</h1><p>{item ? `#${item.bcompIndex} · ${item.taskBusinessDate} · 批次 ${item.taskBatch} · 时点 ${item.timeNode}` : '正在读取任务…'}</p></div>{item && <div className="heading-status"><StatusBadge value={item.taskState} /><StatusBadge value={item.taskResult} kind="result" taskState={item.taskState} /></div>}</div>
     {task.isLoading && <ContentState state="loading" title="正在加载任务详情" />}
     {task.isError && <ContentState state="error" title="任务详情加载失败" description="无法读取当前任务，请返回列表后重试。" />}
-    {item && <><p className="muted">{context.isError ? '数据库名称读取失败，暂以数据库 A / B 标识。' : context.isLoading ? '正在读取数据库名称…' : '按当前配置显示数据库名称；历史任务的连接配置可能已变更。'}</p><section className="facts result-facts" aria-label="任务结果摘要"><div><span>{names.origin} 总量</span><strong>{item.file1Count ?? '—'}</strong></div><div><span>{names.destination} 总量</span><strong>{item.file2Count ?? '—'}</strong></div><div><span>{names.origin} 缺失或值不一致</span><strong>{item.file1FailureCount ?? '—'}</strong></div><div><span>{names.destination} 缺失或值不一致</span><strong>{item.file2FailureCount ?? '—'}</strong></div></section>
+    {item && <>{databaseInfo}<section className="facts result-facts" aria-label="任务结果摘要"><div><span>{names.origin} 总量</span><strong>{item.file1Count ?? '—'}</strong></div><div><span>{names.destination} 总量</span><strong>{item.file2Count ?? '—'}</strong></div><div><span>{names.origin} 缺失或值不一致</span><strong>{item.file1FailureCount ?? '—'}</strong></div><div><span>{names.destination} 缺失或值不一致</span><strong>{item.file2FailureCount ?? '—'}</strong></div></section>
       <div className="detail-tabs" role="tablist" aria-label="任务详情视图"><button role="tab" aria-label="差异明细" aria-selected={tab === 'differences'} aria-controls="differences-panel" onClick={() => setTab('differences')}>差异明细 <span>{differences.data?.total ?? 0}</span></button><button role="tab" aria-selected={tab === 'execution'} aria-controls="execution-panel" onClick={() => setTab('execution')}>执行信息</button></div>
       {tab === 'differences' ? <section id="differences-panel" className="detail-panel" role="tabpanel"><div className="section-heading"><div><h2>差异明细</h2><p>业务键、差异类型以及两侧原始拼接内容。</p></div><span>{differences.data?.total ?? 0} 条</span></div>
         {differences.isLoading && <ContentState state="loading" title="正在加载差异明细" />}{differences.isError && <ContentState state="error" title="差异明细加载失败" />}{differences.data?.total === 0 && <ContentState state={item.taskState === '3' && item.taskResult === '2' ? 'success' : 'empty'} title="没有差异数据" description={item.taskState === '3' && item.taskResult === '2' ? '当前任务结果一致。' : item.taskState === '4' ? '任务执行失败，请查看执行信息中的原因。' : item.taskState === '5' ? '任务已取消，没有发布新的核对结果。' : '尚无可展示的差异明细，请以任务执行状态和核对结果为准。'} />}

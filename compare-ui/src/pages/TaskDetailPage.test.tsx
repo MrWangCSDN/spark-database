@@ -63,3 +63,16 @@ test('keeps results readable when database names cannot be loaded', async () => 
   expect(screen.getByText('值不一致')).toBeVisible()
   expect(screen.getByText('数据库 A（名称不可用） 总量')).toBeVisible()
 })
+
+test('shows when a daily-mode task uses current configuration as its connection fallback', async () => {
+  server.use(
+    http.get('/api/tasks/8/20260920/1/D', () => HttpResponse.json({ ...task, resultDate: '20260920' })),
+    http.get('/api/tasks/8/20260920/1/D/database-context', () => HttpResponse.json({
+      originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat',
+      contextSource: 'CONFIGURATION_FALLBACK'
+    }))
+  )
+  renderPage(<TaskDetailPage />, '/tasks/8/20260920/1/D')
+  expect(await screen.findByText(/当前配置回退/)).toBeVisible()
+  expect(screen.getByText(/原侧 #1 sit → 目标侧 #2 uat/)).toBeVisible()
+})

@@ -7,6 +7,9 @@ import java.util.*;
 
 /** Publish summary, bounded samples and task completion in one metadata transaction. */
 final class DailyResultPublisher {
+    static final class TaskDatabaseContextException extends SQLException {
+        TaskDatabaseContextException(String reason) {super("TASK_DATABASE_CONTEXT_INVALID: "+reason);}
+    }
     record Context(String code,String module,String reviserName,String reviserUsername,Long originId,String originName,Long destinationId,String destinationName,
                    String sourceTableName,String configurationDisplayName,String configurationScope) {
         Context(String code,String module,String reviserName,String reviserUsername,Long originId,String originName,Long destinationId,String destinationName) {
@@ -22,6 +25,25 @@ final class DailyResultPublisher {
             try(var rs=ps.executeQuery()) {
                 if(!rs.next()) throw new SQLException("任务结果配置不存在");
                 return new Context(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getObject(5,Long.class),rs.getString(6),rs.getObject(7,Long.class),rs.getString(8),rs.getString(9),rs.getString(10),rs.getString(11));
+            }
+        }
+    }
+    static Context context(Connection connection,String[] args) throws SQLException {
+        long index=Long.parseLong(args[6]);
+        Context configured=context(connection,index);
+        try(var ps=connection.prepareStatement("SELECT ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME FROM TSS_BCOMP_TASK_NEW WHERE BCOMP_INDEX=? AND TASK_BUSI_DATE=? AND TASK_BATCH=? AND BCOMP_TIME_NODE=?")) {
+            ps.setLong(1,index);ps.setString(2,args[7]);ps.setString(3,args[8]);ps.setString(4,args[9]);
+            try(var rs=ps.executeQuery()) {
+                if(!rs.next())throw new TaskDatabaseContextException("任务连接记录不存在");
+                Long origin=rs.getObject(1,Long.class),destination=rs.getObject(3,Long.class);
+                String originName=rs.getString(2),destinationName=rs.getString(4);
+                if(rs.next())throw new TaskDatabaseContextException("任务连接记录不唯一");
+                if(origin==null && destination==null)return configured;
+                if(origin==null || destination==null || origin<=0 || destination<=0)
+                    throw new TaskDatabaseContextException("任务两侧连接快照不完整");
+                return new Context(configured.code(),configured.module(),configured.reviserName(),configured.reviserUsername(),
+                    origin,originName,destination,destinationName,configured.sourceTableName(),
+                    configured.configurationDisplayName(),configured.configurationScope());
             }
         }
     }

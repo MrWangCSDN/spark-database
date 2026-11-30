@@ -31,45 +31,45 @@
 
 **Files:** Task.java, task/TaskDatabaseContext.java; sql/add_bcomp_task_database_context_{new,gdb}.sql, create_bcomp_{new,gdb}.sql; service legacy-schema.sql and NewSchemaTest/TaskDatabaseMigrationTest.
 **Interfaces:** Task retains 5-arg constructor and adds nullable Long originDatabaseId,String originDatabaseName,Long destinationDatabaseId,String destinationDatabaseName. TaskDatabaseContext adds nullable String contextSource and retains 4-arg constructor. SQL column names exactly Global Constraints.
-- [ ] Write and run RED migration tests applying to populated old task table, preserving rows and nullable legacy fields; GDB/PG mode. Test new full schemas.
-- [ ] Implement four nullable columns and DTO compatibility without changing task identity or 21 parameters.
-- [ ] Run migration/schema checks GREEN, commit task-owned files only.
+- [x] Write and run RED migration tests applying to populated old task table, preserving rows and nullable legacy fields; GDB/PG mode. Test new full schemas.
+- [x] Implement four nullable columns and DTO compatibility without changing task identity or 21 parameters.
+- [x] Run migration/schema checks GREEN, commit task-owned files only.
 
 ### Task 2: Batch request, validation, snapshots and occupancy (backend delegate)
 
 **Files:** batch/* DTO/service/repository/controller; database/DatabaseManagementRepository.java; BatchApiTest and DatabaseManagementApiTest or new targeted integration tests.
 **Interfaces:** BatchRequest appends Long originDatabaseId,Long destinationDatabaseId (9-arg compatibility constructor only for existing internal call sites). BatchPreview/BatchSummary append TaskDatabaseContext databaseContext (compat constructors). PreparedItem gains effective connection context. Root supplies Task/schema/contextSource record.
-- [ ] Write RED API tests: missing/one/invalid IDs, override 3/4 instead of default1/2, same pair allowed, missing/default-invalid connections, chosen record mutation, idempotence, FAILED explicit override/unknown, endpoint occupation.
-- [ ] Normalize pair for every scope, validate actual effective connection records and hash them; persist four columns per task in original create transaction. No default-ID updates.
-- [ ] Add batch context computed from complete uniformly recorded task set, null if unknown/mixed/missing; existing counts stay unchanged. Include effective names in preview/create.
-- [ ] Extend waiting/running database inUse to actual task IDs, legacy both-null fallback; partial snapshot conservatively protects referenced/default IDs.
-- [ ] Run scoped backend tests GREEN. Coordinate Maven runs with root to avoid same target writes; report exact evidence, do not commit other owners' files.
+- [x] Write RED API tests: missing/one/invalid IDs, override 3/4 instead of default1/2, same pair allowed, missing/default-invalid connections, chosen record mutation, idempotence, FAILED explicit override/unknown, endpoint occupation.
+- [x] Normalize pair for every scope, validate actual effective connection records and hash them; persist four columns per task in original create transaction. No default-ID updates.
+- [x] Add batch context computed from complete uniformly recorded task set, null if unknown/mixed/missing; existing counts stay unchanged. Include effective names in preview/create.
+- [x] Extend waiting/running database inUse to actual task IDs, legacy both-null fallback; partial snapshot conservatively protects referenced/default IDs.
+- [x] Run scoped backend tests GREEN. Coordinate Maven runs with root to avoid same target writes; report exact evidence, do not commit other owners' files.
 
 ### Task 3: Runtime and publisher identity (root)
 
 **Files:** LegacyRepository.java, TaskWorker.java as needed; task/TaskManagementRepository.java and Service; Spark DailyResultPublisher.java/SparkHandlerTable.java and affected fixtures/tests.
 **Interfaces:** Task from Task1; repository.sql(Task) chooses task pair over defaults but retains config SQL. Task API databaseContext receives full 4-part identity, uses contextSource TASK_SNAPSHOT/CONFIGURATION_FALLBACK. Production publisher uses context(Connection,String[] args), legacy overload permitted for old tests.
-- [ ] Write RED tests pinning chosen3/4 Worker arguments, restart claim, legacy fallback and half-snapshot failure.
-- [ ] Implement snapshot resolution in service execution/API; do not print secret values. Full task identity in context query.
-- [ ] Write RED real H2/Spark publication tests: default1/2 vs task3/4, assert actual counts and result identity for sampled/full modes, NULL-key regressions retained.
-- [ ] Implement context selection and update shared Spark fixtures for schema migration. Keep 21 parameter checks.
-- [ ] Run scoped service/Spark checks GREEN and commit root-owned changes.
+- [x] Write RED tests pinning chosen3/4 Worker arguments, restart claim, legacy fallback and half-snapshot failure.
+- [x] Implement snapshot resolution in service execution/API; do not print secret values. Full task identity in context query.
+- [x] Write RED real H2/Spark publication tests: default1/2 vs task3/4, assert actual counts and result identity for sampled/full modes, NULL-key regressions retained.
+- [x] Implement context selection and update shared Spark fixtures for schema migration. Keep 21 parameter checks.
+- [x] Run scoped service/Spark checks GREEN and commit root-owned changes.
 
 ### Task 4: Shared batch UI and end-to-end request checks (frontend delegate)
 
 **Files:** compare-ui/src/api/types.ts; BatchCreatePage/BatchDetailPage/TaskDetailPage and tests as needed, components/DatabaseConnectionSelect.tsx; test/server.ts; e2e/management-console.spec.ts; existing styles only minimal consistent additions.
 **Interfaces:** pair fields/contexts from Tasks1/2, GET databases pagination; contextSource optional for legacy response. ALL/SELECTED empty initial selection, FAILED uniform snapshot prefill via GET batch summary else required empty selection.
-- [ ] Write RED behavioral tests for both mandatory selectors, >100 choices, same ID, loading/empty/failure, pair in preview/create, invalidation/requestId and FAILED prefill/unknown.
-- [ ] Implement reusable searchable ID/name choice, query key ['databases','options'], complete paginated loading with explicit error states. Preserve current batch date/exclusion behavior.
-- [ ] Display direction and effective connection on preview/batch detail, task fallback label where applicable. Do not imply live connectivity checks.
-- [ ] Update affected UI/E2E fixtures to include real two connections/pair contexts, test actual request bodies and selection switching.
-- [ ] Run UI suite/build/E2E GREEN and report results, commit only UI ownership if requested by root.
+- [x] Write RED behavioral tests for both mandatory selectors, >100 choices, same ID, loading/empty/failure, pair in preview/create, invalidation/requestId and FAILED prefill/unknown.
+- [x] Implement reusable searchable ID/name choice, query key ['databases','options'], complete paginated loading with explicit error states. Preserve current batch date/exclusion behavior.
+- [x] Display direction and effective connection on preview/batch detail, task fallback label where applicable. Do not imply live connectivity checks.
+- [x] Update affected UI/E2E fixtures to include real two connections/pair contexts, test actual request bodies and selection switching.
+- [x] Run UI suite/build/E2E GREEN and report results, commit only UI ownership if requested by root.
 
 ### Task 5: Integration, verification, design sync and delivery (root)
 
 **Files:** README/docs migration guide, plan checkboxes, canonical Obsidian three docs/overview/index/log, credential-free source ZIP in target.
-- [ ] Read combined diffs and run full service+Spark3.4 tests with 1 external DB skip allowed; UI suite/build/E2E.
+- [x] Read combined diffs and run full service+Spark3.4 tests with 1 external DB skip allowed; UI suite/build/E2E.
 - [ ] Fresh whole-branch code review including actual selected endpoint, metadata consistency and DDL upgrade path. Fix actionable issues with meaningful RED/GREEN.
-- [ ] Document four-column migration and simultaneous service/Spark/UI upgrade, explicit old client requirement, no config/env changes and result overwrite boundary.
+- [x] Document four-column migration and simultaneous service/Spark/UI upgrade, explicit old client requirement, no config/env changes and result overwrite boundary.
 - [ ] Sync approved design status/implementation evidence through isolated clean vault and non-force push per its rules.
 - [ ] Commit all verified application changes; build source ZIP embedding fresh UI, include upgrade steps, check exact source identity/CRC/hash and exclusion of runtime credentials/targets.

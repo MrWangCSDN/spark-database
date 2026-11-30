@@ -6,6 +6,7 @@ import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.configuration.CacheReloader;
 import cn.sunline.tss.compare.database.JdbcCurrentSchemaPolicy;
+import cn.sunline.tss.compare.task.TaskDatabaseContext;
 import cn.sunline.tss.compare.task.TaskSummary;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -79,14 +80,14 @@ public class BatchService {
                 try {
                     prepared = prepare(normalized);
                 } catch (ApiException exception) {
-                    // A previously reviewed set can disappear or outgrow its limit before submission.
-                    if (Set.of("EMPTY_BATCH", "BATCH_TOO_LARGE", "BATCH_NOT_FOUND", "INVALID_BATCH_REQUEST").contains(exception.code())) {
-                        throw ApiException.conflict("BATCH_PREVIEW_STALE", "执行范围已变化，请重新预检");
+                    if (Set.of("EMPTY_BATCH", "BATCH_TOO_LARGE", "BATCH_NOT_FOUND", "INVALID_BATCH_REQUEST",
+                        "BATCH_DATABASE_NOT_FOUND", "CONFIGURATION_INCOMPLETE", "CURRENT_SCHEMA_REQUIRED").contains(exception.code())) {
+                        throw stalePreview();
                     }
                     throw exception;
                 }
                 if (!prepared.preview().fingerprint().equals(request.previewFingerprint())) {
-                    throw ApiException.conflict("BATCH_PREVIEW_STALE", "配置、任务状态或执行范围已变化，请重新预检");
+                    throw stalePreview();
                 }
                 if (prepared.preview().blockedCount() > 0) {
                     throw ApiException.conflict("BATCH_NOT_READY", "存在不可执行项，请修复或明确排除后重新预检");
@@ -159,6 +160,11 @@ public class BatchService {
         selected.removeAll(request.excludedIds());
         if (selected.isEmpty()) throw ApiException.badRequest("EMPTY_BATCH", "没有可发起的配置或失败项，请调整执行范围");
         ids = new ArrayList<>(selected);
+        var databases = repository.databases(request.originDatabaseId(), request.destinationDatabaseId());
+        var origin = requireEndpoint(databases.get(request.originDatabaseId()), "原侧");
+        var destination = requireEndpoint(databases.get(request.destinationDatabaseId()), "目标侧");
+        var context = new TaskDatabaseContext(origin.id(), origin.name(), destination.id(), destination.name());
+        String connectionsHash = hash(List.of(origin, destination));
         var configurations = repository.configurations(ids);
         var active = repository.activeConfigurationIds(ids, date);
         var prepared = new ArrayList<BatchRepository.PreparedItem>();
@@ -170,7 +176,7 @@ public class BatchService {
             String time = source == null ? request.timeNode() : source.timeNode();
             if (time == null && configuration != null) time = configuration.value("BCOMP_TIME_NODE");
             String itemDate = source == null ? verifyDate : source.verifyDate();
-            String configurationHash = hash(configuration == null ? "missing:" + id : configuration);
+            String configurationHash = hash(List.of(configuration == null ? "missing:" + id : configuration, connectionsHash));
             boolean configurationChanged = source != null && !source.configurationHash().equals(configurationHash);
             Issue issue = validateConfiguration(configuration, time, itemDate);
             if (issue == null && active.contains(id)) issue = new Issue("TASK_ALREADY_ACTIVE", "相同配置和业务日期已有等待或运行任务，请等待结束");
@@ -179,14 +185,30 @@ public class BatchService {
             String module = configuration == null ? (source == null ? null : source.module()) : configuration.value("BCOMP_MODULE");
             var item = new BatchPreviewItem(id, name, module, time, itemDate, issue == null,
                 issue == null ? null : issue.code(), issue == null ? null : issue.message(), configurationChanged);
-            prepared.add(new BatchRepository.PreparedItem(item, configurationHash));
+            prepared.add(new BatchRepository.PreparedItem(item, configurationHash, context));
             if (issue != null) blocked++;
             if (configurationChanged) changed++;
         }
         String fingerprint = hash(Arrays.asList(request, date, verifyDate, prepared));
         var preview = new BatchPreview(fingerprint, date, verifyDate, prepared.size(), prepared.size()-blocked, blocked, changed,
-            prepared.stream().map(BatchRepository.PreparedItem::preview).toList());
+            prepared.stream().map(BatchRepository.PreparedItem::preview).toList(), context);
         return new PreparedBatch(preview, prepared);
+    }
+
+    private BatchRepository.DatabaseEndpoint requireEndpoint(BatchRepository.DatabaseEndpoint endpoint, String side) {
+        if (endpoint == null) {
+            throw ApiException.unprocessable("BATCH_DATABASE_NOT_FOUND", side + "数据库连接已不存在，请重新选择", null);
+        }
+        var connection = endpoint.connection();
+        if (blank(endpoint.name()) || blank(connection.url()) || blank(connection.user()) || blank(connection.driver())) {
+            throw ApiException.unprocessable("CONFIGURATION_INCOMPLETE", side + "数据库连接配置不完整，请检查名称、地址、用户和驱动", null);
+        }
+        try {
+            JdbcCurrentSchemaPolicy.requireValid(connection.url(), connection.driver());
+        } catch (ApiException exception) {
+            throw ApiException.unprocessable(exception.code(), side + exception.getMessage(), null);
+        }
+        return endpoint;
     }
 
     private Issue validateConfiguration(BatchRepository.Configuration configuration, String timeNode, String verifyDate) {
@@ -202,15 +224,6 @@ public class BatchService {
             || configuration.fields().isEmpty()) return incomplete();
         if (timeNode == null || !SIMPLE.matcher(timeNode).matches()) return new Issue("INVALID_TIME_NODE", "缺少有效时点，请填写统一时点或修正配置（1～20位字母、数字、点、下划线或横线）");
         if ("2".equals(configuration.value("BCOMP_DATE_MODE")) && !validDate(verifyDate)) return incomplete();
-        for (String side : List.of("O", "D")) {
-            if (blank(configuration.value(side + "_ID")) || blank(configuration.value(side + "_URL"))
-                || blank(configuration.value(side + "_USER")) || blank(configuration.value(side + "_DRIVER"))) return incomplete();
-            try {
-                JdbcCurrentSchemaPolicy.requireValid(configuration.value(side + "_URL"), configuration.value(side + "_DRIVER"));
-            } catch (ApiException exception) {
-                return new Issue("CURRENT_SCHEMA_REQUIRED", "两侧 GaussDB/PostgreSQL 连接都需要填写非空 currentSchema");
-            }
-        }
         var oldPositions = new HashSet<Long>();
         var newPositions = new HashSet<Long>();
         var names = new HashSet<String>();
@@ -238,6 +251,12 @@ public class BatchService {
 
     private NormalizedRequest normalize(BatchRequest request) {
         if (request == null || request.scope() == null || !Set.of("ALL", "SELECTED", "FAILED").contains(request.scope())) throw invalid("请选择全部配置、指定配置或失败项");
+        Long originId = request.originDatabaseId();
+        Long destinationId = request.destinationDatabaseId();
+        if (originId == null || destinationId == null) {
+            throw ApiException.badRequest("BATCH_CONNECTIONS_REQUIRED", "请选择原侧和目标侧数据库连接");
+        }
+        if (originId <= 0 || destinationId <= 0) throw invalid("数据库连接编号必须为正整数");
         List<Long> ids = normalizeIds(request.configurationIds());
         List<Long> excluded = normalizeIds(request.excludedIds());
         String date = trimToNull(request.taskBusinessDate());
@@ -256,7 +275,7 @@ public class BatchService {
             if ("SELECTED".equals(request.scope()) && ids.isEmpty()) throw ApiException.badRequest("EMPTY_BATCH", "请至少选择一项核对配置");
             if (time != null && !SIMPLE.matcher(time).matches()) throw invalid("统一时点必须为1～20位字母、数字、点、下划线或横线");
         }
-        return new NormalizedRequest(request.scope(), ids, excluded, date, verifyDate, time, source);
+        return new NormalizedRequest(request.scope(), ids, excluded, date, verifyDate, time, source, originId, destinationId);
     }
 
     private static List<Long> normalizeIds(List<Long> values) {
@@ -292,13 +311,17 @@ public class BatchService {
     private static String trimToNull(String value) { return blank(value) ? null : value.trim(); }
     private static boolean blank(String value) { return value == null || value.isBlank(); }
     private static String valueOrEmpty(String value) { return value == null ? "" : value; }
-    private static Issue incomplete() { return new Issue("CONFIGURATION_INCOMPLETE", "核对基本信息、查询SQL、字段或两侧数据库连接不完整"); }
+    private static Issue incomplete() { return new Issue("CONFIGURATION_INCOMPLETE", "核对基本信息、查询SQL或字段不完整"); }
     private static ApiException invalid(String message) { return ApiException.badRequest("INVALID_BATCH_REQUEST", message); }
+    private static ApiException stalePreview() {
+        return ApiException.conflict("BATCH_PREVIEW_STALE", "配置、数据库连接、任务状态或执行范围已变化，请重新预检");
+    }
     private static ApiException tooLarge() { return ApiException.badRequest("BATCH_TOO_LARGE", "单个批次最多允许5000项，请分批发起"); }
 
     public record RuntimeSettings(boolean tasksEnabled, int concurrency, int maxBatchSize) {}
     private record NormalizedRequest(String scope, List<Long> configurationIds, List<Long> excludedIds,
-                                     String taskBusinessDate, String verifyBusinessDate, String timeNode, String sourceBatchId) {}
+                                     String taskBusinessDate, String verifyBusinessDate, String timeNode, String sourceBatchId,
+                                     long originDatabaseId, long destinationDatabaseId) {}
     private record PreparedBatch(BatchPreview preview, List<BatchRepository.PreparedItem> items) {}
     private record Issue(String code, String message) {}
 }

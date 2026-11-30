@@ -43,7 +43,16 @@ public class DatabaseManagementRepository {
     }
 
     boolean inUse(long id) {
-        Integer count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW t JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=t.BCOMP_INDEX WHERE t.TASK_STATE IN ('1','2') AND (s.ORIG_DATABASE_ID=? OR s.DEST_DATABASE_ID=?)",Integer.class,id,id);
+        Integer count = jdbc.queryForObject("""
+            SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW t
+            LEFT JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=t.BCOMP_INDEX
+            WHERE t.TASK_STATE IN ('1','2')
+              AND (t.ORIGIN_DATABASE_ID=? OR t.DESTINATION_DATABASE_ID=? OR (
+                (t.ORIGIN_DATABASE_ID IS NULL OR t.DESTINATION_DATABASE_ID IS NULL
+                  OR t.ORIGIN_DATABASE_ID<=0 OR t.DESTINATION_DATABASE_ID<=0)
+                AND (s.ORIG_DATABASE_ID=? OR s.DEST_DATABASE_ID=?)
+              ))
+            """, Integer.class, id, id, id, id);
         return count!=null&&count>0;
     }
 

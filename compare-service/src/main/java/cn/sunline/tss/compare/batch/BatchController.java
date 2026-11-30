@@ -50,7 +50,7 @@ public class BatchController {
 
     @ExceptionHandler({HttpMessageNotReadableException.class, MethodArgumentTypeMismatchException.class})
     public ResponseEntity<ApiError> malformedRequest(Exception exception) {
-        return ResponseEntity.badRequest().body(new ApiError("INVALID_BATCH_REQUEST", "请求格式不合法，请检查配置编号、日期和分页参数",
+        return ResponseEntity.badRequest().body(new ApiError("INVALID_BATCH_REQUEST", "请求格式不合法，请检查配置编号、数据库连接编号、日期和分页参数",
             UUID.randomUUID().toString().replace("-", "").substring(0, 16)));
     }
 }

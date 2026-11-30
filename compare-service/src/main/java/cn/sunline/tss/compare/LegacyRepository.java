@@ -26,7 +26,8 @@ public class LegacyRepository {
     public synchronized Task claim() {
         return transaction.execute(status -> {
             // 原Spark最终更新不区分时点，故不能领取三元身份有多行的任务。
-            String sql = "SELECT t.BCOMP_INDEX,t.TASK_BUSI_DATE,t.TASK_BATCH,t.BCOMP_TIME_NODE,t.VERIFY_BUSINESS_DATE "
+            String sql = "SELECT t.BCOMP_INDEX,t.TASK_BUSI_DATE,t.TASK_BATCH,t.BCOMP_TIME_NODE,t.VERIFY_BUSINESS_DATE,"
+                + "t.ORIGIN_DATABASE_ID,t.ORIGIN_DATABASE_NAME,t.DESTINATION_DATABASE_ID,t.DESTINATION_DATABASE_NAME "
                 + "FROM TSS_BCOMP_TASK_NEW t WHERE t.TASK_STATE='1' "
                 + "AND NOT EXISTS(SELECT 1 FROM TSS_BCOMP_TASK_NEW r WHERE r.BCOMP_INDEX=t.BCOMP_INDEX AND r.TASK_STATE='2' AND COALESCE(NULLIF(r.VERIFY_BUSINESS_DATE,''),r.TASK_BUSI_DATE)=COALESCE(NULLIF(t.VERIFY_BUSINESS_DATE,''),t.TASK_BUSI_DATE)) "
                 + "AND EXISTS (SELECT 1 FROM TSS_BCOMP_CONF_NEW c WHERE c.BCOMP_INDEX=t.BCOMP_INDEX AND c.BCOMP_TYPE='2') "
@@ -61,10 +62,13 @@ public class LegacyRepository {
             reason, now(), task.index(), task.date(), task.batch());
     }
     public SqlConfig sql(Task task) {
+        Long origin=task.originDatabaseId(),destination=task.destinationDatabaseId();
+        if((origin==null)!=(destination==null) || (origin!=null&&(origin<=0||destination<=0)))
+            throw new IllegalStateException("TASK_DATABASE_CONTEXT_INVALID: 任务两侧连接快照不完整");
         Integer fields = jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FIELD_NEW WHERE BCOMP_INDEX=?", Integer.class, task.index());
         if (fields == null || fields == 0) throw new IllegalStateException("核对字段配置为空");
         return jdbc.queryForObject("SELECT ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL FROM TSS_BCOMP_TABLE_SQL_NEW WHERE BCOMP_INDEX=?",
-            (rs,n) -> new SqlConfig(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4)), task.index());
+            (rs,n) -> new SqlConfig(origin==null?rs.getLong(1):origin,destination==null?rs.getLong(2):destination,rs.getString(3),rs.getString(4)), task.index());
     }
     public ConfigStore.Snapshot loadConfiguration() {
         return transaction.execute(status -> {
@@ -77,7 +81,8 @@ public class LegacyRepository {
         });
     }
     private static Task task(ResultSet rs) throws SQLException {
-        return new Task(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5));
+        return new Task(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),
+            nullableLong(rs,6),rs.getString(7),nullableLong(rs,8),rs.getString(9));
     }
     private static Long nullableLong(ResultSet rs,int column) throws SQLException {
         long value=rs.getLong(column);return rs.wasNull()?null:value;

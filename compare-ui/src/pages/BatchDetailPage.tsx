@@ -8,9 +8,12 @@ import { ContentState } from '../components/ContentState'
 import { PageHeader } from '../components/PageHeader'
 import { Pagination } from '../components/Pagination'
 import { StatusBadge } from '../components/StatusBadge'
+import { databaseConnectionDirection } from '../database/labels'
 import { formatTime } from './TasksPage'
 
-const filters: Array<{ value: BatchTaskStatus; label: string; count: keyof BatchSummary }> = [
+type CountField = { [Key in keyof BatchSummary]: BatchSummary[Key] extends number ? Key : never }[keyof BatchSummary]
+
+const filters: Array<{ value: BatchTaskStatus; label: string; count: CountField }> = [
   { value: 'ALL', label: '全部', count: 'totalCount' }, { value: 'WAITING', label: '等待', count: 'waitingCount' },
   { value: 'RUNNING', label: '运行中', count: 'runningCount' }, { value: 'CONSISTENT', label: '一致', count: 'consistentCount' },
   { value: 'DIFFERENCE', label: '有差异', count: 'differenceCount' }, { value: 'FAILED', label: '执行失败', count: 'failedCount' },
@@ -37,6 +40,7 @@ export function BatchDetailPage() {
     {stop.isError && <p className="form-error" role="alert">停止失败：{stop.error.message}</p>}
     {summary.isLoading && <ContentState state="loading" title="正在加载批次" />}{summary.isError && <ContentState state="error" title="批次加载失败" description={summary.error.message} action={<button className="button ghost small" onClick={refresh}>重新加载</button>} />}
     {batch && <><div className="facts"><div><span>任务业务日期</span><strong>{batch.taskBusinessDate}</strong></div><div><span>核验业务日期</span><strong>{batch.verifyBusinessDate || '按任务配置'}</strong></div><div><span>创建时间</span><strong>{formatTime(batch.createdAt)}</strong></div><div><span>来源批次</span><strong>{batch.sourceBatchId ? <Link className="row-link" to={`/batches/${encodeURIComponent(batch.sourceBatchId)}`}>{batch.sourceBatchId}</Link> : '首次发起'}</strong></div></div>
+      <p className="database-direction">{batch.databaseContext ? databaseConnectionDirection(batch.databaseContext) : '历史连接未完整记录'}</p>
       <section className="batch-completion" aria-label="批次进度"><BatchProgress batch={batch} /><p>进度按已结束的任务数统计；有差异表示已完成比对，执行失败需要排查后重新发起。</p></section>
       <div className="batch-filters" role="group" aria-label="任务状态筛选">{filters.map(filter => <button key={filter.value} type="button" aria-pressed={status === filter.value} onClick={() => setParams(filter.value === 'ALL' ? {} : { status: filter.value })}>{filter.label}<strong>{batch[filter.count]}</strong></button>)}</div>
     </>}

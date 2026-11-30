@@ -79,16 +79,25 @@ public class TaskManagementRepository {
         return rows.size() == 1 ? rows.get(0) : null;
     }
 
-    TaskDatabaseContext databaseContext(long index) {
+    TaskDatabaseContext databaseContext(long index,String date,String batch,String timeNode) {
         List<TaskDatabaseContext> rows = jdbc.query("""
-            SELECT s.ORIG_DATABASE_ID,o.DATABASE_NAME,s.DEST_DATABASE_ID,d.DATABASE_NAME
-            FROM TSS_BCOMP_TABLE_SQL_NEW s
+            SELECT t.ORIGIN_DATABASE_ID,t.ORIGIN_DATABASE_NAME,t.DESTINATION_DATABASE_ID,t.DESTINATION_DATABASE_NAME,
+              s.ORIG_DATABASE_ID,o.DATABASE_NAME,s.DEST_DATABASE_ID,d.DATABASE_NAME
+            FROM TSS_BCOMP_TASK_NEW t
+            LEFT JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=t.BCOMP_INDEX
             LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW o ON o.DATABASE_ID=s.ORIG_DATABASE_ID
             LEFT JOIN TSS_BCOMP_DATABASE_CONFIG_NEW d ON d.DATABASE_ID=s.DEST_DATABASE_ID
-            WHERE s.BCOMP_INDEX=?
-            """, (rs, n) -> new TaskDatabaseContext(nullableLong(rs, 1), rs.getString(2),
-                nullableLong(rs, 3), rs.getString(4)), index);
-        return rows.size() == 1 ? rows.get(0) : new TaskDatabaseContext(null, null, null, null);
+            WHERE t.BCOMP_INDEX=? AND t.TASK_BUSI_DATE=? AND t.TASK_BATCH=? AND t.BCOMP_TIME_NODE=?
+            """, (rs, n) -> {
+                Long origin=nullableLong(rs,1),destination=nullableLong(rs,3);
+                if(origin==null&&destination==null)
+                    return new TaskDatabaseContext(nullableLong(rs,5),rs.getString(6),nullableLong(rs,7),rs.getString(8),"CONFIGURATION_FALLBACK");
+                if(origin==null||destination==null||origin<=0||destination<=0)
+                    throw cn.sunline.tss.compare.api.ApiException.conflict("TASK_DATABASE_CONTEXT_INVALID","任务两侧连接快照不完整");
+                return new TaskDatabaseContext(origin,rs.getString(2),destination,rs.getString(4),"TASK_SNAPSHOT");
+            }, index,date,batch,timeNode);
+        if(rows.size()!=1)throw cn.sunline.tss.compare.api.ApiException.conflict("TASK_DATABASE_CONTEXT_INVALID","任务连接记录不存在或不唯一");
+        return rows.get(0);
     }
 
     boolean identityExists(long index, String date, String batch) {

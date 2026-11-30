@@ -132,7 +132,7 @@ public class SparkHandlerTable {
                 try (Connection connectionOut=DriverManager.getConnection(args[tssDataSourceUrl],args[tssDataSourceUser],args[tssDataSourcePassword])) {
                     maxPartitionNum=readMaxPartitionNum(connectionOut,Long.parseLong(args[bcompIndex]));
                     limit=readSampleLimit(connectionOut,Long.parseLong(args[bcompIndex]),sc.conf().get("spark.compare.detailLimit","100"));
-                    resultContext=DailyResultPublisher.context(connectionOut,Long.parseLong(args[bcompIndex]));
+                    resultContext=DailyResultPublisher.context(connectionOut,args);
                 }
                 //获取tssBcompField字段信息（需在获取数据源配置之前，因为分区列从field表中读取）
                 List<Row> tssBcompFieldDataRows = getTssBcompFieldData(sc,args);

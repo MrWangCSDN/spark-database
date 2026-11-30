@@ -66,7 +66,7 @@ public class TaskManagementService {
 
     public TaskDatabaseContext databaseContext(long index, String date, String batch, String timeNode) {
         exact(index, date, batch, timeNode);
-        return repository.databaseContext(index);
+        return repository.databaseContext(index,date,batch,timeNode);
     }
 
     public PageResult<DifferenceSummary> differences(long index, String date, String batch,

@@ -57,7 +57,9 @@ final class SparkFailureDiagnostics {
                 String state=sqlFailure.getSQLState();
                 if(state!=null&&SQL_STATE.matcher(state).matches()) value.append(" [SQLSTATE=").append(state).append(']');
             }
-            if(includeFieldMessage&&cause instanceof QueryFieldResolver.FieldResolutionException) {
+            if(cause instanceof DailyResultPublisher.TaskDatabaseContextException) {
+                value.append(" [TASK_DATABASE_CONTEXT_INVALID 任务两侧连接快照无效]");
+            } else if(includeFieldMessage&&cause instanceof QueryFieldResolver.FieldResolutionException) {
                 String message=cause.getMessage();
                 if(message!=null) value.append("（").append(message.replace('\n',' ').replace('\r',' ')).append("）");
             } else if(cause instanceof OutOfMemoryError) {

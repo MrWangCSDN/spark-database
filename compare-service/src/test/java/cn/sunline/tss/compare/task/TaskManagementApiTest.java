@@ -183,7 +183,8 @@ class TaskManagementApiTest {
             .andExpect(jsonPath("$.originDatabaseName").value("uat"))
             .andExpect(jsonPath("$.destinationDatabaseId").value(1))
             .andExpect(jsonPath("$.destinationDatabaseName").value("sit"))
-            .andExpect(jsonPath("$.length()").value(4));
+            .andExpect(jsonPath("$.contextSource").value("CONFIGURATION_FALLBACK"))
+            .andExpect(jsonPath("$.length()").value(5));
         jdbc.update("delete from TSS_BCOMP_DATABASE_CONFIG_NEW where DATABASE_ID=2");
         mvc.perform(get("/api/tasks/22/20260920/001/EOD/database-context"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.originDatabaseId").value(2))
@@ -193,6 +194,27 @@ class TaskManagementApiTest {
             .andExpect(status().isOk()).andExpect(jsonPath("$.originDatabaseId").isEmpty());
         mvc.perform(get("/api/tasks/22/20260920/001/OTHER/database-context"))
             .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("TASK_NOT_FOUND"));
+    }
+
+    @Test void taskConnectionContextUsesItsFullIdentityAndFrozenNames() throws Exception {
+        mvc.perform(post("/api/tasks").contentType(APPLICATION_JSON).content(taskRequest())).andExpect(status().isCreated());
+        mvc.perform(post("/api/tasks").contentType(APPLICATION_JSON).content(taskRequest().replace("001","002"))).andExpect(status().isCreated());
+        jdbc.update("update TSS_BCOMP_TASK_NEW set ORIGIN_DATABASE_ID=3,ORIGIN_DATABASE_NAME='SIT snapshot',DESTINATION_DATABASE_ID=4,DESTINATION_DATABASE_NAME='UAT snapshot' where TASK_BATCH='001'");
+        jdbc.update("update TSS_BCOMP_TASK_NEW set ORIGIN_DATABASE_ID=9,ORIGIN_DATABASE_NAME='Other origin',DESTINATION_DATABASE_ID=10,DESTINATION_DATABASE_NAME='Other destination' where TASK_BATCH='002'");
+        jdbc.update("delete from TSS_BCOMP_TABLE_SQL_NEW");
+        mvc.perform(get("/api/tasks/22/20260920/001/EOD/database-context")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.originDatabaseId").value(3)).andExpect(jsonPath("$.originDatabaseName").value("SIT snapshot"))
+            .andExpect(jsonPath("$.destinationDatabaseId").value(4)).andExpect(jsonPath("$.destinationDatabaseName").value("UAT snapshot"))
+            .andExpect(jsonPath("$.contextSource").value("TASK_SNAPSHOT")).andExpect(jsonPath("$.length()").value(5));
+        mvc.perform(get("/api/tasks/22/20260920/002/EOD/database-context")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.originDatabaseId").value(9)).andExpect(jsonPath("$.destinationDatabaseId").value(10));
+    }
+
+    @Test void incompleteTaskConnectionContextIsRejectedInsteadOfCombiningWithDefaults() throws Exception {
+        mvc.perform(post("/api/tasks").contentType(APPLICATION_JSON).content(taskRequest())).andExpect(status().isCreated());
+        jdbc.update("update TSS_BCOMP_TASK_NEW set ORIGIN_DATABASE_ID=3 where TASK_BATCH='001'");
+        mvc.perform(get("/api/tasks/22/20260920/001/EOD/database-context")).andExpect(status().isConflict())
+            .andExpect(jsonPath("$.code").value("TASK_DATABASE_CONTEXT_INVALID"));
     }
 
     private static String taskRequest() {

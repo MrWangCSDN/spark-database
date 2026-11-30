@@ -4,7 +4,16 @@ import com.fasterxml.jackson.databind.annotation.JsonDeserialize;
 import java.util.List;
 
 public record BatchRequest(String scope,
-                           @JsonDeserialize(contentUsing = StrictConfigurationIdDeserializer.class) List<Long> configurationIds,
-                           @JsonDeserialize(contentUsing = StrictConfigurationIdDeserializer.class) List<Long> excludedIds,
+                           @JsonDeserialize(contentUsing = StrictBatchIdDeserializer.class) List<Long> configurationIds,
+                           @JsonDeserialize(contentUsing = StrictBatchIdDeserializer.class) List<Long> excludedIds,
                            String taskBusinessDate, String verifyBusinessDate, String timeNode,
-                           String sourceBatchId, String requestId, String previewFingerprint) {}
+                           String sourceBatchId, String requestId, String previewFingerprint,
+                           @JsonDeserialize(using = StrictBatchIdDeserializer.class) Long originDatabaseId,
+                           @JsonDeserialize(using = StrictBatchIdDeserializer.class) Long destinationDatabaseId) {
+    public BatchRequest(String scope, List<Long> configurationIds, List<Long> excludedIds,
+                        String taskBusinessDate, String verifyBusinessDate, String timeNode,
+                        String sourceBatchId, String requestId, String previewFingerprint) {
+        this(scope, configurationIds, excludedIds, taskBusinessDate, verifyBusinessDate, timeNode,
+            sourceBatchId, requestId, previewFingerprint, null, null);
+    }
+}

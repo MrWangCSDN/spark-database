@@ -8,6 +8,20 @@ import { BatchDetailPage } from './BatchDetailPage'
 
 function renderDetail() { renderPage(<Routes><Route path="/batches/:batchId" element={<BatchDetailPage />} /></Routes>, `/batches/${batch.batchId}`) }
 
+test('shows the recorded connection direction on the batch', async () => {
+  server.use(http.get('/api/batches/:batchId', () => HttpResponse.json({ ...batch, databaseContext: {
+    originDatabaseId: 3, originDatabaseName: 'SIT', destinationDatabaseId: 4, destinationDatabaseName: 'UAT'
+  } })))
+  renderDetail()
+  expect(await screen.findByText(/原侧 #3 SIT → 目标侧 #4 UAT/)).toBeVisible()
+})
+
+test('identifies a batch whose historical connection summary is unknown', async () => {
+  server.use(http.get('/api/batches/:batchId', () => HttpResponse.json({ ...batch, databaseContext: null })))
+  renderDetail()
+  expect(await screen.findByText('历史连接未完整记录')).toBeVisible()
+})
+
 test('uses ended-task progress and separates differences from failed execution with status filters', async () => {
   const requests: URL[] = []
   server.use(http.get('/api/batches/:batchId/tasks', ({ request }) => { const url = new URL(request.url); requests.push(url); return HttpResponse.json({ items: [{ ...task, taskState: '4', taskResult: '1' }], page: Number(url.searchParams.get('page')), size: 20, total: 21 }) }))

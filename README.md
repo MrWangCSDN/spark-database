@@ -314,3 +314,10 @@ Axon NEW17 脚本保留 `BCOMP_NAME` 为固定配置标识（例如 `a`、`a_1`�
 永久注册表 `TSS_BCOMP_CONFIG_ID_NEW` 和分配器 `TSS_BCOMP_CONFIG_ALLOC_NEW` 不可随配置替换、运行数据清理或删除配置而清空。首次导入会核对当前配置、每日结果和批次名称快照，保留所有历史引用过的编号；同一编号出现多个固定标识或同一标识出现多个编号时返回 `CONFIGURATION_IDENTITY_AMBIGUOUS`，整批回滚，需要先核对旧数据的身份关系。固定配置标识不可在编辑页改名，可读名称可编辑。
 
 每日结果沿用 `configurationName`/`CONFIGURATION_NAME` 表示固定标识，追加 `sourceTableName`、`configurationDisplayName` 和 `configurationScope` 的执行开始快照。报表的旧“表”列仍为固定标识，原列位置保持；“表明细”和“表字段明细”尾部追加“真实表名、配置名称、查询条件”。超过Excel单格32767字符的条件带明确截断标记，数据库和API保留完整快照。
+
+
+### 发起批次选择两侧数据库连接
+
+全部/所选批次发起页必须明确选择原侧、目标侧连接，可按编号/名称搜索，支持超过100条连接。选择仅对本次批次生效，不改配置默认值；任务保存连接ID/名称，执行和结果标签跟随任务快照，换连接必须重新预检。失败重发预填来源统一快照，旧未知记录需手选；等待/运行任务引用的实际连接不可编辑。
+
+已有库先执行一次 `sql/add_bcomp_task_database_context_new.sql`（Gauss/PG）或对应 `_gdb.sql`，保留旧任务NULL，不清历史；随后同步升级service、Spark及内嵌前端。新API需传 `originDatabaseId`/`destinationDatabaseId`。无新增环境变量，21参数不变，每日结果仍为同配置同日最后一次成功。构建、迁移与验收见 [升级说明](docs/migration/batch-database-selection.md)。
