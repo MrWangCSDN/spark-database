@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - 1～2条连接自动沿用每条配置的ORIG_DATABASE_ID/DEST_DATABASE_ID，允许反向/同库；0条阻止发起；超过2条才显示并要求两侧选择。
-- 请求 useConfigurationDatabases=true 与任一非null连接ID互斥；缺省/false保留两侧ID必填。显式旧客户端仍兼容，不因列表只有两条而拒绝显式对。
+- useConfigurationDatabases只接受JSON true/false/null，拒绝数字/字符串/数组/对象，不全局改变Jackson行为。请求 useConfigurationDatabases=true 与任一非null连接ID互斥；缺省/false保留两侧ID必填。显式旧客户端仍兼容，不因列表只有两条而拒绝显式对。
 - 自动模式在preview及create重新验证真实连接数量。>2返回BATCH_CONNECTIONS_REQUIRED；创建阶段转BATCH_PREVIEW_STALE，不得执行陈旧自动预检。
 - SQL默认ID缺失/非法/已删除/端点不可用列为逐项blocked，允许排除。缺失配置维持原CONFIGURATION_NOT_FOUND优先。请求/错误不得回显凭据。
 - Task四列/21参数/结果最后成功一份/七天清理均不变。无新增DDL或环境变量。
@@ -49,6 +49,6 @@
 ### Task 3: Review, docs and delivery
 
 **Files:** migration guide/README, this plan, canonical design three docs/overview/index/log; source archive under target.
-- [ ] Inspect combined changes, one fresh final review; fix material findings with regression evidence. Service/UI full suites each once after final changes; unchanged Spark suite need not repeat without concern.
-- [ ] Update guide: conditional selection, same four-column migration only when not already applied; no new config. Record evidence in canonical vault and non-force push.
+- [x] Inspect combined changes, one fresh final review; fix material findings with regression evidence. Service/UI full suites each once after final changes; unchanged Spark suite need not repeat without concern.
+- [x] Update guide: conditional selection, same four-column migration only when not already applied; no new config. Record evidence in canonical vault and non-force push.
 - [ ] Commit, normal push to main after ancestor check, fresh UI source ZIP including deployment steps; verify source bytes/HEAD/UI/CRC/SHA and absence of runtime credentials, deliver link.

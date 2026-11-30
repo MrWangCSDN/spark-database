@@ -69,7 +69,7 @@ ORDER BY column_name;
 
 每日结果仍按配置编号+结果日期保留最后一次成功。换连接对后，同配置同日的新成功会替换旧每日结果；批次/任务历史保留各次选择。不引入同配置同日多连接对结果并存或并行执行。
 
-手动批次API必须携带originDatabaseId/destinationDatabaseId；自动模式显式传useConfigurationDatabases=true并省略两ID，且服务端限制当前只有1～2条连接。自动标志与任一连接ID不能同时传入。旧调用方继续传明确两ID仍兼容。自动预检批次连接摘要可为空，须查看每项方向，不能将混合方向当作未记录历史。原21参数协议、NULL键HASH修复、Axon导入七天清理、配置永久编号、样本/全量差异策略不变。
+手动批次API必须携带originDatabaseId/destinationDatabaseId；自动模式显式传useConfigurationDatabases=true并省略两ID，且服务端限制当前只有1～2条连接。自动标志只接受JSON布尔值（缺省/null沿用手动要求），不能用数字或字符串代替；自动标志为true时与任一连接ID不能同时传入。旧调用方继续传明确两ID仍兼容。自动预检批次连接摘要可为空，须查看每项方向，不能将混合方向当作未记录历史。原21参数协议、NULL键HASH修复、Axon导入七天清理、配置永久编号、样本/全量差异策略不变。
 
 ## 验证范围
 
