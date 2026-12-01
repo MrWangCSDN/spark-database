@@ -171,3 +171,108 @@ test('edits the display name while keeping an imported configuration code fixed'
   await waitFor(() => expect(saved?.basic.name).toBe('a_1'))
   expect(saved?.basic.configurationName).toBe('新配置名称')
 })
+
+test('shows the automatic table policy and checks storage after saving full mode', async () => {
+  let storedLimit: number | null = null
+  nameModeResponses()
+  server.use(
+    http.get('/api/configurations/8', () => HttpResponse.json({
+      ...nameModeConfiguration, basic: { ...nameModeConfiguration.basic, sampleLimit: storedLimit }
+    })),
+    http.put('/api/configurations/8', () => HttpResponse.json({
+      configuration: nameModeConfiguration, saved: true, cacheRefreshed: true, warning: null
+    })),
+    http.put('/api/configurations/8/sample-limit', async ({ request }) => {
+      const { sampleLimit } = await request.json() as { sampleLimit: number }
+      storedLimit = sampleLimit
+      return HttpResponse.json({
+        configuration: { ...nameModeConfiguration, basic: { ...nameModeConfiguration.basic, sampleLimit } },
+        saved: true, cacheRefreshed: true, warning: '全量差异表暂未就绪'
+      })
+    }),
+    http.get('/api/configurations/8/full-sample-storage', () => storedLimit === -1
+      ? HttpResponse.json({ full: true, tableName: 'TSS_BCOMP_FD_8', ready: false, message: '核对库暂不允许建表' })
+      : HttpResponse.json({ full: false, tableName: null, ready: true, message: null }))
+  )
+  const user = userEvent.setup()
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  await screen.findByDisplayValue('AMOUNT')
+  await user.selectOptions(screen.getByLabelText('差异明细保存方式'), 'full')
+
+  expect(screen.getByText(/保存后自动创建或复用/)).toBeVisible()
+  expect(screen.getByText(/今天和前 6 个自然日/)).toBeVisible()
+  expect(screen.queryByText('TSS_BCOMP_FD_8')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: '保存配置' }))
+  expect(await screen.findByText('TSS_BCOMP_FD_8')).toBeVisible()
+  expect(screen.getByText('未就绪')).toBeVisible()
+  expect(screen.getByText('核对库暂不允许建表')).toBeVisible()
+  expect(screen.getByText('全量差异表暂未就绪')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '重试刷新缓存' })).not.toBeInTheDocument()
+})
+
+test('refreshes the existing full table status after a save prepares the table', async () => {
+  let ready = false
+  const configuration = {
+    ...nameModeConfiguration, basic: { ...nameModeConfiguration.basic, sampleLimit: -1 }
+  }
+  nameModeResponses()
+  server.use(
+    http.get('/api/configurations/8', () => HttpResponse.json(configuration)),
+    http.get('/api/configurations/8/full-sample-storage', () => HttpResponse.json({
+      full: true, tableName: 'TSS_BCOMP_FD_8', ready, message: ready ? null : '差异表尚未创建'
+    })),
+    http.put('/api/configurations/8', () => {
+      ready = true
+      return HttpResponse.json({ configuration, saved: true, cacheRefreshed: true, warning: null })
+    })
+  )
+  const user = userEvent.setup()
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  expect(await screen.findByText('差异表尚未创建')).toBeVisible()
+
+  await user.click(screen.getByRole('button', { name: '保存配置' }))
+  expect(await screen.findByText('已就绪')).toBeVisible()
+  expect(screen.queryByText('差异表尚未创建')).not.toBeInTheDocument()
+})
+
+test('does not reuse a storage check started before saving a full configuration', async () => {
+  let ready = false
+  let firstCheckStarted = false
+  let finishFirstCheck!: () => void
+  const initialCheck = new Promise<void>(resolve => { finishFirstCheck = resolve })
+  const configuration = {
+    ...nameModeConfiguration, basic: { ...nameModeConfiguration.basic, sampleLimit: -1 }
+  }
+  nameModeResponses()
+  server.use(
+    http.get('/api/configurations/8', () => HttpResponse.json(configuration)),
+    http.get('/api/configurations/8/full-sample-storage', async () => {
+      const wasReady = ready
+      if (!wasReady) {
+        firstCheckStarted = true
+        await initialCheck
+      }
+      return HttpResponse.json({ full: true, tableName: 'TSS_BCOMP_FD_8', ready: wasReady, message: null })
+    }),
+    http.put('/api/configurations/8', () => {
+      ready = true
+      return HttpResponse.json({ configuration, saved: true, cacheRefreshed: true, warning: null })
+    })
+  )
+  const user = userEvent.setup()
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  try {
+    await waitFor(() => expect(firstCheckStarted).toBe(true))
+    const save = screen.getByRole('button', { name: '保存配置' })
+    await user.click(save)
+    await waitFor(() => {
+      expect(ready).toBe(true)
+      expect(save).toBeEnabled()
+    })
+    finishFirstCheck()
+    expect(await screen.findByText('已就绪', {}, { timeout: 1200 })).toBeVisible()
+    expect(screen.queryByText('未就绪')).not.toBeInTheDocument()
+  } finally {
+    finishFirstCheck()
+  }
+})

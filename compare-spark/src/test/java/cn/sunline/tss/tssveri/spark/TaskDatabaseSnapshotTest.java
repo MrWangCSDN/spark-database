@@ -86,7 +86,7 @@ class TaskDatabaseSnapshotTest {
             }
 
             var samples=new HashMap<String,JsonNode>();
-            String detailTable=limit==-1?"TSS_BCOMP_FULL_RECORD_NEW":"TSS_BCOMP_DTL_NEW";
+            String detailTable=limit==-1?"TSS_BCOMP_FD_7":"TSS_BCOMP_DTL_NEW";
             try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("SELECT COMP_INDEX_STR,DETAIL_JSON FROM "+detailTable)) {
                 while(rows.next())samples.put(rows.getString(1),JSON.readTree(rows.getString(2)));
             }
@@ -115,12 +115,14 @@ class TaskDatabaseSnapshotTest {
                 """),wide.path("keys"));
             if(limit==-1) {
                 try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("""
-                    SELECT ORIGIN_ROW_JSON,DESTINATION_ROW_JSON
-                    FROM TSS_BCOMP_FULL_RECORD_NEW WHERE COMP_INDEX_STR='["7","tenant-A"]'
+                    SELECT r.ORIGIN_ROW_JSON,r.DESTINATION_ROW_JSON,a.RECORD_STORAGE_VERSION
+                    FROM TSS_BCOMP_FD_7 r JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
+                    WHERE r.COMP_INDEX_STR='["7","tenant-A"]'
                     """)) {
                     assertTrue(rows.next());
                     assertEquals(JSON.readTree("[\"7.0000\",\"old\",\" tenant-A \"]"),JSON.readTree(rows.getString(1)));
                     assertEquals(JSON.readTree("[\" 7.0 \",\"new\",\"tenant-A\"]"),JSON.readTree(rows.getString(2)));
+                    assertEquals(1,rows.getInt(3));
                 }
             }
         }
@@ -154,7 +156,7 @@ class TaskDatabaseSnapshotTest {
             run(f.arguments());
             try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("""
                 SELECT a.QUERY_CONTEXT_JSON,r.ORIGIN_ROW_JSON,r.DESTINATION_ROW_JSON,r.FIELDS_JSON,r.DETAIL_JSON
-                FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FULL_RECORD_NEW r ON a.RUN_ID=r.RUN_ID
+                FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FD_7 r ON a.RUN_ID=r.RUN_ID
                 WHERE r.LINE_RESULT='4'
                 """)) {
                 assertTrue(rows.next());
@@ -220,6 +222,21 @@ class TaskDatabaseSnapshotTest {
             try(var rows=sql.executeQuery("SELECT TASK_STATE,FTASK_REASON FROM TSS_BCOMP_TASK_NEW WHERE TASK_BATCH='chosen'")) {
                 rows.next();assertEquals("4",rows.getString(1));
                 assertTrue(rows.getString(2).contains("TASK_DATABASE_CONTEXT_INVALID"),"Incomplete connection identity needs a stable, credential-free diagnostic");
+            }
+        }
+    }
+
+    @Test void incompatibleFullTableFailsBeforeOpeningEitherSource() throws Exception {
+        try(var f=new Fixture(-1);var sql=f.metadata.createStatement()) {
+            sql.execute("CREATE TABLE TSS_BCOMP_FD_7(RUN_ID VARCHAR(36))");
+            String[] args=f.arguments();
+            args[13]="missing.test.SourceDriver";
+            assertThrows(SQLException.class,()->run(args));
+            try(var rows=sql.executeQuery("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW WHERE TASK_BATCH='chosen'")) {
+                assertTrue(rows.next());assertEquals("4",rows.getString(1));
+            }
+            try(var rows=sql.executeQuery("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW")) {
+                assertTrue(rows.next());assertEquals(0,rows.getLong(1));
             }
         }
     }

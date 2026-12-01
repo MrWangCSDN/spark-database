@@ -13,7 +13,7 @@ final class ArchiveFilterPass {
     private record Raw(long number,String type,String origin,String destination,String fields) {}
     private record Pattern(String fields,String id) {}
     private final FilterStore store;
-    private final String archiveId, filterId;
+    private final String archiveId, recordTable, filterId;
     private final List<FilterExpression.Field> fields;
     private final Set<String> knownFields;
     private final List<Compiled> rules;
@@ -21,9 +21,10 @@ final class ArchiveFilterPass {
     final long[] original = new long[5], remaining = new long[5];
     long hitRows, excludedRows;
 
-    ArchiveFilterPass(FilterStore store,String archiveId,String filterId,String context,List<FilterRule> snapshots) {
+    ArchiveFilterPass(FilterStore store,String archiveId,String recordTable,String filterId,String context,List<FilterRule> snapshots) {
         this.store=store;
         this.archiveId=archiveId;
+        this.recordTable=recordTable;
         this.filterId=filterId;
         this.fields=readFields(store,context);
         this.knownFields=new HashSet<>();
@@ -50,9 +51,9 @@ final class ArchiveFilterPass {
 
     void execute() {
         var page=store.dialect.limit("""
-            SELECT DIFF_NO,LINE_RESULT,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW
+            SELECT DIFF_NO,LINE_RESULT,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM %s
             WHERE RUN_ID=? AND DIFF_NO>? ORDER BY DIFF_NO
-            """,PAGE);
+            """.formatted(recordTable),PAGE);
         long after=0;
         while (true) {
             List<Raw> rows=store.jdbc.query(page.sql(),(rs,n)->new Raw(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5)),

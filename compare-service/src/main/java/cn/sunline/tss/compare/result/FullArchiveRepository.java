@@ -2,6 +2,8 @@ package cn.sunline.tss.compare.result;
 
 import cn.sunline.tss.compare.api.*;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import cn.sunline.tss.compare.storage.FullSampleTables;
+import cn.sunline.tss.compare.storage.FullSampleStorageStatus;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -60,11 +62,28 @@ public class FullArchiveRepository {
     boolean exists(String runId) {
         return jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",Long.class,runId)>0;
     }
-    public DailyResultSummary exact(String runId) {return transaction.execute(status->find(runId));}
-    private DailyResultSummary find(String runId) {
-        var rows=jdbc.query(ARCHIVE_BY_ID,DailyResultRepository.MAPPER,runId);
+    private record Archive(DailyResultSummary summary,int storageVersion) {
+        String recordTable(){return FullSampleTables.recordTable(summary.bcompIndex(),storageVersion);}
+    }
+
+    public DailyResultSummary exact(String runId) {return transaction.execute(status->find(runId).summary());}
+
+    public FullSampleStorageStatus storage(String runId) {
+        return transaction.execute(status->{
+            var archive=find(runId);
+            return jdbc.execute((ConnectionCallback<FullSampleStorageStatus>) connection->
+                FullSampleStorageStatus.inspect(connection,archive.summary().bcompIndex(),archive.storageVersion()));
+        });
+    }
+
+    private Archive find(String runId) {
+        var rows=jdbc.query(ARCHIVE_BY_ID,this::archive,runId);
         if(rows.isEmpty())throw missing();
-        return requireUnexpired(rows.get(0));
+        return rows.get(0);
+    }
+
+    private Archive archive(java.sql.ResultSet rs,int row) throws java.sql.SQLException {
+        return new Archive(requireUnexpired(DailyResultRepository.MAPPER.mapRow(rs,row)),rs.getInt("RECORD_STORAGE_VERSION"));
     }
     private DailyResultSummary requireUnexpired(DailyResultSummary row) {
         if("1".equals(row.detailsExpired())||row.publishedAt().compareTo(cutoff())<0)
@@ -81,10 +100,10 @@ public class FullArchiveRepository {
     }
     public DailyResultRepository.Samples samples(String runId,String type,String filterId,String view,String patternId,long page,int size) {
         return transaction.execute(status->{
-            var summary=find(runId);requireFilter(runId,filterId);
+            var archive=find(runId);requireFilter(runId,filterId);
             boolean remaining=filterId!=null&&"remaining".equals(view);
             boolean projectRemainingFields=remaining&&"4".equals(type);
-            var sql=new StringBuilder(" FROM TSS_BCOMP_FULL_RECORD_NEW r");
+            var sql=new StringBuilder(" FROM ").append(archive.recordTable()).append(" r");
             var args=new ArrayList<Object>();
             if(filterId!=null){sql.append(" JOIN TSS_BCOMP_FILTER_DETAIL_NEW f ON f.DIFF_NO=r.DIFF_NO AND f.FILTER_ID=?");args.add(filterId);}
             sql.append(" WHERE r.RUN_ID=? AND r.LINE_RESULT=?");args.add(runId);args.add(type);
@@ -98,7 +117,7 @@ public class FullArchiveRepository {
                 if(projectRemainingFields)detail=project(detail,fields(rs.getString(4)));
                 return new DailyResultRepository.Sample(rs.getString(1),detail,rs.getLong(3));
             },args.toArray());
-            return new DailyResultRepository.Samples(summary,rows,page,size,total);
+            return new DailyResultRepository.Samples(archive.summary(),rows,page,size,total);
         });
     }
     private JsonNode project(JsonNode original,List<String> remaining) {
@@ -112,17 +131,17 @@ public class FullArchiveRepository {
         return detail;
     }
     public List<DailyResultRepository.FieldPatternResult> patterns(String runId,String filterId,String view) {
-        return transaction.execute(status->{find(runId);requireFilter(runId,filterId);return patternsInside(runId,filterId,view);});
+        return transaction.execute(status->{var archive=find(runId);requireFilter(runId,filterId);return patternsInside(runId,archive.recordTable(),filterId,view);});
     }
-    private List<DailyResultRepository.FieldPatternResult> patternsInside(String runId,String filterId,String view) {
+    private List<DailyResultRepository.FieldPatternResult> patternsInside(String runId,String table,String filterId,String view) {
         List<DailyResultRepository.FieldPatternResult> patterns;
         if(filterId!=null&&"remaining".equals(view)) {
             patterns=jdbc.query("SELECT PATTERN_ID,FIELDS_JSON,DIFFERENT_COUNT FROM TSS_BCOMP_FILTER_PATTERN_NEW WHERE FILTER_ID=? ORDER BY DIFFERENT_COUNT DESC,PATTERN_ID",(rs,n)->new DailyResultRepository.FieldPatternResult(rs.getString(1),fields(rs.getString(2)),rs.getLong(3),rs.getLong(3),1),filterId);
         } else {
-            String from=" FROM TSS_BCOMP_FULL_RECORD_NEW r"+(filterId==null?"":" JOIN TSS_BCOMP_FILTER_DETAIL_NEW f ON f.DIFF_NO=r.DIFF_NO AND f.FILTER_ID=?")+" WHERE r.RUN_ID=? AND r.LINE_RESULT='4'"+(filterId!=null&&"excluded".equals(view)?" AND f.EXCLUDED_FLAG='1'":"");
+            String from=" FROM "+table+" r"+(filterId==null?"":" JOIN TSS_BCOMP_FILTER_DETAIL_NEW f ON f.DIFF_NO=r.DIFF_NO AND f.FILTER_ID=?")+" WHERE r.RUN_ID=? AND r.LINE_RESULT='4'"+(filterId!=null&&"excluded".equals(view)?" AND f.EXCLUDED_FLAG='1'":"");
             var args=new ArrayList<Object>();if(filterId!=null)args.add(filterId);args.add(runId);
             patterns=jdbc.query("SELECT r.PATTERN_ID,COUNT(*)"+from+" GROUP BY r.PATTERN_ID ORDER BY COUNT(*) DESC,r.PATTERN_ID",(rs,n)->{
-                var one=dialect.limit("SELECT FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND PATTERN_ID=?",1);
+                var one=dialect.limit("SELECT FIELDS_JSON FROM "+table+" WHERE RUN_ID=? AND PATTERN_ID=?",1);
                 var values=new ArrayList<Object>();values.add(runId);values.add(rs.getString(1));values.addAll(one.parameters());
                 String names=jdbc.queryForObject(one.sql(),String.class,values.toArray());
                 return new DailyResultRepository.FieldPatternResult(rs.getString(1),fields(names),rs.getLong(2),rs.getLong(2),1);
@@ -134,21 +153,23 @@ public class FullArchiveRepository {
         result.add(new DailyResultRepository.FieldPatternResult("__OTHER__",List.of(),count,count,patterns.size()-MAX_EXACT_PATTERNS));return List.copyOf(result);
     }
     DailyResultRepository.QueryRun queryRun(String runId) {
-        return queryTransaction.execute(status->queryRunInside(runId));
+        return queryTransaction.execute(status->queryRunInside(runId).run());
     }
-    private DailyResultRepository.QueryRun queryRunInside(String runId) {
+    private record ArchivedQuery(DailyResultRepository.QueryRun run,String table) {}
+    private ArchivedQuery queryRunInside(String runId) {
         var rows=queryJdbc.query(ARCHIVE_BY_ID,(rs,n)->{
-            var summary=requireUnexpired(DailyResultRepository.MAPPER.mapRow(rs,n));
-            return new DailyResultRepository.QueryRun(summary,RecordQuerySnapshot.parse(json,rs.getString("QUERY_CONTEXT_JSON")));
+            var archive=archive(rs,n);
+            return new ArchivedQuery(new DailyResultRepository.QueryRun(archive.summary(),
+                RecordQuerySnapshot.parse(json,rs.getString("QUERY_CONTEXT_JSON"))),archive.recordTable());
         },runId);
         if(rows.isEmpty())throw missing();
         return rows.get(0);
     }
     DailyResultRepository.QueryData recordQueryData(String runId,String type,long number) {
         return queryTransaction.execute(status->{
-            var run=queryRunInside(runId);var context=run.context();
+            var archived=queryRunInside(runId);var run=archived.run();var context=run.context();
             if(context==null)throw ApiException.unprocessable("KEY_LOOKUP_UNAVAILABLE",RecordQuerySnapshot.unavailableReason(),null);
-            var rows=queryJdbc.query("SELECT ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND LINE_RESULT=? AND DIFF_NO=?",(rs,n)->new String[]{rs.getString(1),rs.getString(2),rs.getString(3)},runId,type,number);
+            var rows=queryJdbc.query("SELECT ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM "+archived.table()+" WHERE RUN_ID=? AND LINE_RESULT=? AND DIFF_NO=?",(rs,n)->new String[]{rs.getString(1),rs.getString(2),rs.getString(3)},runId,type,number);
             if(rows.isEmpty())throw ApiException.notFound("SAMPLE_NOT_FOUND","此差异记录不存在或已过期");
             var row=rows.get(0);JsonNode a=row[0]==null?null:read(row[0]),b=row[1]==null?null:read(row[1]);
             if(a!=null&&(!a.isArray()||a.size()!=context.fields().size())||b!=null&&(!b.isArray()||b.size()!=context.fields().size()))throw corrupt();
@@ -179,10 +200,10 @@ public class FullArchiveRepository {
     }
     ExportSnapshot export(String runId,String filterId) {
         return transaction.execute(status->{
-            var summary=find(runId);requireFilter(runId,filterId);
+            var archive=find(runId);requireFilter(runId,filterId);
             var counts=new TreeMap<String,Long>();var hits=new ArrayList<Map<String,Object>>();JsonNode filter=null;
             if(filterId==null){
-                jdbc.query("SELECT FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND LINE_RESULT='4'",(RowCallbackHandler)rs->fields(rs.getString(1)).forEach(f->counts.merge(f,1L,Math::addExact)),runId);
+                jdbc.query("SELECT FIELDS_JSON FROM "+archive.recordTable()+" WHERE RUN_ID=? AND LINE_RESULT='4'",(RowCallbackHandler)rs->fields(rs.getString(1)).forEach(f->counts.merge(f,1L,Math::addExact)),runId);
             } else {
                 var data=jdbc.queryForMap("SELECT * FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",filterId);
                 var node=json.createObjectNode();
@@ -194,7 +215,7 @@ public class FullArchiveRepository {
                 for(var rule:rules)hits.add(Map.of("name",rule.path("name").asText(),"conditionSql",rule.path("conditionSql").asText(),"action",rule.path("action").asText(),"version",rule.path("version").asLong(),"count",byRule.getOrDefault(rule.path("ruleId").asText(),0L)));
                 filter=node;
             }
-            return new ExportSnapshot(summary,filterId,filter,Map.copyOf(counts),List.copyOf(hits));
+            return new ExportSnapshot(archive.summary(),filterId,filter,Map.copyOf(counts),List.copyOf(hits));
         });
     }
     private JsonNode read(String value) {

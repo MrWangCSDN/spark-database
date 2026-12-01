@@ -1,6 +1,7 @@
 package cn.sunline.tss.compare.filter;
 
 import cn.sunline.tss.compare.api.ApiException;
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import cn.sunline.tss.compare.api.PageResult;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -22,7 +23,7 @@ class SavedFilters {
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record BatchItem(String runId,String status,String filterId,String errorCode,String message) {}
     record BatchResult(List<BatchItem> items,long completedCount,long skippedCount,long failedCount) {}
-    private record Archive(long configuration,String context,String published,String latest,long onlyOrigin,long onlyDestination,long different) {}
+    private record Archive(long configuration,String context,String published,String latest,long onlyOrigin,long onlyDestination,long different,String recordTable) {}
     private record Prior(String filterId,String hash) {}
     private record RequestIdentity(String externalId,String prefix) {
         static RequestIdentity of(String requestId) {
@@ -89,9 +90,10 @@ class SavedFilters {
 
     private Archive archive(String runId,boolean lock) {
         var rows=store.jdbc.query("""
-            SELECT BCOMP_INDEX,QUERY_CONTEXT_JSON,PUBLISHED_AT,LAST_FILTER_ID,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT
+            SELECT BCOMP_INDEX,QUERY_CONTEXT_JSON,PUBLISHED_AT,LAST_FILTER_ID,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,RECORD_STORAGE_VERSION
             FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?
-            """+(lock?" FOR UPDATE":""),(rs,n)->new Archive(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getLong(5),rs.getLong(6),rs.getLong(7)),runId);
+            """+(lock?" FOR UPDATE":""),(rs,n)->new Archive(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getLong(5),rs.getLong(6),rs.getLong(7),
+                FullSampleTables.recordTable(rs.getLong(1),rs.getInt(8))),runId);
         if (rows.isEmpty()) throw ApiException.notFound("ARCHIVE_NOT_FOUND","全量差异存档不存在");
         var archive=rows.get(0);
         if (archive.published().compareTo(store.cutoff())<0) throw new ApiException(HttpStatus.GONE,"ARCHIVE_EXPIRED","全量差异存档已超过七天保留期");
@@ -164,7 +166,7 @@ class SavedFilters {
         String storedKey=first ? identity.externalId() : key;
         String filterId=UUID.randomUUID().toString();
         String created=store.now();
-        ArchiveFilterPass pass=new ArchiveFilterPass(store,runId,filterId,archive.context(),applicable);
+        ArchiveFilterPass pass=new ArchiveFilterPass(store,runId,archive.recordTable(),filterId,archive.context(),applicable);
         store.jdbc.update("""
             INSERT INTO TSS_BCOMP_FILTER_RUN_NEW(FILTER_ID,ARCHIVE_RUN_ID,REQUEST_ID,REQUEST_HASH,STATE,CREATED_AT,RULES_JSON,
             ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,FIELD_COUNTS_JSON)

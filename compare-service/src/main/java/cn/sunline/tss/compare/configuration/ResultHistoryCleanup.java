@@ -29,12 +29,12 @@ final class ResultHistoryCleanup {
 
     private ResultHistoryCleanup() {}
 
-    static ResultCleanupSummary clean(JdbcTemplate jdbc,String cutoff) {
+    static ResultCleanupSummary clean(JdbcTemplate jdbc,String cutoff,String fullArchiveCutoff) {
         if(!TransactionSynchronizationManager.isActualTransactionActive() || jdbc.getDataSource()==null
             || !TransactionSynchronizationManager.hasResource(jdbc.getDataSource())) {
             throw new IllegalStateException("历史结果清理必须在调用方数据源事务内执行");
         }
-        if(!validTimestamp(cutoff))throw new IllegalArgumentException("历史结果清理截止时间必须是有效的14位日期时间");
+        if(!validTimestamp(cutoff) || !validTimestamp(fullArchiveCutoff))throw new IllegalArgumentException("历史结果清理截止时间必须是有效的14位日期时间");
 
         // Acquire daily locks in the same order as archive cleanup and export, including newer replacements.
         stream(jdbc,"""
@@ -44,7 +44,7 @@ final class ResultHistoryCleanup {
                 WHERE a.BCOMP_INDEX=r.BCOMP_INDEX AND a.RESULT_DATE=r.RESULT_DATE AND a.PUBLISHED_AT<?
             )
             ORDER BY r.BCOMP_INDEX,r.RESULT_DATE FOR UPDATE
-            """,rs->{},cutoff,cutoff);
+            """,rs->{},cutoff,fullArchiveCutoff);
         long modernDetails=deleteChildren(jdbc,"TSS_BCOMP_DTL_NEW",cutoff);
         long patterns=deleteChildren(jdbc,"TSS_BCOMP_FIELD_DIFF_NEW",cutoff);
         long fields=deleteChildren(jdbc,"TSS_BCOMP_FIELD_COUNT_NEW",cutoff);
@@ -65,9 +65,9 @@ final class ResultHistoryCleanup {
             +" OR t.END_DATETIME IS NULL OR CHAR_LENGTH(t.END_DATETIME)<>14"
             +" OR NOT ("+reliableAge+")))";
         long legacyDetails=delete(jdbc,legacySql,parameters.toArray());
-        var full=FullArchiveCleanup.clean(jdbc,cutoff);
+        var full=FullArchiveCleanup.clean(jdbc,fullArchiveCutoff);
         return new ResultCleanupSummary(FullArchiveCleanup.RETENTION_DAYS,cutoff,results,Math.addExact(modernDetails,legacyDetails),
-            patterns,fields,legacyDetails,full.deletedArchives(),full.deletedRecords());
+            patterns,fields,legacyDetails,full.deletedArchives(),full.deletedRecords(),fullArchiveCutoff);
     }
 
     private static long deleteChildren(JdbcTemplate jdbc,String table,String cutoff) {

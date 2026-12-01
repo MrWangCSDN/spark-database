@@ -1,11 +1,13 @@
 package cn.sunline.tss.compare.result;
 
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Clock;
+import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -19,6 +21,7 @@ public final class FullArchiveCleanup {
     private static final int BATCH_SIZE=100;
     private static final DateTimeFormatter TIME=DateTimeFormatter.ofPattern("uuuuMMddHHmmss",Locale.ROOT)
         .withResolverStyle(ResolverStyle.STRICT);
+    private record Header(String published,int storageVersion) {}
     private record Key(long index,String date,String runId) {}
 
     public record Summary(long deletedArchives,long deletedRecords) {}
@@ -26,7 +29,7 @@ public final class FullArchiveCleanup {
     private FullArchiveCleanup() {}
 
     public static String cutoff(Clock clock) {
-        return LocalDateTime.now(clock).minusDays(RETENTION_DAYS).format(TIME);
+        return LocalDate.now(clock).minusDays(RETENTION_DAYS-1L).atStartOfDay().format(TIME);
     }
 
     public static Summary clean(JdbcTemplate jdbc,String cutoff) {
@@ -91,11 +94,12 @@ public final class FullArchiveCleanup {
             var daily=jdbc.queryForList("""
                 SELECT RUN_ID FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? FOR UPDATE
                 """,String.class,key.index(),key.date());
-            var published=jdbc.queryForList("""
-                SELECT PUBLISHED_AT FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=? FOR UPDATE
-                """,String.class,key.runId());
-            if(published.isEmpty() || published.get(0).compareTo(cutoff)>=0) continue;
-            long rawCount=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=?",Long.class,key.runId());
+            var headers=jdbc.query("""
+                SELECT PUBLISHED_AT,RECORD_STORAGE_VERSION FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=? FOR UPDATE
+                """,(rs,n)->new Header(rs.getString(1),rs.getInt(2)),key.runId());
+            if(headers.isEmpty() || headers.get(0).published().compareTo(cutoff)>=0) continue;
+            String table=FullSampleTables.recordTable(key.index(),headers.get(0).storageVersion());
+            long rawCount=jdbc.queryForObject("SELECT COUNT(*) FROM "+table+" WHERE RUN_ID=?",Long.class,key.runId());
             long deleted=jdbc.execute("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",
                 (PreparedStatementCallback<Long>)ps->{
                     ps.setString(1,key.runId());

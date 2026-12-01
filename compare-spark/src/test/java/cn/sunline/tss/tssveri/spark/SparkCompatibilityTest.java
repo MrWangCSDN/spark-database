@@ -100,7 +100,7 @@ class SparkCompatibilityTest {
             int samples=resolved==-1?2:Math.min(2,resolved);
             String detailQuery=resolved==-1?"""
                 SELECT r.LINE_RESULT,r.DETAIL_JSON,a.RESULT_DATE
-                FROM TSS_BCOMP_FULL_RECORD_NEW r JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
+                FROM TSS_BCOMP_FD_1 r JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
                 """:"SELECT LINE_RESULT,DETAIL_JSON,RESULT_DATE FROM TSS_BCOMP_DTL_NEW";
             var codes=new HashMap<String,Integer>();
             try(var r=s.executeQuery(detailQuery)) { while(r.next()) {
@@ -110,6 +110,9 @@ class SparkCompatibilityTest {
             }}
             try(var r=s.executeQuery(resolved==-1?"SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW":"SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW")) {
                 assertTrue(r.next());assertEquals(0,r.getLong(1));
+            }
+            try(var r=s.executeQuery("SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_NAME='TSS_BCOMP_FD_1'")) {
+                assertTrue(r.next());assertEquals(resolved==-1?1:0,r.getLong(1));
             }
             assertEquals(samples==0?Map.of():Map.of("4",samples+extraChanged,"2",samples,"3",samples),codes);
             try(var r=s.executeQuery("select * from TSS_BCOMP_RESULT_NEW")) {

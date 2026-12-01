@@ -32,10 +32,16 @@ class ExistsSubqueryComparisonTest {
                 SparkHandlerTable.main(fixture.arguments(job));
                 assertPublication(fixture.metadata, job);
             }
+            for (var job : fixture.jobs) {
+                if (job.limit == -1) {
+                    assertEquals(job.negative() ? 2 : 3, scalar(fixture.metadata, "SELECT COUNT(*) FROM TSS_BCOMP_FD_" + job.index));
+                }
+            }
             assertEquals(details(fixture.metadata, fixture.jobs.get(0)),
                 details(fixture.metadata, fixture.jobs.get(2)), "EXISTS sample/full must publish the same complete small fixture");
             assertEquals(0, scalar(fixture.metadata, "SELECT COUNT(*) FROM TSS_BCOMP_FULL_STAGE_NEW"));
             assertEquals(0, scalar(fixture.metadata, "SELECT COUNT(*) FROM TSS_BCOMP_FULL_WIN_NEW"));
+            assertEquals(0, scalar(fixture.metadata, "SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW"));
         }
     }
 
@@ -133,9 +139,9 @@ class ExistsSubqueryComparisonTest {
         var result = new TreeMap<String, String>();
         String query = job.limit == -1 ? """
             SELECT r.LINE_RESULT,r.COMP_INDEX_STR,r.DETAIL_JSON
-            FROM TSS_BCOMP_FULL_RECORD_NEW r JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
+            FROM TSS_BCOMP_FD_%d r JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
             WHERE a.BCOMP_INDEX=
-            """ : "SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=";
+            """.formatted(job.index) : "SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=";
         try (var sql = connection.createStatement(); var rows = sql.executeQuery(query + job.index)) {
             while (rows.next()) {
                 assertNull(result.put(rows.getString(1) + ":" + rows.getString(2), rows.getString(3)), "duplicate published business key");

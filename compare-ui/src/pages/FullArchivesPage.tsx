@@ -27,7 +27,7 @@ export function FullArchivesPage() {
   })
   const selectedIds = Object.keys(selected)
   return <div className="page archive-list">
-    <div className="page-heading"><div><h1>全量存档</h1><p>每次全量运行独立保存，按发布时间保留 7 天。可对选中的归档生成过滤版本。</p></div></div>
+    <div className="page-heading"><div><h1>全量存档</h1><p>按发布时间保留今天和前 6 个自然日内的每次全量运行。可对选中的归档生成过滤版本。</p></div></div>
     <FilterBar label="存档筛选" onSubmit={event => { event.preventDefault(); setFilters(draft); setPage(0) }}
       onReset={() => { const empty = { configurationId: '', date: '' }; setDraft(empty); setFilters(empty); setPage(0) }}>
       <label>配置编号<input value={draft.configurationId} inputMode="numeric" pattern="[1-9][0-9]*" onChange={event => setDraft({ ...draft, configurationId: event.target.value })} /></label>

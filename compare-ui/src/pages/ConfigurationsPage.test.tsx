@@ -1,5 +1,5 @@
 import { http, HttpResponse } from 'msw'
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -246,4 +246,50 @@ test('shows each configuration code beside its shared physical source and indepe
   expect(screen.getByText('a=1')).toBeVisible()
   expect(screen.getByText('b=2')).toBeVisible()
   expect(screen.getAllByRole('columnheader').map(node => node.textContent)).toContain('真实表名')
+})
+
+test('shows independent full storage tables and keeps other rows usable when one check fails', async () => {
+  let available = false
+  configurationResponses(() => ({ items: [
+    { ...configuration(8, '全量配置甲'), sourceTableName: 'account', sampleLimit: -1 },
+    { ...configuration(9, '全量配置乙'), sourceTableName: 'account', sampleLimit: -1 },
+    { ...configuration(10, '普通配置'), sourceTableName: 'account', sampleLimit: 50 }
+  ], total: 3 }))
+  server.use(
+    http.get('/api/configurations/8/full-sample-storage', () => HttpResponse.json({
+      full: true, tableName: 'TSS_BCOMP_FD_8', ready: true, message: null
+    })),
+    http.get('/api/configurations/9/full-sample-storage', () => available
+      ? HttpResponse.json({ full: true, tableName: 'TSS_BCOMP_FD_9', ready: true, message: null })
+      : HttpResponse.json({ code: 'TEMPORARY_FAILURE', message: '状态查询暂不可用' }, { status: 503 }))
+  )
+  const user = userEvent.setup()
+  renderPage(<ConfigurationsPage />, '/configurations')
+
+  const first = within(await screen.findByRole('row', { name: /全量配置甲/ }))
+  const second = within(screen.getByRole('row', { name: /全量配置乙/ }))
+  const sampled = within(screen.getByRole('row', { name: /普通配置/ }))
+  expect(first.getByText('全量存档')).toBeVisible()
+  expect(await first.findByText('TSS_BCOMP_FD_8')).toBeVisible()
+  expect(first.getByText('已就绪')).toBeVisible()
+  expect(sampled.getByText('抽样保存')).toBeVisible()
+  expect(sampled.getByRole('link', { name: '编辑' })).toBeVisible()
+  expect(await second.findByText('存储状态读取失败')).toBeVisible()
+  available = true
+  await user.click(second.getByRole('button', { name: '重查状态' }))
+  expect(await second.findByText('TSS_BCOMP_FD_9')).toBeVisible()
+})
+
+test('does not look up a full detail table using an inexact configuration ID', async () => {
+  const idOutsideSafeRange = Number.MAX_SAFE_INTEGER + 1
+  configurationResponses(() => ({ items: [
+    { ...configuration(idOutsideSafeRange, '旧配置'), sampleLimit: -1 }
+  ], total: 1 }))
+  server.use(http.get('/api/configurations/:index/full-sample-storage', () => HttpResponse.json({
+    full: true, tableName: 'TSS_BCOMP_FD_9007199254740992', ready: true, message: null
+  })))
+  renderPage(<ConfigurationsPage />, '/configurations')
+
+  expect(await screen.findByText(/配置编号无效或超出浏览器安全整数范围/, {}, { timeout: 1000 })).toBeVisible()
+  expect(screen.queryByText('TSS_BCOMP_FD_9007199254740992')).not.toBeInTheDocument()
 })

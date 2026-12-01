@@ -58,6 +58,54 @@ class SampleLimitApiTest {
         assertThat(reloads).hasValue(4);
     }
 
+    @Test void enablingFullModeCreatesTheTableAndChangingToSampleModePreservesIt() throws Exception {
+        mvc.perform(put(PATH).contentType(APPLICATION_JSON).content("{\"sampleLimit\":-1}")).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FD_1",Long.class)).isZero();
+        mvc.perform(get("/api/configurations/1/full-sample-storage")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.full").value(true)).andExpect(jsonPath("$.tableName").value("TSS_BCOMP_FD_1"))
+            .andExpect(jsonPath("$.ready").value(true));
+        mvc.perform(put(PATH).contentType(APPLICATION_JSON).content("{\"sampleLimit\":1}")).andExpect(status().isOk());
+        mvc.perform(get("/api/configurations/1/full-sample-storage")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.full").value(false)).andExpect(jsonPath("$.tableName").value(nullValue()));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FD_1",Long.class)).isZero();
+    }
+
+    @Test void reportsCommittedFullSettingWhenAnIncompatibleTablePreventsPreparation() throws Exception {
+        jdbc.execute("CREATE TABLE TSS_BCOMP_FD_1(unrelated VARCHAR(20))");
+        mvc.perform(put(PATH).contentType(APPLICATION_JSON).content("{\"sampleLimit\":-1}")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.saved").value(true)).andExpect(jsonPath("$.warning").isString()).andExpect(jsonPath("$.storageWarning").isString());
+        assertThat(jdbc.queryForObject("SELECT BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW",Integer.class)).isEqualTo(-1);
+        mvc.perform(get("/api/configurations/1/full-sample-storage")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.ready").value(false)).andExpect(jsonPath("$.message").isString());
+    }
+
+    @Test void importPreparesExplicitAndRestoredFullSettingsAfterStableIdResolution() throws Exception {
+        String template;
+        try(var in=new ClassPathResource("axon-primary-key-hash-config.sql").getInputStream()) {
+            template=new String(in.readAllBytes(),StandardCharsets.UTF_8);
+        }
+        mvc.perform(multipart("/api/configurations/import").file(script(template.replace(",'HASH',37",",'HASH',-1"))))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.saved").value(true));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FD_1",Long.class)).isZero();
+        jdbc.execute("DROP TABLE TSS_BCOMP_FD_1");
+        String omitted=template.replace(",bcomp_sample_limit","").replace(",'HASH',37",",'HASH'").replace("(1,","(9,");
+        mvc.perform(multipart("/api/configurations/import").file(script(omitted))).andExpect(status().isOk());
+        mvc.perform(get("/api/configurations/1/full-sample-storage")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.tableName").value("TSS_BCOMP_FD_1")).andExpect(jsonPath("$.ready").value(true));
+    }
+
+    @Test void failedImportPreparationStillReportsTheCommittedConfigurationAndCleanup() throws Exception {
+        jdbc.execute("CREATE TABLE TSS_BCOMP_FD_1(unrelated VARCHAR(20))");
+        String template;
+        try(var in=new ClassPathResource("axon-primary-key-hash-config.sql").getInputStream()) {
+            template=new String(in.readAllBytes(),StandardCharsets.UTF_8);
+        }
+        mvc.perform(multipart("/api/configurations/import").file(script(template.replace(",'HASH',37",",'HASH',-1"))))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.saved").value(true))
+            .andExpect(jsonPath("$.warning").isString()).andExpect(jsonPath("$.storageWarning").isString()).andExpect(jsonPath("$.cleanup.retentionDays").value(7));
+        assertThat(jdbc.queryForObject("SELECT BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",Integer.class)).isEqualTo(-1);
+    }
+
     @Test void rejectsEveryBodyOutsideTheDedicatedSampleLimitContract() throws Exception {
         for(String body:new String[]{"", "{}", "null", "[]", "{\"limit\":1}", "{\"sampleLimit\":1,\"extra\":0}",
             "{\"sampleLimit\":\"-1\"}", "{\"sampleLimit\":true}", "{\"sampleLimit\":1.0}", "{\"sampleLimit\":1e2}",

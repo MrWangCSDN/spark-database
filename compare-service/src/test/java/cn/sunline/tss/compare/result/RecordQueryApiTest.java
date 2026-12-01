@@ -125,6 +125,12 @@ class RecordQueryApiTest {
 
     @Test void archiveQueriesFrozenRunAfterDailyReplacementUsingCompleteSavedValues() throws Exception {
         publishArchive();metadata.update("DELETE FROM TSS_BCOMP_DTL_NEW");
+        try(var connection=metadata.getDataSource().getConnection()) {
+            cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,1);
+        }
+        metadata.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1 WHERE RUN_ID='v1'");
+        metadata.update("INSERT INTO TSS_BCOMP_FD_1 SELECT * FROM TSS_BCOMP_FULL_RECORD_NEW");
+        metadata.update("DELETE FROM TSS_BCOMP_FULL_RECORD_NEW");
         metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET RUN_ID='replacement'");
         mvc.perform(get("/api/full-archives/v1/query-context").param("version","v1"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.keys[0].name").value("CODE"));

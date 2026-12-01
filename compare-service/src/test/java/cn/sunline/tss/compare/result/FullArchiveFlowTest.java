@@ -38,8 +38,12 @@ class FullArchiveFlowTest {
             jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE) VALUES(1,'id','1'),(1,'amount','2'),(1,'name','1')");
             String context="{\"version\":1,\"fields\":[{\"name\":\"id\",\"comparisonType\":\"1\"},{\"name\":\"amount\",\"comparisonType\":\"2\"},{\"name\":\"name\",\"comparisonType\":\"1\"}]}";
             jdbc.update("INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,QUERY_CONTEXT_JSON,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT) VALUES(1,'19991231','flow','20261201','b','D',?,3,2,0,1,0,2,-1,1,0,2,?)",context,LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss")));
+            try(var connection=ds.getConnection()) {
+                cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,1);
+            }
+            jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1 WHERE RUN_ID='flow'");
             String detail="{\"fields\":[{\"name\":\"amount\",\"originValue\":\"1\",\"destinationValue\":\"1.1\"},{\"name\":\"name\",\"originValue\":\"A\",\"destinationValue\":\"B\"}]}";
-            for(int i=1;i<=3;i++)jdbc.update("INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON,PATTERN_ID) VALUES('flow',?,?,?,?,?,?,?,?)",
+            for(int i=1;i<=3;i++)jdbc.update("INSERT INTO TSS_BCOMP_FD_1(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON,PATTERN_ID) VALUES('flow',?,?,?,?,?,?,?,?)",
                 i,i==3?"3":"4","key"+i,"[\"k\",\"1\",\"A\"]",i==3?null:"[\"k\",\"1.1\",\"B\"]",i==1?"[\"amount\",\"name\"]":i==2?"[\"amount\"]":"[]",detail,(i==1?"a":"b").repeat(64));
             var draft=Map.of("name","tolerance","conditionSql","ABS(a.amount-b.amount)<=0.1","action","FIELD","fields",List.of("amount"),"enabled",true,"configurationIds",List.of(1));
             String rule=json.readTree(mvc.perform(post("/api/difference-rules").contentType("application/json").content(json.writeValueAsBytes(draft))).andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray()).path("ruleId").asText();

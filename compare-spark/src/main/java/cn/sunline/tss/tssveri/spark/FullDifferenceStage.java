@@ -1,5 +1,6 @@
 package cn.sunline.tss.tssveri.spark;
 
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.Serializable;
@@ -106,7 +107,7 @@ final class FullDifferenceStage {
     private static final String WINNERS = " FROM TSS_BCOMP_FULL_STAGE_NEW s JOIN TSS_BCOMP_FULL_WIN_NEW w"
         +" ON w.RUN_ID=s.RUN_ID AND w.PART_ID=s.PART_ID AND w.ATTEMPT_ID=s.ATTEMPT_ID WHERE s.RUN_ID=?";
 
-    static void copyWinners(Connection c,String run,List<PartitionManifest> winners) throws SQLException {
+    static void copyWinners(Connection c,long index,String run,List<PartitionManifest> winners) throws SQLException {
         long offset=0;
         try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_FULL_WIN_NEW(RUN_ID,PART_ID,ATTEMPT_ID,ROW_OFFSET) VALUES(?,?,?,?)")) {
             for(var winner:winners) {
@@ -135,11 +136,11 @@ final class FullDifferenceStage {
                 throw new SQLException("全量差异暂存数量与获胜分区不一致");
         }
         String sql="""
-            INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,
+            INSERT INTO %s(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,
                 DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON,PATTERN_ID)
             SELECT s.RUN_ID,w.ROW_OFFSET+s.LOCAL_NO,s.LINE_RESULT,s.COMP_INDEX_STR,s.ORIGIN_ROW_JSON,
                 s.DESTINATION_ROW_JSON,COALESCE(s.FIELDS_JSON,'[]'),s.DETAIL_JSON,s.PATTERN_ID
-            """+WINNERS;
+            """.formatted(FullSampleTables.recordTable(index,1))+WINNERS;
         try(var ps=c.prepareStatement(sql)) {
             ps.setString(1,run);
             // The affected-row count may exceed the 32-bit JDBC executeUpdate return type.

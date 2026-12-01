@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, download, query, RequestError } from '../api/client'
 import type { DailyResult, DailySamples, FieldPattern, FilterSummary, PageResult, RecordQueryRequest, RecordQueryResult, SampleDifferenceType, SampleQueryContext } from '../api/types'
 import { ContentState } from '../components/ContentState'
+import { FullStorageStatus } from '../components/FullStorageStatus'
 import { Pagination } from '../components/Pagination'
 import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
 import { databaseLabels, type DatabaseLabels } from '../database/labels'
@@ -96,7 +97,9 @@ function FullArchiveRun({ runId }: { runId: string }) {
       <div>
         <h1>{item.configurationDisplayName || item.configurationName}</h1>
         <p>核对日期 {item.resultDate} · 批次 {item.taskBatch} · 发布于 {formatTime(item.publishedAt)}</p>
-        <p className="break-value">运行 <span className="mono">{runId}</span> · 自发布起保留 7 天</p>
+        <p className="break-value">运行 <span className="mono">{runId}</span></p>
+        <p>按发布时间保留今天和前 6 个自然日的全部运行。</p>
+        <div className="full-storage-field"><span>归档差异明细表</span><FullStorageStatus runId={runId} /></div>
       </div>
       <div className="archive-actions">
         <button type="button" className="button primary" disabled={!validConfigId} title={validConfigId ? undefined : '配置编号超出浏览器安全整数范围'} onClick={() => setApplying(true)}>应用规则</button>

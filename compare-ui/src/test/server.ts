@@ -15,6 +15,7 @@ export const handlers = [
   http.get('/api/results/:index/:date/query-context', () => HttpResponse.json({
     available: false, unavailableReason: '历史结果缺少回查快照，重新核对后可用。', keys: []
   })),
+  http.get('/api/full-archives/v1', () => HttpResponse.json({ code: 'ARCHIVE_NOT_FOUND', message: '找不到归档' }, { status: 404 })),
   http.get('/api/tasks/8/20260920/1/D/database-context', () => HttpResponse.json({ originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat', contextSource: 'TASK_SNAPSHOT' })),
   http.get('/api/batches/runtime', () => HttpResponse.json({ tasksEnabled: true, concurrency: 1, maxBatchSize: 5000 })),
   http.get('/api/batches', () => HttpResponse.json({ items: [batch], page: 0, size: 20, total: 1 })),

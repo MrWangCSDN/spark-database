@@ -164,7 +164,7 @@ class NullableUniqueKeyTest {
             var mapper=new com.fasterxml.jackson.databind.ObjectMapper();
             int originSamples=0,destinationSamples=0,repeatedSamples=0;
             String detailQuery=limit==-1
-                ?"SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW"
+                ?"SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM TSS_BCOMP_FD_1"
                 :"SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW";
             try(var detail=statement.executeQuery(detailQuery+" WHERE LINE_RESULT IN ('2','3')")) {
                 while(detail.next()) {

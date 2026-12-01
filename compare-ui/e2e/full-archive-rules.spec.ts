@@ -55,6 +55,9 @@ async function mockArchive(page: Page) {
     const url = new URL(route.request().url())
     if (url.pathname === `/api/full-archives/${expiredRunId}`) return route.fulfill({ status: 410, json: { code: 'ARCHIVE_EXPIRED', message: '归档已超过 7 天保留期限' } })
     if (url.pathname === archivePath) return route.fulfill({ json: archive })
+    if (url.pathname === `${archivePath}/storage`) return route.fulfill({ json: {
+      full: true, tableName: 'TSS_BCOMP_FD_34', ready: true, message: null
+    } })
     if (url.pathname === `${archivePath}/filters/latest`) return route.fulfill({ json: latest })
     if (url.pathname === `${archivePath}/filters`) {
       if (route.request().method() === 'POST') {
@@ -106,6 +109,8 @@ test('archive uses the latest pointer, preserves partial fields and can view the
   const mock = await mockArchive(page)
   await page.goto(`/full-archives/${runId}`)
   await expect(page.getByRole('heading', { name: '账户余额' })).toBeVisible()
+  await expect(page.getByText('TSS_BCOMP_FD_34', { exact: true })).toBeVisible()
+  await expect(page.getByText(/今天和前 6 个自然日/)).toBeVisible()
   await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
   await expect(page.getByRole('tab', { name: '仅 UAT 存在 1' })).toBeVisible()
   await expect(page.getByRole('tab', { name: '主键相同、字段不同 1' })).toBeVisible()
@@ -137,6 +142,60 @@ test('archive uses the latest pointer, preserves partial fields and can view the
   await page.getByLabel('查看版本').selectOption(laterFilterId)
   await expect(grid.getByRole('columnheader', { name: 'amount' })).toHaveCount(0)
   await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(laterFilterId)
+})
+
+test('archive keeps its filtered rows available and can recover the historical shared table status', async ({ page }, testInfo) => {
+  await mockArchive(page)
+  let available = false
+  await page.route(`**${archivePath}/storage`, route => available
+    ? route.fulfill({ json: { full: true, tableName: 'TSS_BCOMP_FULL_RECORD_NEW', ready: true, message: null } })
+    : route.fulfill({ status: 503, json: { code: 'TEMPORARY_FAILURE', message: '状态查询暂不可用' } }))
+  await page.goto(`/full-archives/${runId}`)
+  await expect(page.getByText('存储状态读取失败')).toBeVisible()
+  const grid = page.getByRole('region', { name: '差异明细宽表' })
+  await expect(grid.getByRole('columnheader', { name: 'status' })).toBeVisible()
+
+  available = true
+  await page.getByRole('button', { name: '重查状态' }).click()
+  await expect(page.getByText('TSS_BCOMP_FULL_RECORD_NEW', { exact: true })).toBeVisible()
+  await expect(page.getByText('历史共享表')).toBeVisible()
+  await expect(page.getByText('TSS_BCOMP_FD_34', { exact: true })).toHaveCount(0)
+  await expect(grid.getByRole('columnheader', { name: 'status' })).toBeVisible()
+  await page.evaluate(() => window.scrollTo(0, 0))
+  await page.screenshot({ path: testInfo.outputPath('archive-shared-storage.png'), fullPage: true, animations: 'disabled' })
+})
+
+test('configuration lists full storage and the editor can recheck an unready table', async ({ page }, testInfo) => {
+  let ready = false
+  await page.route('**/api/configurations?*', route => route.fulfill({ json: pagination([
+    config.basic, { ...config.basic, bcompIndex: 35, name: 'balances_sampled', configurationName: '余额抽样', sampleLimit: 50 }
+  ]) }))
+  await page.route('**/api/configurations/34', route => route.fulfill({ json: config }))
+  await page.route('**/api/configurations/34/full-sample-storage', route => route.fulfill({ json: {
+    full: true, tableName: 'TSS_BCOMP_FD_34', ready, message: ready ? null : '全量差异表尚未创建'
+  } }))
+  await page.route('**/api/configuration-options', route => route.fulfill({ json: { states: ['1'], enums: [], ignoreValues: [] } }))
+  await page.route('**/api/databases?*', route => route.fulfill({ json: pagination([{ databaseId: 1, databaseName: 'SIT' }, { databaseId: 2, databaseName: 'UAT' }]) }))
+
+  await page.goto('/configurations')
+  const full = page.getByRole('row', { name: /账户余额/ })
+  await expect(full.getByText('TSS_BCOMP_FD_34', { exact: true })).toBeVisible()
+  await expect(full.getByText('未就绪', { exact: true })).toBeVisible()
+  await expect(page.getByRole('row', { name: /余额抽样/ }).getByText('抽样保存')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('configurations-full-storage.png'), fullPage: true, animations: 'disabled' })
+  await full.getByRole('link', { name: '编辑' }).click()
+
+  await expect(page.getByText('全量差异表尚未创建')).toBeVisible()
+  await expect(page.getByText(/保存后自动创建或复用/)).toBeVisible()
+  await expect(page.getByText(/今天和前 6 个自然日/)).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('configuration-storage-unready.png'), fullPage: true, animations: 'disabled' })
+  ready = true
+  await page.getByRole('button', { name: '重查状态' }).click()
+  await expect(page.getByText('已就绪', { exact: true })).toBeVisible()
+  await expect(page.getByText('全量差异表尚未创建')).toHaveCount(0)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await expect(page.getByText('TSS_BCOMP_FD_34', { exact: true })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('configuration-storage-mobile.png'), fullPage: true, animations: 'disabled' })
 })
 
 test('single apply reuses a lost-response request ID after reload and retires it after success', async ({ page }) => {
@@ -232,6 +291,9 @@ test('batch reuses a lost-response request ID after reopening and reports partia
   })
   await page.goto('/full-archives')
   await expect(page.getByRole('heading', { name: '全量存档' })).toBeVisible()
+  await expect(page.getByText(/今天和前 6 个自然日/)).toBeVisible()
+  await expect(page.getByRole('row', { name: /batch-A/ })).toBeVisible()
+  await expect(page.getByRole('row', { name: /batch-B/ })).toBeVisible()
   const batch = page.getByRole('button', { name: '批量应用规则' })
   await expect(batch).toBeDisabled()
   for (const batchId of ['batch-A', 'batch-B', 'batch-C']) await page.getByRole('row', { name: new RegExp(batchId) }).getByRole('checkbox').check()
@@ -328,6 +390,9 @@ test('configuration selects full retention, an explicit sample size, or the serv
     sampleLimit = body.sampleLimit
     return route.fulfill({ json: { saved: true, cacheRefreshed: true, configuration: current() } })
   })
+  await page.route('**/api/configurations/34/full-sample-storage', route => route.fulfill({ json: {
+    full: sampleLimit === -1, tableName: sampleLimit === -1 ? 'TSS_BCOMP_FD_34' : null, ready: true, message: null
+  } }))
   await page.route('**/api/configuration-options', route => route.fulfill({ json: { states: ['1'], enums: [], ignoreValues: [] } }))
   await page.route('**/api/databases?*', route => route.fulfill({ json: pagination([{ databaseId: 1, databaseName: 'SIT' }, { databaseId: 2, databaseName: 'UAT' }]) }))
   await page.goto('/configurations/34')
@@ -449,4 +514,27 @@ test('a fresh revision opens with values and version from the same rule snapshot
   await page.getByRole('button', { name: '保存规则' }).click()
   await expect(page.getByRole('heading', { name: '差异规则' })).toBeVisible()
   expect(submissions).toEqual([expect.objectContaining({ version: 4, name: stored.name })])
+})
+
+test('copy opens the new editor with both preparation warnings and a working cache retry', async ({ page }) => {
+  const copy = { ...config, basic: { ...config.basic, bcompIndex: 42, name: 'balances_copy' } }
+  const storageWarning = '配置 42 的全量差异表仍需准备'
+  await page.route('**/api/configurations?*', route => route.fulfill({ json: pagination([config.basic]) }))
+  await page.route('**/api/configurations/34/full-sample-storage', route => route.fulfill({ json: { full: true, ready: true, tableName: 'TSS_BCOMP_FD_34', message: null } }))
+  await page.route('**/api/configurations/34/copy', route => route.fulfill({ json: { saved: true, configuration: copy, cacheRefreshed: false, warning: '副本已保存，缓存与存储待处理', storageWarning } }))
+  await page.route('**/api/configurations/42', route => route.fulfill({ json: copy }))
+  await page.route('**/api/configurations/42/full-sample-storage', route => route.fulfill({ json: { full: true, ready: false, tableName: 'TSS_BCOMP_FD_42', message: '尚未就绪' } }))
+  await page.route('**/api/configuration-options', route => route.fulfill({ json: { states: ['1'], enums: [], ignoreValues: [] } }))
+  await page.route('**/api/databases?*', route => route.fulfill({ json: pagination([]) }))
+  let retries = 0
+  await page.route('**/api/cache/refresh', route => { retries++; return route.fulfill({ json: { code: 200 } }) })
+  await page.goto('/configurations')
+  await page.getByRole('button', { name: '复制', exact: true }).click()
+  await page.getByLabel('新配置编号').fill('42')
+  await page.getByRole('button', { name: '创建副本' }).click()
+  await expect(page.getByRole('heading', { name: '编辑配置 #42' })).toBeVisible()
+  await page.getByRole('button', { name: '重试刷新缓存' }).click({ timeout: 4000 })
+  await expect(page.getByText('缓存已刷新')).toBeVisible()
+  await expect(page.getByText(storageWarning, { exact: true })).toBeVisible()
+  expect(retries).toBe(1)
 })

@@ -164,7 +164,7 @@ class RuleApiTest {
         changed.put("runIds",List.of(otherId));
         assertThat(postJson(RUNS+"/batch",changed,409).get("code").asText()).isEqualTo("FILTER_REQUEST_CONFLICT");
         assertThat(count("RUN")).isOne();
-        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20261124115959' WHERE RUN_ID=?",runId);
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20261124235959' WHERE RUN_ID=?",runId);
         mvc.perform(get(path(runId)+"/latest")).andExpect(status().isGone());
         mvc.perform(get(RUNS+"/"+result.at("/items/0/filterId").asText())).andExpect(status().isGone());
         assertThat(apply(id(),List.of(rule),410).get("code").asText()).isEqualTo("ARCHIVE_EXPIRED");

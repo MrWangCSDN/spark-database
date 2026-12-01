@@ -926,10 +926,13 @@ class ConfigurationApiTest {
     @Test void copiesConfigurationWithoutTasksAndReturnsOptions() throws Exception {
         var mvc=mvc(() -> {});
         mvc.perform(post("/api/configurations").contentType(APPLICATION_JSON).content(valid(22,"source"))).andExpect(status().isCreated());
-        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=-1 WHERE BCOMP_INDEX=22");
+        mvc.perform(put("/api/configurations/22/sample-limit").contentType(APPLICATION_JSON).content("{\"sampleLimit\":-1}"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.saved").value(true));
         mvc.perform(post("/api/configurations/22/copy").contentType(APPLICATION_JSON).content("{\"newIndex\":23,\"newName\":\"副本\"}"))
             .andExpect(status().isCreated()).andExpect(jsonPath("$.configuration.basic.bcompIndex").value(23));
         assertThat(jdbc.queryForObject("SELECT BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=23",Integer.class)).isEqualTo(-1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FD_22",Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FD_23",Long.class)).isZero();
         assertThat(jdbc.queryForObject("select count(*) from TSS_BCOMP_TASK_NEW where BCOMP_INDEX=23",Integer.class)).isZero();
         mvc.perform(get("/api/configuration-options")).andExpect(status().isOk())
             .andExpect(jsonPath("$.states[0]").value("1"));

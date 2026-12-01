@@ -2,6 +2,9 @@ package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.api.PageResult;
+import cn.sunline.tss.compare.storage.FullSampleStorageStatus;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
+import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -37,6 +40,15 @@ public class ConfigurationService {
         return repository.list(page,size,normalized);
     }
     public ConfigurationDetail find(long index){var value=repository.find(index);if(value==null)throw ApiException.notFound("CONFIGURATION_NOT_FOUND","核对配置不存在");return value;}
+
+    public FullSampleStorageStatus fullSampleStorage(long index) {
+        return repository.fullStorage().status(index);
+    }
+
+    @EventListener(ApplicationReadyEvent.class)
+    public void prepareFullSampleTables() {
+        repository.fullStorage().prepareAll();
+    }
 
     public ConfigurationSaveResult create(ConfigurationCommand command){
         return cn.sunline.tss.compare.ControlPlaneLock.call(() -> createLocked(command,null));
@@ -100,13 +112,23 @@ public class ConfigurationService {
         }catch(IOException exception){throw ApiException.badRequest("CONFIG_SCRIPT_READ_FAILED","配置脚本读取失败");}
         boolean refreshed=true;
         try{cache.reload();}catch(RuntimeException exception){refreshed=false;}
+        String storageWarning=repository.fullStorage().prepareAll();
+        String warning=combineWarnings(refreshed?null:"配置已导入，但缓存刷新失败",storageWarning);
         var counts=outcome.counts();
-        return new ConfigScriptImportResult(true,refreshed,counts.configurationCount(),counts.fieldCount(),counts.tableSqlCount(),refreshed?null:"配置已导入，但缓存刷新失败",outcome.cleanup());
+        return new ConfigScriptImportResult(true,refreshed,counts.configurationCount(),counts.fieldCount(),counts.tableSqlCount(),warning,outcome.cleanup(),storageWarning);
+    }
+
+    private static String combineWarnings(String cache,String storage) {
+        if(storage==null)return cache;
+        return cache==null?"配置已保存；"+storage:cache+"；"+storage;
     }
 
     private ConfigurationSaveResult finish(long index){
         boolean refreshed=true;try{cache.reload();}catch(RuntimeException e){refreshed=false;}
-        return new ConfigurationSaveResult(find(index),true,refreshed,refreshed?null:"配置已保存，但缓存刷新失败");
+        var config=find(index);
+        String storageWarning=Integer.valueOf(-1).equals(config.basic().sampleLimit())?repository.fullStorage().prepare(index):null;
+        String warning=combineWarnings(refreshed?null:"配置已保存，但缓存刷新失败",storageWarning);
+        return new ConfigurationSaveResult(config,true,refreshed,warning,storageWarning);
     }
     private void validate(ConfigurationCommand command){
         if(command==null||command.basic()==null||command.tableSql()==null||command.fields()==null||command.fields().isEmpty())throw ApiException.badRequest("INVALID_CONFIGURATION","核对配置不完整");

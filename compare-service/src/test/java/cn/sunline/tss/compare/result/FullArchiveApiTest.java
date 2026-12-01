@@ -61,12 +61,31 @@ class FullArchiveApiTest {
             .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(2147483650L));
     }
     @Test void expiredArchiveIsHiddenAndDirectReadIsGoneEvenBeforeCleanup() throws Exception {
-        header("expired","20261124115959");header("boundary","20261124120000");
+        header("expired","20261124235959");header("boundary","20261125000000");
         mvc.perform(get("/api/full-archives")).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(3));
         mvc.perform(get("/api/full-archives/expired")).andExpect(status().isGone()).andExpect(jsonPath("$.code").value("ARCHIVE_EXPIRED"));
         mvc.perform(get("/api/full-archives/boundary")).andExpect(status().isOk());
     }
 
+    @Test void eachHistoricalRunReadsItsPublishedStorageDespiteSharingTheConfigurationId() throws Exception {
+        try(var connection=source.getConnection()) {
+            cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,34);
+        }
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1 WHERE RUN_ID='run2'");
+        jdbc.update("INSERT INTO TSS_BCOMP_FD_34 SELECT * FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID='run2'");
+        jdbc.update("DELETE FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID='run2'");
+        mvc.perform(get("/api/full-archives/run1/storage")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.tableName").value("TSS_BCOMP_FULL_RECORD_NEW")).andExpect(jsonPath("$.ready").value(true));
+        mvc.perform(get("/api/full-archives/run2/storage")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.tableName").value("TSS_BCOMP_FD_34")).andExpect(jsonPath("$.ready").value(true));
+        mvc.perform(get("/api/full-archives/run2/differences").param("type","4")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].sampleNo").value(1));
+        mvc.perform(get("/api/full-archives/run2/field-patterns")).andExpect(status().isOk())
+            .andExpect(jsonPath("$[0].differentCount").value(1)).andExpect(jsonPath("$[0].fields[0]").value("amount"));
+        assertThat(archives.export("run2",null).fields()).containsEntry("amount",1L);
+        mvc.perform(get("/api/full-archives/run1/differences").param("type","4")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.items[0].sampleNo").value(2147483650L));
+    }
     @Test void archiveGetsReadWhileFilterVersionPublicationHoldsTheArchiveRowLock() throws Exception {
         filter();
         try(var connection=source.getConnection();var statement=connection.createStatement()) {

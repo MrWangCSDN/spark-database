@@ -1,5 +1,6 @@
 package cn.sunline.tss.tssveri.spark;
 
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.spark.api.java.JavaPairRDD;
@@ -126,13 +127,21 @@ public class SparkHandlerTable {
                 phase="READ_METADATA";
                 log.info("库表核对阶段 applicationId={}, phase={}",applicationId,phase);
                 Class.forName(args[tssDataSourceDriver]);
+                long configurationIndex=Long.parseLong(args[bcompIndex]);
                 int maxPartitionNum;
                 int limit;
                 DailyResultPublisher.RunConfiguration runConfiguration;
                 try (Connection connectionOut=DriverManager.getConnection(args[tssDataSourceUrl],args[tssDataSourceUser],args[tssDataSourcePassword])) {
-                    maxPartitionNum=readMaxPartitionNum(connectionOut,Long.parseLong(args[bcompIndex]));
-                    limit=readSampleLimit(connectionOut,Long.parseLong(args[bcompIndex]),sc.conf().get("spark.compare.detailLimit","100"));
+                    maxPartitionNum=readMaxPartitionNum(connectionOut,configurationIndex);
+                    limit=readSampleLimit(connectionOut,configurationIndex,sc.conf().get("spark.compare.detailLimit","100"));
                     runConfiguration=DailyResultPublisher.runConfiguration(connectionOut,args);
+                }
+                if (limit == -1) {
+                    phase="PREPARE_FULL_STORAGE";
+                    log.info("库表核对阶段 applicationId={}, phase={}",applicationId,phase);
+                    try (Connection provisioning=metadataConnection(args)) {
+                        FullSampleTables.ensure(provisioning,configurationIndex);
+                    }
                 }
                 //获取tssBcompField字段信息（需在获取数据源配置之前，因为分区列从field表中读取）
                 List<Row> tssBcompFieldDataRows = getTssBcompFieldData(sc,args);

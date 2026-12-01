@@ -1,6 +1,7 @@
 package cn.sunline.tss.compare.result;
 
 import cn.sunline.tss.compare.api.*;
+import cn.sunline.tss.compare.storage.FullSampleStorageStatus;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.*;
@@ -22,6 +23,7 @@ public class FullArchiveController {
         if(configurationId!=null&&configurationId<1)throw invalid();return repository.list(page,size,configurationId,date);
     }
     @GetMapping("/{runId}") DailyResultSummary exact(@PathVariable String runId) {id(runId);return repository.exact(runId);}
+    @GetMapping("/{runId}/storage") FullSampleStorageStatus storage(@PathVariable String runId) {id(runId);return repository.storage(runId);}
     @GetMapping("/{runId}/differences") DailyResultRepository.Samples differences(@PathVariable String runId,@RequestParam String type,
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,@RequestParam(required=false)String patternId,
         @RequestParam(defaultValue="0")long page,@RequestParam(defaultValue="20")int size) {

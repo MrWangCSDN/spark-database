@@ -1,0 +1,19 @@
+# Build helper plugin, complete runtime JARs and descriptor parents/BOMs.
+org.codehaus.mojo:build-helper-maven-plugin:3.4.0:jar
+org.codehaus.plexus:plexus-utils:3.5.1:jar
+org.apache-extras.beanshell:bsh:2.0b6:jar
+org.apache.maven.shared:file-management:3.1.0:jar
+commons-io:commons-io:2.11.0:jar
+org.slf4j:slf4j-api:1.7.36:jar
+org.apache:apache:23:pom
+org.apache:apache:26:pom
+org.apache.commons:commons-parent:52:pom
+org.apache.maven:maven-parent:36:pom
+org.apache.maven.shared:maven-shared-components:36:pom
+org.codehaus.mojo:mojo-parent:74:pom
+org.codehaus.plexus:plexus:10:pom
+org.junit:junit-bom:5.7.2:pom
+org.junit:junit-bom:5.9.2:pom
+org.slf4j:slf4j-parent:1.7.36:pom
+org.codehaus.plexus:plexus-utils:3.4.2:jar
+org.codehaus.plexus:plexus:8:pom

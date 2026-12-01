@@ -1,6 +1,7 @@
 package cn.sunline.tss.compare.filter;
 
 import cn.sunline.tss.compare.api.ApiException;
+import cn.sunline.tss.compare.result.FullArchiveCleanup;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
 import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadConstraints;
@@ -52,7 +53,7 @@ class FilterStore {
     }
 
     String now() { return LocalDateTime.now(clock).format(TIME); }
-    String cutoff() { return LocalDateTime.now(clock).minusDays(7).format(TIME); }
+    String cutoff() { return FullArchiveCleanup.cutoff(clock); }
 
     String encode(Object object) {
         try { return json.writeValueAsString(object); }

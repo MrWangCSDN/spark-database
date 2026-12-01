@@ -2,7 +2,7 @@
 
 ## 源码包内容
 
-源码 ZIP 只包含后端 `compare-service`、Spark 作业 `compare-spark` 及构建/部署文件，不包含 `compare-ui` 工程。前端已在外网构建，并直接放入 `compare-service/src/main/resources/static/`；内网 Maven 会将这些静态资源打入后端 JAR 的 `BOOT-INF/classes/static/`。使用下文的跳过参数时，无需安装 Node/npm 或重新编译前端。如需修改前端页面，须回到含 `compare-ui` 的完整工程重新构建并生成源码 ZIP。
+源码 ZIP 只包含后端 `compare-service`、Spark 作业 `compare-spark` 及构建/部署文件，包含共享JDBC源码 `shared`，不包含 `compare-ui` 工程。前端已在外网构建，并直接放入 `compare-service/src/main/resources/static/`；内网 Maven 会将这些静态资源打入后端 JAR 的 `BOOT-INF/classes/static/`。使用下文的跳过参数时，无需安装 Node/npm 或重新编译前端。如需修改前端页面，须回到含 `compare-ui` 的完整工程重新构建并生成源码 ZIP。
 
 源码包不包含 `.git`、`compare-ui` 源码、`node_modules`、`target`、本地数据库配置、密码或依赖缓存。`SOURCE-COMMIT.txt` 记录打包提交，ZIP 旁的 `.sha256` 文件用于传输校验。
 
@@ -16,7 +16,7 @@
 | Node/npm | 使用预编译前端的构建命令时不需要；只有在内网修改并重编前端时，才需 Node `22.14.0`、npm `10.9.2` 和锁定的 npm 包 |
 | 构建资源 | 建议至少 4 CPU、8 GiB 内存和 5 GiB 可用磁盘 |
 
-源码 ZIP 的 offline-maven 仅补充官方 JSQLParser 4.9 JAR/POM，不含完整 Maven/npm/Node 依赖，因此只有在上述内网镜像齐全时才属于可构建包。完全隔离且没有依赖镜像的环境不能只靠该源码 ZIP 完成构建，需要另行制作依赖缓存包或在可信联网环境生成发布包。
+源码 ZIP 的 offline-maven 补充官方 JSQLParser 4.9 和 build-helper-maven-plugin 3.4.0 的运行依赖/父POM，不含完整 Maven/npm/Node 依赖，因此只有在上述内网镜像齐全时才属于可构建包。完全隔离且没有依赖镜像的环境不能只靠该源码 ZIP 完成构建，需要另行制作依赖缓存包或在可信联网环境生成发布包。
 
 ## 推荐内网配置
 
@@ -220,3 +220,5 @@ tar -tzf target/tss-compare-1.0.0-SNAPSHOT.tar.gz \
 ## 全量存档与规则过滤升级
 
 本版须先执行对应 `add_bcomp_full_archive_filters_*` 增量，再同时替换服务、Spark 和前端。完整执行顺序、七天保留语义及规则例子见 [全量存档与规则过滤升级](full-archive-rules.md)。无新增必填配置。
+
+按配置自动创建专表的新版增量仅在已有全量归档头缺少RECORD_STORAGE_VERSION时执行 `add_bcomp_full_record_storage_*`。其余动态表由程序自动创建，不需逐表DDL，账号须具备相应建表权限；见[升级说明](full-archive-rules.md)。

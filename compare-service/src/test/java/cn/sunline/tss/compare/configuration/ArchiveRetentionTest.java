@@ -33,16 +33,22 @@ class ArchiveRetentionTest {
     private static final Clock CLOCK=Clock.fixed(Instant.parse("2026-11-26T02:00:00Z"),ZoneId.of("Asia/Shanghai"));
     private static final String DATE="20200101";
     private static final String OLD="20261119095959";
-    private static final String BOUNDARY="20261119100000";
-    private static final String RECENT="20261119100001";
+    private static final String BOUNDARY="20261120000000";
+    private static final String RECENT="20261120000001";
 
     @ParameterizedTest @EnumSource(MetadataDbType.class)
     void importExpiresOnlyOldFullVersionsAndCascadesWhilePreservingCurrentRunStatistics(MetadataDbType type) throws Exception {
         var fixture=new Fixture(type);
         fixture.publish("old-current",22,OLD,true);
-        fixture.publish("old-replaced",23,OLD,false);
+        fixture.publish("old-replaced",23,"20261119235959",false);
         fixture.publish("new-current",23,RECENT,true);
         fixture.publish("boundary",24,BOUNDARY,true);
+        try(var connection=fixture.jdbc.getDataSource().getConnection()) {
+            cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,23);
+        }
+        fixture.jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1 WHERE BCOMP_INDEX=23");
+        fixture.jdbc.update("INSERT INTO TSS_BCOMP_FD_23 SELECT * FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID IN ('new-current','old-replaced')");
+        fixture.jdbc.update("DELETE FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID IN ('new-current','old-replaced')");
         fixture.filter("old-current","new-filter");
         fixture.filter("new-current","keep-filter");
         fixture.jdbc.update("""
@@ -56,14 +62,16 @@ class ArchiveRetentionTest {
         fixture.jdbc.update("INSERT INTO TSS_BCOMP_BATCH_NEW VALUES('batch','request','hash','20200101',NULL,NULL,'20200101000000',1)");
 
         fixture.importScript().andExpect(status().isOk())
-            .andExpect(jsonPath("$.cleanup.cutoff").value(BOUNDARY))
+            .andExpect(jsonPath("$.cleanup.cutoff").value("20261119100000"))
+            .andExpect(jsonPath("$.cleanup.fullArchiveCutoff").value(BOUNDARY))
             .andExpect(jsonPath("$.cleanup.deletedFullArchives").value(2))
             .andExpect(jsonPath("$.cleanup.deletedFullRecords").value(3));
 
         assertThat(fixture.jdbc.queryForList("SELECT RUN_ID FROM TSS_BCOMP_FULL_ARCHIVE_NEW ORDER BY RUN_ID",String.class))
             .containsExactly("boundary","new-current");
         assertThat(fixture.jdbc.queryForList("SELECT RUN_ID FROM TSS_BCOMP_FULL_RECORD_NEW ORDER BY RUN_ID",String.class))
-            .containsExactly("boundary","new-current");
+            .containsExactly("boundary");
+        assertThat(fixture.jdbc.queryForList("SELECT RUN_ID FROM TSS_BCOMP_FD_23",String.class)).containsExactly("new-current");
         for(String table:new String[]{"RUN","DETAIL","HIT","PATTERN"}) {
             assertThat(fixture.jdbc.queryForList("SELECT FILTER_ID FROM TSS_BCOMP_FILTER_"+table+"_NEW",String.class))
                 .containsExactly("keep-filter");

@@ -1,5 +1,6 @@
 package cn.sunline.tss.tssveri.spark;
 
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import org.h2.tools.RunScript;
 import org.junit.jupiter.api.Test;
 import java.nio.file.*;
@@ -19,8 +20,11 @@ class FullDifferenceStageTest {
         return args;
     }
 
-    private static void schema(Connection c) throws Exception {
+    private static void schema(Connection c,String url) throws Exception {
         try(var reader=Files.newBufferedReader(Path.of("../sql/create_bcomp_new.sql"))) { RunScript.execute(c,reader); }
+        try(var setup=DriverManager.getConnection(url)) {
+            FullSampleTables.ensure(setup,1);
+        }
     }
 
     private static long scalar(Connection c,String sql) throws SQLException {
@@ -31,10 +35,40 @@ class FullDifferenceStageTest {
         return SampleRow.of(key,type,List.of(field),new String[]{"A"},new String[]{"B"},List.of(field));
     }
 
+    private static String publishDifference(Connection driver,String url,String batch) throws Exception {
+        String[] args=task(driver,batch);
+        String run=UUID.randomUUID().toString();
+        FullDifferenceStage.start(driver,run,args);
+        var winner=new FullDifferenceStage.PartitionManifest(0,1);
+        try(var c=DriverManager.getConnection(url);var writer=new FullDifferenceStage.Writer(c,run,0,1)) {
+            writer.append(row(batch,"4","f"),new FieldPattern(List.of("f")),1,new String[]{"A"},new String[]{"B"});
+            writer.flush();
+        }
+        winner.totals.countDifference("4",List.of("f"),1);
+        DailyResultPublisher.publishFull(driver,args,CONTEXT,run,List.of(winner),1);
+        FullDifferenceStage.remove(driver,run);
+        return run;
+    }
+
+    private static void legacyArchive(Connection c) throws SQLException {
+        try(var ps=c.createStatement()) {
+            ps.execute("""
+                INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,
+                    ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,
+                    DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,FULL_ARCHIVE_VERSION)
+                VALUES(1,'20261126','legacy','20261126','legacy','A',1,0,0,1,0,0,-1,1,0,0,'20261126090000',1)
+                """);
+            ps.execute("""
+                INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,FIELDS_JSON,DETAIL_JSON)
+                VALUES('legacy',1,'3','legacy','["A"]','[]','{}')
+                """);
+        }
+    }
+
     @Test void storesAllOccurrencesAndFieldCombinationsWhileExcludingFailedAndSpeculativeAttempts() throws Exception {
         String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL";
         try(var driver=DriverManager.getConnection(url)) {
-            schema(driver);
+            schema(driver,url);
             String[] args=task(driver,"all");
             String run=UUID.randomUUID().toString();
             FullDifferenceStage.start(driver,run,args);
@@ -66,14 +100,15 @@ class FullDifferenceStageTest {
             assertEquals(20130,scalar(driver,"SELECT DIFFERENT_SAMPLES FROM TSS_BCOMP_RESULT_NEW"));
             assertEquals(1,scalar(driver,"SELECT FULL_ARCHIVE_VERSION FROM TSS_BCOMP_RESULT_NEW"));
             assertEquals(1,scalar(driver,"SELECT FULL_ARCHIVE_VERSION FROM TSS_BCOMP_FULL_ARCHIVE_NEW"));
-            assertEquals(20135,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW"));
+            assertEquals(1,scalar(driver,"SELECT RECORD_STORAGE_VERSION FROM TSS_BCOMP_FULL_ARCHIVE_NEW"));
+            assertEquals(20135,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FD_1"));
             assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW"));
-            assertEquals(1,scalar(driver,"SELECT MIN(DIFF_NO) FROM TSS_BCOMP_FULL_RECORD_NEW"));
-            assertEquals(20135,scalar(driver,"SELECT MAX(DIFF_NO) FROM TSS_BCOMP_FULL_RECORD_NEW"));
-            assertEquals(20131,scalar(driver,"SELECT MIN(DIFF_NO) FROM TSS_BCOMP_FULL_RECORD_NEW WHERE COMP_INDEX_STR='destination'"));
-            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW WHERE COMP_INDEX_STR='loser'"));
+            assertEquals(1,scalar(driver,"SELECT MIN(DIFF_NO) FROM TSS_BCOMP_FD_1"));
+            assertEquals(20135,scalar(driver,"SELECT MAX(DIFF_NO) FROM TSS_BCOMP_FD_1"));
+            assertEquals(20131,scalar(driver,"SELECT MIN(DIFF_NO) FROM TSS_BCOMP_FD_1 WHERE COMP_INDEX_STR='destination'"));
+            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FD_1 WHERE COMP_INDEX_STR='loser'"));
             assertEquals(3,scalar(driver,"SELECT SAMPLE_COUNT FROM TSS_BCOMP_FIELD_DIFF_NEW WHERE PATTERN_ID='__OTHER__'"));
-            assertEquals(130,scalar(driver,"SELECT COUNT(DISTINCT PATTERN_ID) FROM TSS_BCOMP_FULL_RECORD_NEW"));
+            assertEquals(130,scalar(driver,"SELECT COUNT(DISTINCT PATTERN_ID) FROM TSS_BCOMP_FD_1"));
             assertEquals(20001,scalar(driver,"SELECT DIFFERENT_COUNT FROM TSS_BCOMP_FIELD_COUNT_NEW WHERE FIELD_NAME='f0'"));
             FullDifferenceStage.remove(driver,run);
             assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_STAGE_NEW"));
@@ -82,14 +117,14 @@ class FullDifferenceStageTest {
                 late.append(row("late","2","v"),null,1);
                 assertThrows(SQLException.class,late::flush);
             }
-            assertEquals(20135,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW"));
+            assertEquals(20135,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FD_1"));
         }
     }
 
     @Test void publishesEmptyAndFullyMatchedRunsWithoutDetailRows() throws Exception {
         String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL";
         try(var driver=DriverManager.getConnection(url)) {
-            schema(driver);
+            schema(driver,url);
             for(long matched:new long[]{0,3_000_000_000L}) {
                 String[] args=task(driver,"matched"+matched);
                 String run=UUID.randomUUID().toString();
@@ -99,7 +134,7 @@ class FullDifferenceStageTest {
                 DailyResultPublisher.publishFull(driver,args,CONTEXT,run,List.of(winner),1);
                 assertEquals(matched,scalar(driver,"SELECT MATCHED_COUNT FROM TSS_BCOMP_RESULT_NEW"));
                 assertEquals(matched,scalar(driver,"SELECT MATCHED_COUNT FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='"+run+"'"));
-                assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW"));
+                assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FD_1"));
                 assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW"));
                 assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FIELD_DIFF_NEW"));
                 FullDifferenceStage.remove(driver,run);
@@ -110,24 +145,15 @@ class FullDifferenceStageTest {
     @Test void replacingTheDailyResultPreservesEachFullRunAfterStageCleanup() throws Exception {
         String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL";
         try(var driver=DriverManager.getConnection(url)) {
-            schema(driver);
+            schema(driver,url);
+            legacyArchive(driver);
             for(String batch:List.of("first","second")) {
-                String[] args=task(driver,batch);
-                String run=UUID.randomUUID().toString();
-                FullDifferenceStage.start(driver,run,args);
-                var winner=new FullDifferenceStage.PartitionManifest(0,1);
-                try(var c=DriverManager.getConnection(url);var writer=new FullDifferenceStage.Writer(c,run,0,1)) {
-                    writer.append(row(batch,"4","f"),new FieldPattern(List.of("f")),1,new String[]{"A"},new String[]{"B"});
-                    writer.flush();
-                }
-                winner.totals.countDifference("4",List.of("f"),1);
-                DailyResultPublisher.publishFull(driver,args,CONTEXT,run,List.of(winner),1);
-                FullDifferenceStage.remove(driver,run);
+                String run=publishDifference(driver,url,batch);
                 assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_RESULT_NEW WHERE RUN_ID='"+run+"'"));
             }
             try(var ps=driver.createStatement();var rows=ps.executeQuery("""
-                SELECT a.TASK_BATCH,r.COMP_INDEX_STR,r.DIFF_NO,a.DIFFERENT_SAMPLES,a.DETAIL_LIMIT,a.LAST_FILTER_ID
-                FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FULL_RECORD_NEW r ON a.RUN_ID=r.RUN_ID
+                SELECT a.TASK_BATCH,r.COMP_INDEX_STR,r.DIFF_NO,a.DIFFERENT_SAMPLES,a.DETAIL_LIMIT,a.LAST_FILTER_ID,a.RECORD_STORAGE_VERSION
+                FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FD_1 r ON a.RUN_ID=r.RUN_ID
                 WHERE a.BCOMP_INDEX=1 AND a.RESULT_DATE='20261126' ORDER BY a.TASK_BATCH
                 """)) {
                 for(String batch:List.of("first","second")) {
@@ -138,18 +164,22 @@ class FullDifferenceStageTest {
                     assertEquals(1,rows.getLong(4));
                     assertEquals(-1,rows.getInt(5));
                     assertNull(rows.getString(6));
+                    assertEquals(1,rows.getInt(7));
                 }
                 assertFalse(rows.next());
             }
             assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_RESULT_NEW"));
             assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_RUN_NEW"));
+            assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW"));
+            assertEquals(0,scalar(driver,"SELECT RECORD_STORAGE_VERSION FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='legacy'"));
         }
     }
 
     @Test void failedPublicationRollsBackDailyReplacementAndWinnerSelection() throws Exception {
         String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL";
         try(var driver=DriverManager.getConnection(url)) {
-            schema(driver);
+            schema(driver,url);
+            publishDifference(driver,url,"earlier-full");
             var saved=new ResultAggregate(1);
             saved.difference("3","previous",()->row("previous","3","v"));
             DailyResultPublisher.publish(driver,task(driver,"old"),CONTEXT,saved);
@@ -164,28 +194,41 @@ class FullDifferenceStageTest {
                 writer.append(row("rejected","3","v"),null,1,new String[]{"A"},null);writer.flush();
             }
             try(var ps=driver.createStatement()) {
-                ps.execute("ALTER TABLE TSS_BCOMP_FULL_RECORD_NEW ADD CONSTRAINT reject_write CHECK(COMP_INDEX_STR<>'rejected')");
+                ps.execute("ALTER TABLE TSS_BCOMP_FD_1 ADD CONSTRAINT reject_write CHECK(COMP_INDEX_STR<>'rejected')");
             }
             assertThrows(SQLException.class,()->DailyResultPublisher.publishFull(driver,args,CONTEXT,run,List.of(winner),1));
             try(var ps=driver.createStatement()) {
-                ps.execute("ALTER TABLE TSS_BCOMP_FULL_RECORD_NEW DROP CONSTRAINT reject_write");
+                ps.execute("ALTER TABLE TSS_BCOMP_FD_1 DROP CONSTRAINT reject_write");
                 ps.execute("ALTER TABLE TSS_BCOMP_TASK_NEW ADD CONSTRAINT reject_completion CHECK(TASK_BATCH<>'new' OR TASK_STATE<>'3')");
             }
             assertThrows(SQLException.class,()->DailyResultPublisher.publishFull(driver,args,CONTEXT,run,List.of(winner),1));
             assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW WHERE COMP_INDEX_STR='previous'"));
             assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_RESULT_NEW WHERE TASK_BATCH='old'"));
             assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW WHERE TASK_BATCH='new' AND TASK_STATE='2'"));
-            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW"));
-            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_RECORD_NEW"));
+            assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE TASK_BATCH='earlier-full'"));
+            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE TASK_BATCH='new'"));
+            assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FD_1 WHERE COMP_INDEX_STR='earlier-full'"));
+            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FD_1 WHERE COMP_INDEX_STR='rejected'"));
             assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_WIN_NEW"));
             assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_STAGE_NEW"));
+        }
+    }
+
+    @Test void missingDedicatedTableRollsBackPublication() throws Exception {
+        String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL";
+        try(var driver=DriverManager.getConnection(url);var reader=Files.newBufferedReader(Path.of("../sql/create_bcomp_new.sql"))) {
+            RunScript.execute(driver,reader);
+            assertThrows(SQLException.class,()->publishDifference(driver,url,"missing-table"));
+            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_RESULT_NEW"));
+            assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW"));
+            assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW WHERE TASK_STATE='2'"));
         }
     }
 
     @Test void cancelledTaskCannotPublishAnArchiveFromItsStagedRows() throws Exception {
         String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL";
         try(var driver=DriverManager.getConnection(url);var statement=driver.createStatement()) {
-            schema(driver);
+            schema(driver,url);
             String[] args=task(driver,"cancelled");
             String run=UUID.randomUUID().toString();
             FullDifferenceStage.start(driver,run,args);

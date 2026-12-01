@@ -26,6 +26,7 @@ import static org.assertj.core.api.Assertions.*;
 class ResultHistoryCleanupTest {
     private static final String CUTOFF="20261119120000";
     private static final String BEFORE="20261119115959";
+    private static final String FULL_CUTOFF="20261120000000";
     private static final String AFTER="20261119120001";
     private static final String RECENT="20261126110000";
 
@@ -45,7 +46,7 @@ class ResultHistoryCleanupTest {
         retainedHistory(f);
         var history=history(f);
 
-        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,2,3,3,4,0));
+        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,2,3,3,4,0,0,0,FULL_CUTOFF));
 
         assertThat(f.jdbc().query("SELECT BCOMP_INDEX,RESULT_DATE FROM TSS_BCOMP_RESULT_NEW ORDER BY BCOMP_INDEX,RESULT_DATE",
             (rs,n)->rs.getLong(1)+":"+rs.getString(2)))
@@ -56,7 +57,7 @@ class ResultHistoryCleanupTest {
             assertThat(f.jdbc().queryForObject("SELECT COUNT(*) FROM "+table+" WHERE BCOMP_INDEX=777",Long.class)).isEqualTo(1);
         }
         assertThat(history(f)).isEqualTo(history);
-        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,0,0,0,0,0));
+        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,0,0,0,0,0,0,0,FULL_CUTOFF));
     }
 
     @ParameterizedTest @EnumSource(MetadataDbType.class)
@@ -85,7 +86,7 @@ class ResultHistoryCleanupTest {
         }
         var history=history(f);
 
-        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,0,6,0,0,6));
+        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,0,6,0,0,6,0,0,FULL_CUTOFF));
 
         assertThat(f.jdbc().queryForList("SELECT BCOMP_INDEX FROM TSS_BCOMP_DTL_NEW ORDER BY BCOMP_INDEX",Long.class))
             .containsExactly(203L,204L,205L,206L,207L,208L,209L,210L,211L,212L,217L,
@@ -111,7 +112,7 @@ class ResultHistoryCleanupTest {
         task(f,321,"20000101",null,"D","3",BEFORE);legacy(f,321,"20000101",null,null);
         var history=history(f);
 
-        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,0,3,0,0,3));
+        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,0,3,0,0,3,0,0,FULL_CUTOFF));
 
         assertThat(f.jdbc().queryForList("SELECT BCOMP_INDEX FROM TSS_BCOMP_DTL_NEW ORDER BY BCOMP_INDEX",Long.class))
             .containsExactly(300L,301L,302L,303L,304L,305L,306L,307L,308L,320L,321L);
@@ -130,7 +131,7 @@ class ResultHistoryCleanupTest {
 
         assertThatThrownBy(()->f.transaction().execute(status->{
             f.jdbc().update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_NAME='inside' WHERE BCOMP_INDEX=55");
-            assertThat(ResultHistoryCleanup.clean(f.jdbc(),CUTOFF)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,1,3,2,3,1));
+            assertThat(ResultHistoryCleanup.clean(f.jdbc(),CUTOFF,FULL_CUTOFF)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,1,3,2,3,1,0,0,FULL_CUTOFF));
             throw failure;
         })).isSameAs(failure);
 
@@ -174,7 +175,7 @@ class ResultHistoryCleanupTest {
         task(f,60000,"20000101","bad","D","3",invalidTime(0));legacy(f,60000,"20000101","bad",null);
         task(f,60001,"20000101","good","D","3",BEFORE);legacy(f,60001,"20000101","good",null);
 
-        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,1,3,1,1,1));
+        assertThat(clean(f)).isEqualTo(new ResultCleanupSummary(7,CUTOFF,1,3,1,1,1,0,0,FULL_CUTOFF));
 
         assertThat(resultCounts(f)).containsExactly(0L,4097L,0L,0L);
         assertThat(f.jdbc().queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW",Long.class)).isEqualTo(4098);
@@ -186,13 +187,13 @@ class ResultHistoryCleanupTest {
         publication(f,1,"20261118",BEFORE,"0",1,1,1);
         var counts=resultCounts(f);
 
-        assertThatThrownBy(()->ResultHistoryCleanup.clean(f.jdbc(),CUTOFF)).isInstanceOf(IllegalStateException.class);
+        assertThatThrownBy(()->ResultHistoryCleanup.clean(f.jdbc(),CUTOFF,FULL_CUTOFF)).isInstanceOf(IllegalStateException.class);
 
         assertThat(resultCounts(f)).isEqualTo(counts);
     }
 
     private static ResultCleanupSummary clean(Fixture f) {
-        return f.transaction().execute(status->ResultHistoryCleanup.clean(f.jdbc(),CUTOFF));
+        return f.transaction().execute(status->ResultHistoryCleanup.clean(f.jdbc(),CUTOFF,FULL_CUTOFF));
     }
 
     private static void publication(Fixture f,long index,String date,String published,String expired,int details,int patterns,int fields) {

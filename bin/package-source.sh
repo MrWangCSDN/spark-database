@@ -17,7 +17,7 @@ staging_dir="$(mktemp -d "$output_dir/source-package.XXXXXX")"
 trap 'rm -rf "$staging_dir"' EXIT
 
 mkdir -p "$staging_dir/$root_name"
-git archive HEAD pom.xml compare-service compare-spark bin config sql README.md docs start.sh stop.sh tests \
+git archive HEAD pom.xml shared compare-service compare-spark bin config sql README.md docs start.sh stop.sh tests \
   | tar -x -C "$staging_dir/$root_name"
 git rev-parse HEAD > "$staging_dir/$root_name/SOURCE-COMMIT.txt"
 
@@ -32,6 +32,7 @@ cp -R compare-ui/dist/. "$static_dir/"
 
 required=(
   pom.xml
+  shared/src/main/java/cn/sunline/tss/compare/storage/FullSampleTables.java
   compare-service/pom.xml
   compare-spark/pom.xml
   compare-service/src/main/resources/static/index.html
@@ -61,21 +62,50 @@ for extension in jar pom; do
   }
   cp "$parser_repo/$parser_file" "$offline_dir/com/github/jsqlparser/jsqlparser/4.9/"
 done
+# Exact build-plugin closure; no settings, credentials or unrelated cached artifacts.
+maven_repo="${SOURCE_MAVEN_REPO:-$HOME/.m2/repository}"
+while IFS=: read -r group artifact artifact_version artifact_type; do
+  [[ -z "$group" || "$group" == \#* ]] && continue
+  group_path="$(printf '%s' "$group" | tr '.' '/')"
+  relative="$group_path/$artifact/$artifact_version"
+  mkdir -p "$offline_dir/repository/$relative"
+  extensions=(pom)
+  [[ "$artifact_type" == jar ]] && extensions+=(jar)
+  for extension in "${extensions[@]}"; do
+    filename="$artifact-$artifact_version.$extension"
+    test -s "$maven_repo/$relative/$filename" || { printf '缺少离线构建依赖：%s\n' "$relative/$filename" >&2; exit 1; }
+    cp "$maven_repo/$relative/$filename" "$offline_dir/repository/$relative/"
+    printf '%s>=\n' "$filename" >> "$offline_dir/repository/$relative/_remote.repositories"
+  done
+done < bin/offline-maven-artifacts.txt
+cat > "$offline_dir/install.sh" <<'INSTALL'
+#!/usr/bin/env bash
+set -euo pipefail
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+repo="${1:-$HOME/.m2/repository}"
+mkdir -p "$repo"
+cp -R "$here/repository/." "$repo/"
+parser="com/github/jsqlparser/jsqlparser/4.9"
+mkdir -p "$repo/$parser"
+cp "$here/$parser/"* "$repo/$parser/"
+printf 'jsqlparser-4.9.jar>=\njsqlparser-4.9.pom>=\n' > "$repo/$parser/_remote.repositories"
+printf '已安装新增解析库和构建插件至 %s\n' "$repo"
+INSTALL
+chmod +x "$offline_dir/install.sh"
 cat > "$offline_dir/README.md" <<'OFFLINE'
-# JSQLParser 4.9 离线补充
+# 新增解析库与构建插件离线补充
 
-仅包含官方 `com.github.jsqlparser:jsqlparser:4.9` 的 JAR 和 POM，无运行时传递依赖。
-若企业 Maven 仓库已有此坐标，可直接使用。否则在解压源码根目录执行：
+包含官方JSQLParser4.9，以及build-helper-maven-plugin3.4.0的完整运行依赖和父POM/BOM；不含完整项目依赖缓存。
+在解压后的源码根目录执行（非默认本地仓库时，参数填写settings.xml中的localRepository路径）：
 
 ```bash
-mvn install:install-file \
-  -Dfile=offline-maven/com/github/jsqlparser/jsqlparser/4.9/jsqlparser-4.9.jar \
-  -DpomFile=offline-maven/com/github/jsqlparser/jsqlparser/4.9/jsqlparser-4.9.pom
+bash offline-maven/install.sh
+# 或 bash offline-maven/install.sh /your/maven-repository
 ```
 
-安装插件及项目其余依赖仍需企业镜像/预置；这不是完整离线 Maven 仓库。
+其余原有BES、Spark、JDBC等依赖仍由企业镜像提供。安装脚本不修改settings.xml，也不需要Node或Python。
 OFFLINE
-(cd "$offline_dir" && shasum -a 256 com/github/jsqlparser/jsqlparser/4.9/* > SHA256SUMS)
+(cd "$offline_dir" && find . -type f ! -name SHA256SUMS -exec shasum -a 256 {} \; > SHA256SUMS)
 
 archive="$output_dir/${root_name}.zip"
 rm -f "$archive" "$archive.sha256"

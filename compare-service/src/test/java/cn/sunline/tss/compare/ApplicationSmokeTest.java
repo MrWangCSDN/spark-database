@@ -31,6 +31,8 @@ class ApplicationSmokeTest {
     static {
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql"))
             .execute(new DriverManagerDataSource(URL,"sa",""));
+        new JdbcTemplate(new DriverManagerDataSource(URL,"sa","")).update(
+            "INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE,BCOMP_STATE,BCOMP_SAMPLE_LIMIT) VALUES(98,'preexisting','2','0',-1)");
     }
     @DynamicPropertySource static void metadata(DynamicPropertyRegistry registry) {
         registry.add("spring.datasource.url", () -> URL);
@@ -46,6 +48,10 @@ class ApplicationSmokeTest {
     @Autowired TestRestTemplate http;
     @Autowired JdbcTemplate jdbc;
     @Autowired Environment environment;
+    @Test void startupPreparesAlreadyConfiguredFullTablesEvenWhenDisabledForScheduling() {
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FD_98",Long.class)).isZero();
+    }
+
     @Test void jasyptDecryptsPropertyAndNestedSparkPassword() {
         assertThat(environment.getProperty("encrypted.metadata.password")).isEqualTo("runtime-password");
         assertThat(environment.getProperty("spark.datasource.password")).isEqualTo("runtime-password");

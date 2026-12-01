@@ -116,7 +116,7 @@ test('shows a real zero-deletion cleanup response', async () => {
 
 test('invalidates configuration and all result caches after committed import and cleanup', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-  const keys = [['configurations', 'loan', 0], ['daily-results', '20261101', '', '', '', 0], ['daily-result', '8/20261101'], ['daily-field-patterns', '8/20261101', 'old-run'], ['daily-samples', '8/20261101', 'old-run', '3', null, 0], ['differences', '8/20261101/b1/D', 0], ['full-archives', {}, 0], ['full-archive', 'archive-run'], ['archive-filters', 'archive-run', 'latest'], ['archive-differences', 'archive-run', {}, '4']]
+  const keys = [['configurations', 'loan', 0], ['configuration', 8], ['configuration-full-storage', 8], ['daily-results', '20261101', '', '', '', 0], ['daily-result', '8/20261101'], ['daily-field-patterns', '8/20261101', 'old-run'], ['daily-samples', '8/20261101', 'old-run', '3', null, 0], ['differences', '8/20261101/b1/D', 0], ['full-archives', {}, 0], ['full-archive', 'archive-run'], ['archive-full-storage', 'archive-run'], ['archive-filters', 'archive-run', 'latest'], ['archive-differences', 'archive-run', {}, '4']]
   for (const key of keys) client.setQueryData(key, { cached: true })
   client.setQueryData(['databases'], { cached: true })
   server.use(http.post('/api/configurations/import', () => HttpResponse.json({ ...imported, cacheRefreshed: false, warning: '配置已导入，但缓存刷新失败', cleanup })))
@@ -134,12 +134,42 @@ test('invalidates configuration and all result caches after committed import and
 
 test('shows the dedicated full archive cleanup counts and retains rule definitions', async () => {
   server.use(http.post('/api/configurations/import', () => HttpResponse.json({
-    ...imported, cleanup: { ...cleanup, deletedFullArchives: 3, deletedFullRecords: 714 }
+    ...imported, cleanup: { ...cleanup, fullArchiveCutoff: '20261120000000', deletedFullArchives: 3, deletedFullRecords: 714 }
   })))
   renderPage(<ConfigurationImportPage />, '/configurations/new')
   await submitPastedImport()
 
   const result = await screen.findByRole('region', { name: '历史结果清理' })
   expect(result).toHaveTextContent('全量存档 3 次运行，归档差异明细 714 条')
+  expect(result).toHaveTextContent('全量存档截止时间 2026-11-20 00:00:00')
   expect(result).toHaveTextContent('差异规则与绑定保留')
+})
+
+test('shows the storage preparation warning when importing with a refreshed cache', async () => {
+  server.use(http.post('/api/configurations/import', () => HttpResponse.json({
+    ...imported, cacheRefreshed: true, warning: '部分全量差异表暂未就绪'
+  })))
+  renderPage(<ConfigurationImportPage />, '/configurations/new')
+  await submitPastedImport()
+
+  expect(await screen.findByText('部分全量差异表暂未就绪')).toBeVisible()
+  expect(screen.getByRole('link', { name: '查看配置' })).toBeVisible()
+  expect(screen.queryByRole('button', { name: '重试刷新缓存' })).not.toBeInTheDocument()
+})
+
+test('keeps the imported storage problem visible after failed and successful cache retries', async () => {
+  const storageWarning = '配置 21 的全量差异表尚未就绪'
+  let attempts = 0
+  server.use(
+    http.post('/api/configurations/import', () => HttpResponse.json({ ...imported, cacheRefreshed: false, warning: '配置已导入，缓存和存储准备待处理', storageWarning })),
+    http.post('/api/cache/refresh', () => HttpResponse.json({ code: ++attempts === 1 ? 500 : 200 }))
+  )
+  renderPage(<ConfigurationImportPage />, '/configurations/new')
+  const user = await submitPastedImport()
+  await user.click(await screen.findByRole('button', { name: '重试刷新缓存' }))
+  expect(await screen.findByText('缓存刷新仍未成功，请稍后重试')).toBeVisible()
+  expect(screen.getByText(storageWarning)).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '重试刷新缓存' }))
+  expect(await screen.findByText('缓存已刷新')).toBeVisible()
+  expect(screen.getByText(storageWarning)).toBeVisible()
 })

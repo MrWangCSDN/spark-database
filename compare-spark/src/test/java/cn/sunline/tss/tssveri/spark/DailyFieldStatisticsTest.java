@@ -1,5 +1,6 @@
 package cn.sunline.tss.tssveri.spark;
 
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import org.h2.tools.RunScript;
 import org.junit.jupiter.api.Test;
 import java.nio.file.*;
@@ -96,6 +97,9 @@ class DailyFieldStatisticsTest {
                 String run=UUID.randomUUID().toString();
                 args[8]="full";
                 insertTask(statement,"full");
+                try(var setup=DriverManager.getConnection(url,"sa","")) {
+                    FullSampleTables.ensure(setup,1);
+                }
                 FullDifferenceStage.start(c,run,args);
                 var winner=new FullDifferenceStage.PartitionManifest(0,1);
                 winner.totals.countDifference("4",List.of("value"),1);
@@ -107,12 +111,13 @@ class DailyFieldStatisticsTest {
                 DailyResultPublisher.publishFull(c,args,new DailyResultPublisher.Context("table","dept",null,null,null,null),run,List.of(winner),1);
                 FullDifferenceStage.remove(c,run);
                 try(var rows=statement.executeQuery("""
-                    SELECT a.TASK_BATCH,r.ORIGIN_ROW_JSON,r.DESTINATION_ROW_JSON,a.FULL_ARCHIVE_VERSION
-                    FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FULL_RECORD_NEW r ON a.RUN_ID=r.RUN_ID
+                    SELECT a.TASK_BATCH,r.ORIGIN_ROW_JSON,r.DESTINATION_ROW_JSON,a.FULL_ARCHIVE_VERSION,a.RECORD_STORAGE_VERSION
+                    FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FD_1 r ON a.RUN_ID=r.RUN_ID
                     """)) {
                     assertTrue(rows.next());assertEquals("full",rows.getString(1));
                     assertEquals("[\"a\"]",rows.getString(2));assertEquals("[\"b\"]",rows.getString(3));
                     assertEquals(1,rows.getInt(4));
+                    assertEquals(1,rows.getInt(5));
                     assertFalse(rows.next());
                 }
             }

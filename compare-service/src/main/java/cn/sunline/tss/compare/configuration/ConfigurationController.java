@@ -1,6 +1,7 @@
 package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.api.PageResult;
+import cn.sunline.tss.compare.storage.FullSampleStorageStatus;
 import cn.sunline.tss.compare.api.ApiError;
 import cn.sunline.tss.compare.api.ApiException;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -29,6 +30,8 @@ public class ConfigurationController {
     @GetMapping("/api/configurations") PageResult<BasicConfiguration> list(@RequestParam(defaultValue="0")int page,@RequestParam(defaultValue="20")int size,@RequestParam(required=false)String keyword){return service.list(page,size,keyword);}
     @PostMapping(value="/api/configurations/import",consumes=MediaType.MULTIPART_FORM_DATA_VALUE) ConfigScriptImportResult importScript(@RequestPart(value="file",required=false) MultipartFile file){return service.importScript(file);}
     @GetMapping("/api/configurations/{index}") ConfigurationDetail find(@PathVariable long index){return service.find(index);}
+    @GetMapping("/api/configurations/{index}/full-sample-storage")
+    FullSampleStorageStatus fullSampleStorage(@PathVariable long index){return service.fullSampleStorage(index);}
     @PostMapping("/api/configurations") ResponseEntity<ConfigurationSaveResult> create(@RequestBody ConfigurationCommand command){var result=service.create(command);return ResponseEntity.created(URI.create("/api/configurations/"+result.configuration().basic().bcompIndex())).body(result);}
     @PutMapping("/api/configurations/{index}") ConfigurationSaveResult update(@PathVariable long index,@RequestBody ConfigurationCommand command){return service.update(index,command);}
     @PutMapping(value="/api/configurations/{index}/sample-limit",consumes=MediaType.APPLICATION_JSON_VALUE)

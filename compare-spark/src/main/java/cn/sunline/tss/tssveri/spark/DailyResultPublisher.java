@@ -109,13 +109,13 @@ final class DailyResultPublisher {
         publish(c,args,context,totals,run,-1,totals.onlyOrigin,totals.onlyDestination,totals.different,
             (conn,index,date,version)->{
                 archiveCurrentResult(conn,index,date,version);
-                FullDifferenceStage.copyWinners(conn,version,winners);
+                FullDifferenceStage.copyWinners(conn,index,version,winners);
                 FullDifferenceStage.publishPatterns(conn,version,index,date,totals.different);
             });
     }
 
     private static void archiveCurrentResult(Connection c,long index,String date,String run) throws SQLException {
-        String sql="INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW("+RESULT_COLUMNS+") SELECT "+RESULT_COLUMNS
+        String sql="INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW("+RESULT_COLUMNS+",RECORD_STORAGE_VERSION) SELECT "+RESULT_COLUMNS+",1"
             +" FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND RUN_ID=?";
         try(var ps=c.prepareStatement(sql)) {
             ps.setLong(1,index);ps.setString(2,date);ps.setString(3,run);
