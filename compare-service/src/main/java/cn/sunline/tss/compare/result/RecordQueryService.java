@@ -54,7 +54,9 @@ final class RecordQueryService implements AutoCloseable {
         this.totalTimeoutNanos=totalTimeout.toNanos();
     }
 
-    record Request(String version,String type,long sampleNo,boolean allFields) {}
+    record Request(String version,String type,long sampleNo,boolean allFields,String filterId) {
+        Request(String version,String type,long sampleNo,boolean allFields){this(version,type,sampleNo,allFields,null);}
+    }
     record Key(String name,String label) {}
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record Context(boolean available,String unavailableReason,List<Key> keys,String originSql,String destinationSql) {}
@@ -74,13 +76,13 @@ final class RecordQueryService implements AutoCloseable {
     }
 
     RecordQueryResponse query(long index,String date,Request request) {
-        return query(request,()->repository.recordQueryData(index,date,request.version(),request.type(),request.sampleNo()),
+        return query(request,()->repository.recordQueryData(index,date,request.version(),request.type(),request.sampleNo(),request.filterId()),
             ()->{repository.requireCurrentQueryRun(index,date,request.version());return null;});
     }
 
     RecordQueryResponse archiveQuery(String runId,Request request) {
-        return query(request,()->repository.archives().recordQueryData(runId,request.type(),request.sampleNo()),
-            ()->{repository.archives().exact(runId);return null;});
+        return query(request,()->repository.archives().recordQueryData(runId,request.type(),request.sampleNo(),request.filterId()),
+            ()->{repository.archives().requireArchive(runId);return null;});
     }
 
     private RecordQueryResponse query(Request request,Callable<DailyResultRepository.QueryData> load,Callable<Void> check) {

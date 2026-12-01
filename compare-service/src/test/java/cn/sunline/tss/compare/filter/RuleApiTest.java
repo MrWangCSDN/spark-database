@@ -43,11 +43,70 @@ class RuleApiTest {
         mvc = MockMvcBuilders.standaloneSetup(new FilterController(rules, new SavedFilters(store,rules)))
             .setControllerAdvice(new ApiExceptionHandler()).build();
         for (int i=1;i<=2;i++) {
-            jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE) VALUES(?,'2')",i);
+            jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE,BCOMP_SAMPLE_LIMIT) VALUES(?,'2',-1)",i);
             jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE) VALUES(?,'Amount','2'),(?,'memo','1')",i,i);
         }
+        try(var conn=ds.getConnection()){
+            cn.sunline.tss.compare.storage.FullSampleTables.ensure(conn,1);
+            cn.sunline.tss.compare.storage.FullSampleTables.ensure(conn,2);
+        }catch(java.sql.SQLException e){throw new AssertionError(e);}
         archive(runId,1);
         archive(otherId,2);
+    }
+
+    @ParameterizedTest @EnumSource(MetadataDbType.class)
+    void configurationsOfTheSameSourceUseOnlyTheirOwnRecordsAndActiveRules(MetadataDbType dialect) throws Exception {
+        setup(dialect);
+        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET SOURCE_TABLE_NAME='same_business_table'");
+        jdbc.update("DELETE FROM TSS_BCOMP_FD_2 WHERE LINE_RESULT='2'");
+        String rule=create("skip original side","difference_type=3","ROW",List.of());
+        var clock=Clock.fixed(Instant.parse("2026-12-01T04:00:00Z"),ZoneId.of("Asia/Shanghai"));
+        var filters=SavedFilters.forDataSource(jdbc.getDataSource(),MetadataSqlDialect.forType(dialect),clock);
+        var first=filters.current(runId,false);
+        var second=filters.current(otherId,false);
+        assertThat(first.tableName()).isEqualTo("TSS_BCOMP_FD_1");
+        assertThat(first.summary().remainingOnlyOriginCount()).isZero();
+        assertThat(first.summary().originalOnlyDestinationCount()).isOne();
+        assertThat(second.tableName()).isEqualTo("TSS_BCOMP_FD_2");
+        assertThat(second.summary().remainingOnlyOriginCount()).isOne();
+        assertThat(second.summary().originalOnlyDestinationCount()).isZero();
+        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=NULL WHERE BCOMP_INDEX=1");
+        var paused=filters.current(runId,false);
+        assertThat(paused.ignoreSqlAllowed()).isFalse();
+        assertThat(paused.summary().remainingOnlyOriginCount()).isOne();
+        assertThat(paused.revision()).isNotEqualTo(first.revision());
+        assertThat(filters.get(first.summary().filterId()).remainingOnlyOriginCount()).isZero();
+        mvc.perform(get(RULES+"/"+rule)).andExpect(status().isOk());
+        mvc.perform(delete(RULES+"/"+rule).param("version","1")).andExpect(status().isNoContent());
+    }
+
+    @Test void simultaneousBindingSeesTheCommittedDowngradeOnAnotherConnection() throws Exception {
+        setup(MetadataDbType.GAUSSDB);
+        var executor=Executors.newSingleThreadExecutor();
+        try(var changing=jdbc.getDataSource().getConnection()) {
+            changing.setAutoCommit(false);
+            try(var statement=changing.createStatement()) {
+                statement.executeUpdate("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=5 WHERE BCOMP_INDEX=1");
+                var started=new CountDownLatch(1);
+                var binding=executor.submit(()->{
+                    started.countDown();
+                    return postJson(RULES,draft("locked","1=1","ROW",List.of(),List.of(1)),422);
+                });
+                assertThat(started.await(3,TimeUnit.SECONDS)).isTrue();
+                assertThatThrownBy(()->binding.get(200,TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+                changing.commit();
+                assertThat(binding.get(5,TimeUnit.SECONDS).path("code").asText()).isEqualTo("RULE_REQUIRES_FULL_SAMPLES");
+                assertThat(count("BIND")).isZero();
+            }
+        } finally {executor.shutdownNow();}
+    }
+
+    @Test void forbidsSampledBindingInValidationAndCreation() throws Exception {
+        setup(MetadataDbType.GDB);
+        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=0 WHERE BCOMP_INDEX=2");
+        var rule=draft("sample","1=1","ROW",List.of(),List.of(1,2));
+        for (String path:List.of(RULES+"/validate",RULES))
+            assertThat(postJson(path,rule,422).path("code").asText()).isEqualTo("RULE_REQUIRES_FULL_SAMPLES");
     }
 
     void archive(String id, int configuration) {
@@ -60,6 +119,7 @@ class RuleApiTest {
             DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT)
             VALUES(?,'19991231',?,'20261130','01','D',?,3,3,0,1,1,2,-1,1,1,2,'20261130120000')
             """,configuration,id,context);
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1 WHERE RUN_ID=?",id);
         String memo = "x".repeat(2000)+"!";
         record(id,1,"4","[\"2.01\",\""+memo+"\"]","[\"2.00\",null]","[\"memo\",\"Amount\"]");
         record(id,2,"4","[\"2.01\",null]","[\"2.00\",null]","[\"Amount\"]");
@@ -68,9 +128,9 @@ class RuleApiTest {
     }
     void record(String id,long seq,String type,String a,String b,String fields) {
         jdbc.update("""
-            INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON)
+            INSERT INTO %s(RUN_ID,DIFF_NO,LINE_RESULT,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON)
             VALUES(?,?,?,?,?,?,'{}')
-            """,id,seq,type,a,b,fields);
+            """.formatted(runId.equals(id)?"TSS_BCOMP_FD_1":"TSS_BCOMP_FD_2"),id,seq,type,a,b,fields);
     }
     static String id(){return UUID.randomUUID().toString();}
     String path(String archive){return "/api/full-archives/"+archive+"/filters";}
@@ -113,7 +173,7 @@ class RuleApiTest {
         assertThat(jdbc.queryForObject("SELECT REMAINING_FIELDS_JSON FROM TSS_BCOMP_FILTER_DETAIL_NEW WHERE DIFF_NO=1",String.class)).isEqualTo("[\"memo\"]");
         String expectedPattern=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest("[\"memo\"]".getBytes(StandardCharsets.UTF_8)));
         assertThat(jdbc.queryForObject("SELECT PATTERN_ID FROM TSS_BCOMP_FILTER_PATTERN_NEW",String.class)).isEqualTo(expectedPattern);
-        assertThat(jdbc.queryForObject("SELECT FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND DIFF_NO=1",String.class,runId)).isEqualTo("[\"memo\",\"Amount\"]");
+        assertThat(jdbc.queryForObject("SELECT FIELDS_JSON FROM TSS_BCOMP_FD_1 WHERE RUN_ID=? AND DIFF_NO=1",String.class,runId)).isEqualTo("[\"memo\",\"Amount\"]");
         var update=new java.util.HashMap<>(draft("changed","1=2","FIELD",List.of("Amount"),List.of(1,2)));
         update.put("version",1);
         mvc.perform(put(RULES+"/"+tolerance).contentType("application/json").content(json.writeValueAsBytes(update)))
@@ -138,12 +198,12 @@ class RuleApiTest {
         assertThat(postJson(RULES,draft,422).required("code").asText()).isEqualTo("FILTER_EXPRESSION_INVALID");
         String rule=create("evaluate","CASE WHEN difference_type=2 THEN 1/0 ELSE 1 END=1","ROW",List.of());
         // Insert plenty of early rows so failure occurs after earlier page writes.
-        jdbc.update("UPDATE TSS_BCOMP_FULL_RECORD_NEW SET DIFF_NO=1000 WHERE RUN_ID=? AND DIFF_NO=4",runId);
+        jdbc.update("UPDATE TSS_BCOMP_FD_1 SET DIFF_NO=1000 WHERE RUN_ID=? AND DIFF_NO=4",runId);
         for(int i=5;i<=300;i++)record(runId,i,"3","[\"1\",null]",null,"[]");
         assertThat(apply(id(),List.of(rule),422).get("code").asText()).isEqualTo("FILTER_EVALUATION_FAILED");
         for(String table:List.of("RUN","DETAIL","HIT","PATTERN"))assertThat(count(table)).isZero();
         mvc.perform(get(path(runId)+"/latest")).andExpect(status().isNotFound());
-        jdbc.update("UPDATE TSS_BCOMP_FULL_RECORD_NEW SET ORIGIN_ROW_JSON='[100,null]' WHERE RUN_ID=? AND DIFF_NO=1",runId);
+        jdbc.update("UPDATE TSS_BCOMP_FD_1 SET ORIGIN_ROW_JSON='[100,null]' WHERE RUN_ID=? AND DIFF_NO=1",runId);
         assertThat(apply(id(),List.of(rule),422).get("code").asText()).isEqualTo("ARCHIVE_ROW_INVALID");
     }
 

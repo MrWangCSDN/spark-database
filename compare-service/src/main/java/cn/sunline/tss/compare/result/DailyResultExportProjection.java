@@ -16,7 +16,8 @@ final class DailyResultExportProjection {
 
     private DailyResultExportProjection() {}
 
-    static DailyResultExportData build(DailyResultExportSnapshot snapshot) {
+    static DailyResultExportData build(DailyResultExportSnapshot snapshot) {return build(snapshot,false);}
+    static DailyResultExportData build(DailyResultExportSnapshot snapshot,boolean original) {
         try {
             var groups=new TreeMap<DailyResultExportData.DatabasePair,List<DailyResultExportSnapshot.TableResult>>(PAIRS);
             for(var item:snapshot.results()) {
@@ -30,7 +31,17 @@ final class DailyResultExportProjection {
             }
             var sections=new ArrayList<DailyResultExportData.DatabaseSection>();
             groups.forEach((pair,rows)->sections.add(section(pair,rows)));
-            return new DailyResultExportData(sections);
+            var versions=new ArrayList<DailyResultExportData.Version>();
+            if(snapshot.results().stream().anyMatch(item->item.summary().detailLimit()==-1)) {
+                for(var item:snapshot.results()) {
+                    var header=item.summary();
+                    var view=header.current();
+                    versions.add(new DailyResultExportData.Version(header.bcompIndex(),header.runId(),
+                        view==null?"历史原始统计":(original?"专表原始差异":"专表当前剩余差异"),
+                        view==null?null:view.revision(),view==null?null:view.summary().filterId()));
+                }
+            }
+            return new DailyResultExportData(sections,versions);
         } catch(ApiException error) {
             throw error;
         } catch(ArithmeticException error) {
@@ -48,9 +59,13 @@ final class DailyResultExportProjection {
             var result=item.summary();
             String domain=domain(result.configurationModule());
             String reviser=reviser(result.reviserName(),result.reviserUsername());
-            domains.computeIfAbsent(domain,ignored->new Totals()).add(result);
+            var current=result.current()==null ? null : result.current().requireSummary();
+            long onlyOrigin=current==null?result.onlyOriginCount():current.remainingOnlyOriginCount();
+            long onlyDestination=current==null?result.onlyDestinationCount():current.remainingOnlyDestinationCount();
+            long different=current==null?result.differentCount():current.remainingDifferentCount();
+            domains.computeIfAbsent(domain,ignored->new Totals()).add(result.originCount(),result.destinationCount(),onlyOrigin,onlyDestination,different);
             tableRows.add(new DailyResultExportData.TableRow(result.bcompIndex(),domain,result.configurationName(),reviser,
-                result.originCount(),result.destinationCount(),result.onlyOriginCount(),result.onlyDestinationCount(),result.differentCount(),result.sourceTableName(),result.configurationDisplayName(),result.configurationScope()));
+                result.originCount(),result.destinationCount(),onlyOrigin,onlyDestination,different,result.sourceTableName(),result.configurationDisplayName(),result.configurationScope()));
             item.fieldCounts().forEach((field,count)->fieldRows.add(new DailyResultExportData.FieldRow(
                 result.bcompIndex(),domain,result.configurationName(),reviser,field,count,result.sourceTableName(),result.configurationDisplayName(),result.configurationScope())));
         }
@@ -98,9 +113,6 @@ final class DailyResultExportProjection {
 
     private static final class Totals {
         long origin,destination,onlyOrigin,onlyDestination,different;
-        void add(DailyResultSummary row) {
-            add(row.originCount(),row.destinationCount(),row.onlyOriginCount(),row.onlyDestinationCount(),row.differentCount());
-        }
         void add(long origin,long destination,long onlyOrigin,long onlyDestination,long different) {
             this.origin=Math.addExact(this.origin,origin);
             this.destination=Math.addExact(this.destination,destination);

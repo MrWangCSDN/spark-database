@@ -43,6 +43,17 @@ class SampleLimitApiTest {
             .setControllerAdvice(new ApiExceptionHandler()).build();
     }
 
+    @Test void filtersFullCandidatesBeforePagingAndBlocksBoundModeChanges() throws Exception {
+        jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE,BCOMP_SAMPLE_LIMIT) VALUES(2,'2',-1)");
+        mvc.perform(get("/api/configurations").param("fullOnly","true").param("size","1")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].bcompIndex").value(2));
+        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=-1 WHERE BCOMP_INDEX=1");
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_RULE_NEW VALUES('r','rule','1=1','ROW','[]','0',1,'20261201000000','20261201000000')");
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_BIND_NEW VALUES('r',1)");
+        mvc.perform(put(PATH).contentType(APPLICATION_JSON).content("{\"sampleLimit\":null}")).andExpect(status().isConflict())
+            .andExpect(jsonPath("$.code").value("CONFIGURATION_HAS_IGNORE_RULES"));
+    }
+
     @Test void persistsFullSampleAndInheritedLimitsAndReturnsThemInGet() throws Exception {
         for(int limit:new int[]{-1,0,10000}) {
             mvc.perform(put(PATH).contentType(APPLICATION_JSON).content("{\"sampleLimit\":"+limit+"}"))

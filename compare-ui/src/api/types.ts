@@ -65,6 +65,7 @@ export interface DailyResult extends TaskDatabaseContext {
   configurationName: string; configurationModule: string | null; reviserName: string | null; reviserUsername: string | null; originCount: number; destinationCount: number; matchedCount: number;
   onlyOriginCount: number; onlyDestinationCount: number; differentCount: number; detailLimit: number;
   originSamples: number; destinationSamples: number; differentSamples: number; publishedAt: string; detailsExpired: string
+  current?: CurrentDifferenceView | null
 }
 export interface DailyResults {
   results: PageResult<DailyResult>;
@@ -91,7 +92,7 @@ export interface SampleQueryContext {
   originSql?: string | null; destinationSql?: string | null
 }
 export interface RecordQueryRequest {
-  version: string; type: SampleDifferenceType; sampleNo: number; allFields: boolean
+  version: string; type: SampleDifferenceType; sampleNo: number; allFields: boolean; filterId?: string
 }
 export interface RecordQueryParameter { type: string; value: string | null }
 export interface RecordQuerySideResult {
@@ -139,6 +140,16 @@ export interface FilterSummary {
   fieldCounts: Record<string, number>
   rules: DifferenceRule[]
   ruleHits: Array<{ ruleId: string; name: string; matchedRows: number }>
+}
+export interface CurrentDifferenceView {
+  state: 'READY' | 'UNSUPPORTED' | 'FAILED'
+  runId: string
+  tableName?: string | null
+  ignoreSqlAllowed: boolean
+  message?: string | null
+  errorCode?: string | null
+  revision?: string | null
+  summary?: FilterSummary | null
 }
 export interface FilterBatchResult {
   items: Array<{ runId: string; status: 'COMPLETE' | 'SKIPPED' | 'FAILED'; filterId?: string; errorCode?: string; message?: string }>

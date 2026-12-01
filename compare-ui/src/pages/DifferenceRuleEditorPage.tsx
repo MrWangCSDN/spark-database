@@ -5,6 +5,7 @@ import { api, query, RequestError } from '../api/client'
 import type { BasicConfiguration, ConfigurationDetail, DifferenceRule, DifferenceRuleAction, DifferenceRuleCommand, PageResult } from '../api/types'
 import { ContentState } from '../components/ContentState'
 import { Pagination } from '../components/Pagination'
+import { refreshCurrentDifferences } from './currentDifferences'
 
 const blank: DifferenceRuleCommand = { name: '', conditionSql: '', action: 'FIELD', fields: [], enabled: true, configurationIds: [] }
 const pageSize = 20
@@ -52,7 +53,11 @@ function RuleEditor({ loaded, reload, reloading }: { loaded?: DifferenceRule; re
   const fieldOptions = useMemo(() => [...new Set([...model.fields, ...(firstConfig.data?.fields.map(field => field.name) ?? [])])].sort(),
     [firstConfig.data, model.fields])
   const base = initial ? `/api/difference-rules/${encodeURIComponent(initial.ruleId)}` : '/api/difference-rules'
-  const finish = () => { void client.invalidateQueries({ queryKey: ['difference-rules'] }); navigate('/difference-rules') }
+  const finish = () => {
+    void client.invalidateQueries({ queryKey: ['difference-rules'] })
+    void refreshCurrentDifferences(client)
+    navigate('/difference-rules')
+  }
   const validate = useMutation({
     mutationFn: (body: DifferenceRuleCommand & { version?: number }) => api<{ valid: true; referencedFields: string[] }>('/api/difference-rules/validate', {
       method: 'POST', body: JSON.stringify(body)
@@ -173,14 +178,15 @@ function ConfigurationBindings({ ids, onChange }: { ids: number[]; onChange: (id
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(0)
   const options = useQuery({
-    queryKey: ['configurations', keyword, page],
-    queryFn: ({ signal }) => api<PageResult<BasicConfiguration>>(query('/api/configurations', { keyword, page, size: pageSize }), { signal })
+    queryKey: ['configurations', 'full-only', keyword, page],
+    queryFn: ({ signal }) => api<PageResult<BasicConfiguration>>(query('/api/configurations', { keyword, page, size: pageSize, fullOnly: 'true' }), { signal }),
+    refetchOnMount: 'always'
   })
-  const items = options.data?.items ?? []
+  const items = options.data?.items.filter(item => item.sampleLimit === -1) ?? []
   const currentPageIds = items.map(item => item.bcompIndex).filter(isPositiveSafeInteger)
   const search = () => { setKeyword(draft.trim()); setPage(0) }
   return <section className="section-block" aria-label="绑定核对配置">
-    <div className="section-heading"><div><h2>绑定核对配置</h2><p>搜索并勾选配置，切换页或修改搜索条件会保留已选绑定。</p></div></div>
+    <div className="section-heading"><div><h2>绑定核对配置</h2><p>可绑定全量存档配置。切换页或修改搜索条件会保留已选绑定。</p></div></div>
     <div className="archive-actions rule-config-search">
       <label>搜索配置<input value={draft} maxLength={100} placeholder="配置名称、标识或真实表名"
         onChange={event => setDraft(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); search() } }} /></label>
@@ -194,7 +200,7 @@ function ConfigurationBindings({ ids, onChange }: { ids: number[]; onChange: (id
     {options.isLoading && <ContentState state="loading" title="正在查找核对配置" />}
     {options.isError && <ContentState state="error" title="核对配置读取失败" description={options.error.message}
       action={<button type="button" className="button ghost small" onClick={() => void options.refetch()}>重试</button>} />}
-    {options.data && !items.length && <ContentState state="empty" title="没有符合条件的配置" />}
+    {options.data && !items.length && <ContentState state="empty" title="没有符合条件的全量配置" />}
     {!!items.length && <div className="table-wrap rule-bindings-table"><table>
       <thead><tr><th scope="col"><input className="table-checkbox" type="checkbox" aria-label="选择当前页所有配置"
         disabled={!currentPageIds.length} checked={!!currentPageIds.length && currentPageIds.every(id => ids.includes(id))}

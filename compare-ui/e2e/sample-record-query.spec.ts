@@ -44,7 +44,9 @@ async function mockResult(page: Page, options: { legacy?: boolean; expired?: boo
   }))
   await page.route('**/api/results/**', async route => {
     const url = new URL(route.request().url())
-    if (url.pathname === resultPath) return route.fulfill({ json: { ...summary, runId: version, detailsExpired: options.expired ? '1' : '0' } })
+    if (url.pathname === resultPath) return route.fulfill({ json: { ...summary, runId: version, detailsExpired: options.expired ? '1' : '0',
+      current: { state: 'UNSUPPORTED', runId: version, ignoreSqlAllowed: false, message: '该旧版全量结果没有独立归档' }
+    } })
     if (url.pathname === `${resultPath}/query-context`) {
       expect(url.searchParams.get('version')).toBe(version)
       return route.fulfill({ json: options.legacy
@@ -82,7 +84,7 @@ async function mockResult(page: Page, options: { legacy?: boolean; expired?: boo
     }
     return route.fulfill({ status: 404, json: { code: 'NOT_FOUND', message: 'not found' } })
   })
-  await page.goto('/results/8/20261129')
+  await page.goto(options.expired ? '/results/8/20261129' : '/results/8/20261129?mode=original')
   return bodies
 }
 

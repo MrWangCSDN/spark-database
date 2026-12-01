@@ -1,13 +1,14 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
-import { useLocation, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { api } from '../api/client'
+import { api, RequestError } from '../api/client'
 import type { ConfigurationDetail, ConfigurationOptions, ConfigurationSaveResult, DatabaseSummary, PageResult } from '../api/types'
 import { databaseLabels } from '../database/labels'
 import { FieldRulesEditor } from '../components/FieldRulesEditor'
 import { configurationStorageKey, FullStorageStatus } from '../components/FullStorageStatus'
 import { normalizeRecordQuery, RecordQueryMappingEditor } from '../components/RecordQueryMappingEditor'
 import { SaveWarning } from '../components/SaveWarning'
+import { refreshCurrentDifferences } from './currentDifferences'
 
 const empty: ConfigurationDetail = { basic: { bcompIndex: 0, name: '', module: '', memo: '', range: '', timeNode: '', state: '', partitionNum: 1, maxPartitionNum: 64, dateMode: '1' }, tableSql: { origDatabaseId: 0, destDatabaseId: 0, origSql: '', destSql: '' }, fields: [{ name: '', type: '1', memo: '', oldIndex: 1, newIndex: 1, indexFlag: '1', enumFlag: '0', enumIndex: null, partitionFlag: '0', ignoreValue: null, ignoreFlag: '0' }] }
 const partitionLimitError = '最大 HASH 分区数必须为 1～256 的整数'
@@ -23,6 +24,7 @@ export function ConfigurationEditorPage() {
   const [sampleMode, setSampleMode] = useState<SampleMode>('inherit')
   const [sampleSize, setSampleSize] = useState('100')
   const [savedSampleLimit, setSavedSampleLimit] = useState<number | null>(null)
+  const [bindingConflict, setBindingConflict] = useState(false)
   const client = useQueryClient()
   const detail = useQuery({ queryKey: ['configuration', index], queryFn: () => api<ConfigurationDetail>(`/api/configurations/${index}`), enabled: !creating && validIndex })
   const options = useQuery({ queryKey: ['configuration-options'], queryFn: () => api<ConfigurationOptions>('/api/configuration-options') })
@@ -50,18 +52,22 @@ export function ConfigurationEditorPage() {
         })
         return { result: updated, sampleLimit }
       } catch (error) {
-        return { result, settingError: error instanceof Error ? error.message : '请求失败' }
+        return { result, settingError: error instanceof Error ? error : new Error('请求失败') }
       }
     },
     onSuccess: async ({ result, sampleLimit, settingError }) => {
       const saveNotice = { warning: result.warning, storageWarning: result.storageWarning, cacheRefreshed: result.cacheRefreshed }
       setNotice(saveNotice)
-      if (settingError) setValidation(`配置已保存，差异明细设置保存失败。 ${settingError}`)
+      if (settingError) setValidation(`配置已保存，差异明细设置保存失败。 ${settingError.message}`)
+      setBindingConflict(settingError instanceof RequestError && settingError.code === 'CONFIGURATION_HAS_IGNORE_RULES')
       if (result.saved) {
         const savedIndex = creating ? result.configuration.basic.bcompIndex : index
         const storageQueryKey = [configurationStorageKey, savedIndex]
         await client.cancelQueries({ queryKey: storageQueryKey })
-        if (sampleLimit !== undefined) setSavedSampleLimit(sampleLimit)
+        if (sampleLimit !== undefined) {
+          setSavedSampleLimit(sampleLimit)
+          void refreshCurrentDifferences(client)
+        }
         void client.invalidateQueries({ queryKey: ['configurations'] })
         void client.invalidateQueries({ queryKey: ['configuration', savedIndex], refetchType: 'none' })
         void client.invalidateQueries({ queryKey: storageQueryKey })
@@ -110,17 +116,20 @@ export function ConfigurationEditorPage() {
   if (!creating && !validIndex) return <div className="page"><div className="notice error" role="alert">配置编号无效或超出浏览器安全整数范围。</div></div>
   return <form className="page" onSubmit={submit}><div className="page-heading"><div><span className="eyebrow">CONFIG EDITOR</span><h1>{creating ? '新建核对配置' : `编辑配置 #${index}`}</h1><p>一次保存完整配置聚合；运行中的配置不可修改。</p></div><button className="button primary" disabled={save.isPending}>保存配置</button></div>
     <SaveWarning message={notice?.warning} storageWarning={notice?.storageWarning} cacheRefreshNeeded={notice?.cacheRefreshed === false} />
-    {validation && <div className="notice error" role="alert">{validation}</div>}
+    {validation && <div className="notice error" role="alert">
+      <span>{validation}</span>{bindingConflict && <Link className="row-link" to={`/difference-rules?configurationId=${index}`}>查看并解绑差异规则</Link>}
+    </div>}
     <section className="section-block" aria-label="基本信息"><div className="section-heading"><div><h2>基本信息</h2><p>按全部主键字段 HASH 分区；运行前根据两侧数据量自动计算实际分区数，不超过本表上限，默认 64。</p></div></div><div className="editor-grid"><label>配置编号<input type="number" min="1" disabled={!creating} value={model.basic.bcompIndex || ''} onChange={e => basic({ bcompIndex: Number(e.target.value) })} /></label><label>固定配置标识<input maxLength={100} disabled={!creating} value={model.basic.name} onChange={e => basic({ name: e.target.value })} /></label><label>配置名称<input maxLength={200} value={model.basic.configurationName ?? model.basic.name} onChange={e => basic({ configurationName: e.target.value })} /></label><label>真实表名<input maxLength={256} readOnly={!creating} value={model.basic.sourceTableName ?? model.basic.name} onChange={e => basic({ sourceTableName: e.target.value })} /></label><label>所属模块<input value={model.basic.module} onChange={e => basic({ module: e.target.value })} /></label><label>状态<select value={model.basic.state} onChange={e => basic({ state: e.target.value })}><option value="">请选择</option>{options.data?.states.map(value => <option key={value}>{value}</option>)}</select></label><label>时点<input value={model.basic.timeNode} onChange={e => basic({ timeNode: e.target.value })} /></label><label>日期模式<select value={model.basic.dateMode ?? ''} onChange={e => basic({ dateMode: e.target.value || null })}><option value="">未指定</option><option value="1">1 · 同日</option><option value="2">2 · 指定核验日期</option></select></label>
       <label>最大 HASH 分区数<input type="number" min="1" max="256" step="1" required value={model.basic.maxPartitionNum ?? ''} onChange={e => basic({ maxPartitionNum: e.target.value === '' ? null : Number(e.target.value) })} onInvalid={() => setValidation(partitionLimitError)} /></label>
       <div className={sampleMode === 'full' || savedSampleLimit === -1 ? 'full-storage-setting span-2' : 'full-storage-setting'}>
         <label>差异明细保存方式<select value={sampleMode} aria-describedby={sampleMode === 'full' ? 'full-storage-policy' : undefined}
-          onChange={event => { setSampleMode(event.target.value as SampleMode); setValidation('') }}>
+          onChange={event => { setSampleMode(event.target.value as SampleMode); setValidation(''); setBindingConflict(false) }}>
           <option value="inherit">沿用全局抽样上限</option><option value="sample">按表设定抽样上限</option><option value="full">全量存档</option>
         </select></label>
         {sampleMode === 'full' && <small id="full-storage-policy">保存后自动创建或复用本配置的全量差异表。按发布时间保留今天和前 6 个自然日的全部运行。</small>}
         {savedSampleLimit === -1 && !creating && <div className="full-storage-field">
           <span>当前全量差异表</span><FullStorageStatus configurationId={index} />
+          {sampleMode === 'full' && <Link className="row-link" to={`/difference-rules?configurationId=${index}`}>管理差异规则</Link>}
         </div>}
       </div>
       {sampleMode === 'sample' && <label>每组样本上限<input type="number" min="0" max="10000" step="1" required value={sampleSize}

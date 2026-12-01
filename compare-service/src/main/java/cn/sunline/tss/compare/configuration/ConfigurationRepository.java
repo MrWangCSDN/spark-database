@@ -53,6 +53,7 @@ public class ConfigurationRepository {
     }
     ConfigurationRepository(DataSource source,int timeout,MetadataSqlDialect dialect,Clock clock){
         jdbc=new JdbcTemplate(source);jdbc.setQueryTimeout(timeout);transaction=new TransactionTemplate(new DataSourceTransactionManager(source));
+        transaction.setIsolationLevel(org.springframework.transaction.TransactionDefinition.ISOLATION_READ_COMMITTED);
         this.dialect=dialect;
         this.fullStorage=new ConfigurationFullSampleStorage(source);
         this.clock=Objects.requireNonNull(clock,"clock");
@@ -70,8 +71,10 @@ public class ConfigurationRepository {
     }
 
     PageResult<BasicConfiguration> list(int page,int size){return list(page,size,null);}
-    PageResult<BasicConfiguration> list(int page,int size,String keyword){
+    PageResult<BasicConfiguration> list(int page,int size,String keyword){return list(page,size,keyword,false);}
+    PageResult<BasicConfiguration> list(int page,int size,String keyword,boolean fullOnly){
         String where=" WHERE BCOMP_TYPE='2'";
+        if(fullOnly)where+=" AND BCOMP_SAMPLE_LIMIT=-1";
         var parameters=new ArrayList<Object>();
         if(keyword!=null&&!keyword.isBlank()){
             where+=" AND (LOWER(BCOMP_NAME) LIKE ? ESCAPE '!' OR LOWER(COALESCE(SOURCE_TABLE_NAME,'')) LIKE ? ESCAPE '!' OR LOWER(COALESCE(CONFIGURATION_NAME,'')) LIKE ? ESCAPE '!')";
@@ -88,7 +91,17 @@ public class ConfigurationRepository {
     boolean inUse(long index){Integer count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW WHERE BCOMP_INDEX=? AND TASK_STATE IN ('1','2')",Integer.class,index);return count!=null&&count>0;}
     boolean databasesExist(long oldId,long newId){Integer count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID IN (?,?)",Integer.class,oldId,newId);return count!=null&&count==(oldId==newId?1:2);}
     void updateSampleLimit(long index,Integer limit) {
-        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=? WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",limit,index);
+        transaction.executeWithoutResult(tx->{
+            jdbc.queryForList("SELECT BCOMP_INDEX FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2' FOR UPDATE",Long.class,index);
+            if(!Integer.valueOf(-1).equals(limit) && jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM TSS_BCOMP_FILTER_BIND_NEW WHERE BCOMP_INDEX=?",Long.class,index)>0)
+                throw boundMode();
+            jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=? WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",limit,index);
+        });
+    }
+
+    private static cn.sunline.tss.compare.api.ApiException boundMode() {
+        return cn.sunline.tss.compare.api.ApiException.conflict("CONFIGURATION_HAS_IGNORE_RULES","请先解除该配置绑定的全部忽略规则，再修改全量保存方式");
     }
 
     record ImportOutcome(AxonConfigScriptParser.ParseResult counts,ResultCleanupSummary cleanup) {}
@@ -104,7 +117,7 @@ public class ConfigurationRepository {
                     (org.springframework.jdbc.core.RowCallbackHandler)rs->metadata.put(rs.getLong(1),new String[]{rs.getString(2),rs.getString(3),rs.getString(4)}));
                 var limits=new HashMap<Long,Integer>();
                 var sampleLimits=new HashMap<Long,Integer>();
-                jdbc.query("SELECT BCOMP_INDEX,BCOMP_MAX_PARTITION_NUM,BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_TYPE='2'",rs->{
+                jdbc.query("SELECT BCOMP_INDEX,BCOMP_MAX_PARTITION_NUM,BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_TYPE='2' ORDER BY BCOMP_INDEX FOR UPDATE",rs->{
                     long index=rs.getLong(1);
                     limits.put(index,MaxPartitionNum.fromMetadata(rs.getObject(2)));
                     int sampleLimit=rs.getInt(3);
@@ -136,6 +149,13 @@ public class ConfigurationRepository {
                     var savedLimits=sampleLimits.entrySet().stream().map(entry->new Object[]{entry.getValue(),entry.getKey()}).toList();
                     jdbc.batchUpdate("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=? WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2' AND BCOMP_SAMPLE_LIMIT IS NULL",savedLimits);
                 }
+                // Compare restored modes with the previously locked type-2 rows. Removed IDs have no new configuration.
+                var boundOutsideFull=jdbc.queryForList("""
+                    SELECT c.BCOMP_INDEX FROM TSS_BCOMP_CONF_NEW c
+                    WHERE (c.BCOMP_TYPE IS NULL OR c.BCOMP_TYPE<>'2' OR c.BCOMP_SAMPLE_LIMIT IS NULL OR c.BCOMP_SAMPLE_LIMIT<>-1)
+                    AND EXISTS (SELECT 1 FROM TSS_BCOMP_FILTER_BIND_NEW b WHERE b.BCOMP_INDEX=c.BCOMP_INDEX)
+                    """,Long.class);
+                if(boundOutsideFull.stream().anyMatch(index->Integer.valueOf(-1).equals(sampleLimits.get(index)))) throw boundMode();
                 for(var entry:metadata.entrySet()) jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET SOURCE_TABLE_NAME=COALESCE(SOURCE_TABLE_NAME,?),CONFIGURATION_NAME=COALESCE(CONFIGURATION_NAME,?),CONFIGURATION_SCOPE=COALESCE(CONFIGURATION_SCOPE,?) WHERE BCOMP_INDEX=?",entry.getValue()[0],entry.getValue()[1],entry.getValue()[2],entry.getKey());
                 jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET SOURCE_TABLE_NAME=COALESCE(SOURCE_TABLE_NAME,BCOMP_NAME),CONFIGURATION_NAME=COALESCE(CONFIGURATION_NAME,BCOMP_NAME)");
                 Clock committedAt=Clock.fixed(clock.instant(),clock.getZone());

@@ -101,8 +101,8 @@ test('shows daily table totals with named connections', async () => {
   expect(await screen.findByText('客户表')).toBeVisible()
   expect(screen.getAllByRole('columnheader').slice(0, 2).map(header => header.textContent)).toEqual(['领域', '表 / 核对对象'])
   expect(screen.getByText('存款组')).toBeVisible()
-  expect(screen.getByText('sit 总量')).toBeVisible()
-  expect(screen.getByText('uat 总量')).toBeVisible()
+  expect(screen.getByText('sit 核对时总量')).toBeVisible()
+  expect(screen.getByText('uat 核对时总量')).toBeVisible()
   expect(screen.getByText('1,000,005')).toBeVisible()
   expect(screen.getByRole('link', { name: '查看样本' })).toHaveAttribute('href', '/results/1/20260920')
 })
@@ -181,7 +181,7 @@ test('browses all full-mode field differences including overflow and keeps group
     })
   )
   const user = userEvent.setup()
-  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920?mode=original')
   expect(await screen.findByText('全量')).toBeVisible()
   expect(screen.queryByText('-1 条')).not.toBeInTheDocument()
   expect(screen.getByText(/过长字段值或过多字段仍可能截断展示/)).toBeVisible()
@@ -222,7 +222,7 @@ test('keeps full-mode rows visible when only the overflow pattern remains', asyn
       return HttpResponse.json({ summary: full, items: [{ businessKey: 'overflow-only-key', detail: { fields: [], truncated: false } }], page: 0, size: 100, total: 40 })
     })
   )
-  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920?mode=original')
   await userEvent.setup().click(await screen.findByRole('tab', { name: /主键相同、字段不同/ }))
   expect(await screen.findByRole('button', { name: /全部字段差异/ })).toHaveAttribute('aria-pressed', 'true')
   expect(await screen.findByText('overflow-only-key')).toBeVisible()
@@ -255,26 +255,31 @@ test('describes expired full details without claiming the rows are still saved',
     http.get('/api/results/1/20260920', () => HttpResponse.json(expired)),
     http.get('/api/results/1/20260920/differences', () => HttpResponse.json({ summary: expired, items: [], page: 0, size: 100, total: 0 }))
   )
-  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920?mode=original')
   expect(await screen.findByText('明细已按保留期限清理，全量汇总仍保留。')).toBeVisible()
   expect(screen.queryByText(/已保存全部差异明细/)).not.toBeInTheDocument()
   expect(screen.queryByText(/样本已按保留期限清理/)).not.toBeInTheDocument()
 })
 
-test('keeps overflow counts after full details expire without directing users to deleted rows', async () => {
+test('keeps the execution-time original counts after full details expire and closes group browsing', async () => {
   const expired = { ...daily, detailLimit: -1, detailsExpired: '1', originSamples: 0, destinationSamples: 0,
     differentSamples: 0, differentCount: 140, originCount: 1000143, destinationCount: 2000143 }
+  const requests: string[] = []
   server.use(
     http.get('/api/results/1/20260920', () => HttpResponse.json(expired)),
-    http.get('/api/results/1/20260920/field-patterns', () => HttpResponse.json([
-      { patternId: '__OTHER__', fields: [], differentCount: 140, sampleCount: 0, collapsedPatternCount: 140 },
-    ])),
-    http.get('/api/results/1/20260920/differences', () => HttpResponse.json({ summary: expired, items: [], page: 0, size: 100, total: 0 }))
+    http.get('/api/results/1/20260920/field-patterns', () => {
+      requests.push('field-patterns')
+      return HttpResponse.json([])
+    }),
+    http.get('/api/results/1/20260920/differences', () => {
+      requests.push('differences')
+      return HttpResponse.json({ summary: expired, items: [], page: 0, size: 100, total: 0 })
+    })
   )
-  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
-  await userEvent.setup().click(await screen.findByRole('tab', { name: /主键相同、字段不同/ }))
-  const overflow = await screen.findByRole('note')
-  expect(overflow).toHaveTextContent('其余 140 种组合，共 140 条差异')
-  expect(overflow).toHaveTextContent('明细已按保留期限清理')
-  expect(overflow).not.toHaveTextContent('请在')
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920?mode=original')
+  const snapshot = await screen.findByRole('region', { name: '历史原始差异汇总' })
+  expect(within(snapshot).getByText('核对时主键相同、字段不同')).toBeVisible()
+  expect(within(snapshot).getByText('140')).toBeVisible()
+  expect(screen.queryByRole('tablist', { name: '差异分类' })).not.toBeInTheDocument()
+  expect(requests).toEqual([])
 })

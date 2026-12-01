@@ -38,9 +38,9 @@ class DifferenceRules {
     static ApiException missing() { return ApiException.notFound("FILTER_RULE_NOT_FOUND","差异规则不存在"); }
     private static ApiException stale() { return ApiException.conflict("RULE_VERSION_CONFLICT","规则已被其他操作修改"); }
 
-    Validation validate(Draft draft) { return new Validation(true, check(draft).references); }
+    Validation validate(Draft draft) { return new Validation(true, check(draft,false).references); }
 
-    private Checked check(Draft draft) {
+    private Checked check(Draft draft,boolean lock) {
         if (draft == null || draft.name()==null || draft.name().isBlank() || draft.name().strip().length()>200 ||
             draft.configurationIds()==null || draft.configurationIds().isEmpty()) throw invalid();
         String action=draft.action()==null ? "FIELD" : draft.action();
@@ -52,6 +52,9 @@ class DifferenceRules {
         for (Long id:draft.configurationIds()) if (id==null || id<=0 || !bindings.add(id)) throw invalid();
         var refs=new TreeSet<String>();
         for (long id:bindings) {
+            var modes=store.jdbc.query("SELECT BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'"
+                +(lock ? " FOR UPDATE" : ""), (rs,n)->rs.getInt(1),id);
+            if (modes.isEmpty() || modes.get(0)!=-1) throw requiresFull();
             var fields=store.jdbc.query("""
                 SELECT f.FIELD_NAME,f.FIELD_TYPE FROM TSS_BCOMP_CONF_NEW c
                 JOIN TSS_BCOMP_FIELD_NEW f ON f.BCOMP_INDEX=c.BCOMP_INDEX
@@ -63,6 +66,10 @@ class DifferenceRules {
         }
         return new Checked(draft.name().strip(),draft.conditionSql(),action,List.copyOf(targetNames),!Boolean.FALSE.equals(draft.enabled()),
             List.copyOf(bindings),List.copyOf(refs));
+    }
+
+    static ApiException requiresFull() {
+        return ApiException.unprocessable("RULE_REQUIRES_FULL_SAMPLES","忽略规则只能绑定保存全量差异的配置",null);
     }
 
     static Set<String> resolve(List<String> targets,List<FilterExpression.Field> fields,String code) {
@@ -83,7 +90,7 @@ class DifferenceRules {
         return ControlPlaneLock.call(()->store.tx.execute(tx->{
             boolean create=ruleId==null;
             if (!create && (draft==null || draft.version()==null || draft.version()<1)) throw invalid();
-            Checked checked=check(draft);
+            Checked checked=check(draft,true);
             String now=store.now(), id=create ? UUID.randomUUID().toString() : ruleId;
             if (create) {
                 store.jdbc.update("""

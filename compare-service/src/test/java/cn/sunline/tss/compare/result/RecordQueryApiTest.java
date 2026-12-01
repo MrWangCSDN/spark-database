@@ -141,6 +141,24 @@ class RecordQueryApiTest {
             .andExpect(jsonPath("$.sides[0].rows[0][2]").value("11"));
     }
 
+    @Test void readbackUsesRemainingFieldsOrOriginalProjectionForExcludedRows() throws Exception {
+        publishArchive();
+        metadata.update("INSERT INTO TSS_BCOMP_FILTER_RUN_NEW(FILTER_ID,ARCHIVE_RUN_ID,REQUEST_ID,REQUEST_HASH,STATE,CREATED_AT,RULES_JSON,FIELD_COUNTS_JSON) VALUES('selection','v1','request','hash','COMPLETE','20261201120100','[]','{}')");
+        metadata.update("INSERT INTO TSS_BCOMP_FILTER_DETAIL_NEW VALUES('selection',14,'4','0','[\"CODE\"]',NULL)");
+        for(String path:java.util.List.of(RESULT+"/record-query","/api/full-archives/v1/record-query")) {
+            String body="{\"version\":\"v1\",\"type\":\"4\",\"sampleNo\":14,\"filterId\":\"selection\"";
+            mvc.perform(post(path).contentType(APPLICATION_JSON).content(body+"}")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sides[0].columns.length()").value(2));
+            mvc.perform(post(path).contentType(APPLICATION_JSON).content(body+",\"allFields\":true}")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sides[0].columns[3].name").value("HIDDEN_NOTE"));
+            mvc.perform(post(path).contentType(APPLICATION_JSON).content(body.replace("selection","missing")+"}")).andExpect(status().isNotFound());
+        }
+        metadata.update("UPDATE TSS_BCOMP_FILTER_DETAIL_NEW SET EXCLUDED_FLAG='1',REMAINING_FIELDS_JSON='[]'");
+        mvc.perform(post("/api/full-archives/v1/record-query").contentType(APPLICATION_JSON)
+            .content("{\"version\":\"v1\",\"type\":\"4\",\"sampleNo\":14,\"filterId\":\"selection\"}"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.sides[0].columns.length()").value(3));
+    }
+
     @Test void dailyFullApiRoutesNewArchiveRecordsWithoutDtlRows() throws Exception {
         publishArchive();metadata.update("DELETE FROM TSS_BCOMP_DTL_NEW");
         query("4",14,false).andExpect(status().isOk()).andExpect(jsonPath("$.sides.length()").value(2));

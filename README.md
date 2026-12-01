@@ -40,7 +40,7 @@ bin/package.sh
 bin/package-source.sh
 ```
 
-需要送入内网重新构建时，先在本机完成 `mvn verify`，再使用 `bin/package-source.sh` 生成后端源码 ZIP 和 SHA-256 校验文件。打包脚本会把预编译前端直接放进 ZIP 中的 `compare-service/src/main/resources/static/`，ZIP 不含 `compare-ui` 工程。内网可用 `mvn -Dskip.installnodenpm=true -Dskip.npm=true clean verify` 构建后端和 Spark，前端不再重新编译；详见 [`docs/migration/intranet-build.md`](docs/migration/intranet-build.md)。源码 ZIP 不包含 Maven 依赖缓存，完全离线且没有企业制品镜像时不能单独完成构建。
+需要送入内网重新构建时，先在本机完成验证，再使用 `bin/package-source.sh` 生成后端源码ZIP和SHA-256校验文件。预编译前端放入包内 `compare-service/src/main/resources/static/`，不含 `compare-ui` 工程。先验包、核对 `SOURCE-COMMIT.txt`，再运行 `bash offline-maven/install.sh` 安装精选JSQLParser和构建插件补充；其余原有依赖、BES及指定openGauss版本由企业镜像提供。内网跳过Node/npm即可构建服务和Spark，实际profile及命令见[内网源码构建说明](docs/migration/intranet-build.md)。ZIP不含完整Maven依赖缓存，完全离线且没有企业制品镜像时不能单独完成构建。
 
 测试只使用隔离 H2 和前端模拟 API，不连接业务库：服务任务领取/并发、原21参数/AES、管理 API、刷新/失败回写、HTTP/SPA 启动，以及本地 Spark 相同/差异/缺行/重复键入库。H2测试表只在 `src/test` 中，不随服务发布。
 
@@ -287,7 +287,7 @@ openGauss 使用 org.opengauss.Driver 和 jdbc:opengauss:，构建时自动将�
 
 显式填写 -1 时，执行器按分区分批保存全部差异，正式存档与每日结果、临时写入表独立。每个全量配置自动创建专表 `TSS_BCOMP_FD_<配置编号>`，保存、复制、导入、启动扫描及Spark执行前均自动检查，无需逐配置编写DDL；旧共享存档按冻结存储版本兼容。每次成功执行各存一版，同日重跑保留前版。完整原始值按本次配置字段顺序保存，包含主键、相同值和忽略字段；页面投影仍限制字段数及单值长度，过滤始终读取完整值。全量存档及其过滤版本按原发布日保留今天及前六个自然日，定时及 Axon 导入均清理，任务/批次、规则与绑定保留；普通抽样模式仍使用 `BD_DIFF_RETENTION_DAYS`（默认 30 天）。
 
-配置编辑页支持沿用全局、只存汇总、限量抽样和全量差异。多条 SQL 条件规则可绑定多个配置，针对已存档数据生成独立过滤版本，展示剩余记录、字段组合、每条规则命中与导出，不改原始核对结果。默认按字段豁免，可显式整行排除。初次升级增加八张基础表、暂存两列及每日汇总来源标记；已部署该版时，专表修订增加归档头存储版本列，必须同时更新服务、Spark 和前端；见[全量存档与规则过滤升级](docs/migration/full-archive-rules.md)。旧全量结果没有完整原值，需重新执行后才支持此功能。
+配置编辑页支持沿用全局、只存汇总、限量抽样和全量差异。只有显式全量配置支持绑定多条 SQL 忽略条件。每日结果、全量存档的当前差异明细、差异量、字段统计与导出均来自对应配置专表，规则变更后下一次读取自动生效；可切换未忽略原始及手动历史版本。默认按字段豁免，可显式整行排除，不改写核对时输入量及任务/批次执行历史。已绑定规则时退出全量须先全部解绑。初次升级增加八张基础表、暂存两列及每日汇总来源标记；专表修订增加归档头存储版本列，早期环境须同时升级服务、Spark和前端；已有专表结构的实时统计修订无需新增DDL或必填配置。见[全量存档与规则过滤升级](docs/migration/full-archive-rules.md)。旧DTL结果没有完整原值；旧共享存档保留已有原值及手动历史读取，但须重新核对生成专表存档后才支持实时统计。
 
 **升级全量明细**。先停服务并等待在途 Spark 作业完成。备份元库后，GaussDB 运行 `sql/add_bcomp_full_details_new.sql`，GDB/MySQL 运行 `sql/add_bcomp_full_details_gdb.sql`。它们将三类已存数量、组合样本数、折叠种数和明细序号扩为 BIGINT，创建全量运行、暂存、获胜分区三张表。GDB/MySQL DDL 会隐式提交，若执行中断需核对已完成的语句。空库直接使用对应的最新建表脚本。升级完成后同时替换 service、Spark JAR 与内嵌管理台，再导入带 -1 的脚本。老版本 Spark 会拒绝该值。
 
@@ -301,7 +301,7 @@ openGauss 使用 org.opengauss.Driver 和 jdbc:opengauss:，构建时自动将�
 
 “每日结果”页面右上角提供“导出报表”。报表包含“领域汇总”“表明细”“表字段明细”三个 Sheet，表及字段明细包含本次成功结果的负责人快照。导出使用已查询的业务日期，包含该日期全部成功结果，页面分页和筛选条件仅影响列表。日期尚无成功结果时，点击导出会返回提示。
 
-新版 Spark 按全量字段差异行累计各字段出现次数，涵盖被折叠的字段组合，样本过期后仍可导出。历史结果有完整组合统计时可以精确回退，存在折叠或缺少完整统计时返回 `FIELD_COUNTS_UNAVAILABLE`，须用新版 Spark 重跑对应日期后导出。
+普通抽样模式由新版Spark按全部字段差异行累计各字段出现次数，涵盖被折叠的字段组合，样本过期后仍可导出；历史结果有完整组合统计时可以精确回退，存在折叠或缺少完整统计时返回 `FIELD_COUNTS_UNAVAILABLE`，须重跑对应日期。新版全量专表模式从保留期内的实际差异及规则版本导出，过期后不以冻结快照替代当前统计。
 
 已有库需要补齐 `TSS_BCOMP_FIELD_COUNT_NEW`，以及结果表的 `FIELD_COUNTS_VERSION`、`FIELD_COUNTS_SIZE`、`REVISER_NAME`、`REVISER_USERNAME`。GaussDB 使用 `sql/add_bcomp_field_counts_new.sql` 和 `sql/add_bcomp_result_reviser_new.sql`，GDB/MySQL 使用对应 `_gdb.sql`。升级前检查实际结构，执行缺失的迁移，同时部署 service、Spark JAR 和内嵌前端。新建库直接使用最新完整建表脚本。操作顺序见 [内网源码构建说明](docs/migration/intranet-build.md)。
 

@@ -1,6 +1,7 @@
 package cn.sunline.tss.compare.result;
 
 import cn.sunline.tss.compare.Database;
+import cn.sunline.tss.compare.filter.CurrentDifferenceView;
 import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataDbType;
@@ -37,16 +38,19 @@ public class DailyResultRepository {
         rs.getString("ORIGIN_DATABASE_NAME"),rs.getObject("DESTINATION_DATABASE_ID",Long.class),rs.getString("DESTINATION_DATABASE_NAME"),
         rs.getLong("ORIGIN_COUNT"),rs.getLong("DESTINATION_COUNT"),rs.getLong("MATCHED_COUNT"),rs.getLong("ONLY_ORIGIN_COUNT"),
         rs.getLong("ONLY_DESTINATION_COUNT"),rs.getLong("DIFFERENT_COUNT"),rs.getInt("DETAIL_LIMIT"),rs.getLong("ORIGIN_SAMPLES"),
-        rs.getLong("DESTINATION_SAMPLES"),rs.getLong("DIFFERENT_SAMPLES"),rs.getString("PUBLISHED_AT"),rs.getString("DETAILS_EXPIRED"),rs.getString("SOURCE_TABLE_NAME"),rs.getString("CONFIGURATION_DISPLAY_NAME"),rs.getString("CONFIGURATION_SCOPE"));
+        rs.getLong("DESTINATION_SAMPLES"),rs.getLong("DIFFERENT_SAMPLES"),rs.getString("PUBLISHED_AT"),rs.getString("DETAILS_EXPIRED"),rs.getString("SOURCE_TABLE_NAME"),rs.getString("CONFIGURATION_DISPLAY_NAME"),rs.getString("CONFIGURATION_SCOPE"),rs.getInt("FULL_ARCHIVE_VERSION")==1,null);
     public DailyResultRepository(DataSource source,ObjectMapper json) {
         this(source, json, MetadataSqlDialect.forType(MetadataDbType.GAUSSDB));
     }
-    @Autowired
     public DailyResultRepository(DataSource source,ObjectMapper json, MetadataSqlDialect dialect) {
+        this(source,json,dialect,new FullArchiveRepository(source,json,dialect));
+    }
+    @Autowired
+    public DailyResultRepository(DataSource source,ObjectMapper json,MetadataSqlDialect dialect,FullArchiveRepository archives) {
         jdbc=new JdbcTemplate(source);jdbc.setQueryTimeout(30);
         maintenance=new JdbcTemplate(source);
         transaction=new TransactionTemplate(new DataSourceTransactionManager(source));this.json=json;this.dialect=dialect;
-        archives=new FullArchiveRepository(source,json,dialect);
+        this.archives=archives;
         exportTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
         exportTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         exportTransaction.setTimeout(30);
@@ -82,36 +86,87 @@ public class DailyResultRepository {
         var items=jdbc.query(pageSql.sql(),MAPPER,pageArgs.toArray());
         var groups=jdbc.query("SELECT ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,COUNT(*) FROM TSS_BCOMP_RESULT_NEW"+where+" GROUP BY ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME ORDER BY ORIGIN_DATABASE_ID,DESTINATION_DATABASE_ID",
             (rs,n)->new ConnectionGroup(rs.getObject(1,Long.class),rs.getString(2),rs.getObject(3,Long.class),rs.getString(4),rs.getLong(5)),args.toArray());
-        return new Results(new PageResult<>(items,page,size,total),groups);
+        return new Results(new PageResult<>(items.stream().map(this::enrich).toList(),page,size,total),groups);
     }
     private static String contains(String value) {
         return "%"+value.trim().toLowerCase(Locale.ROOT).replace("!","!!").replace("%","!%").replace("_","!_")+"%";
     }
-    public DailyResultSummary exact(long index,String date) { return find(index,date,false); }
+    public DailyResultSummary exact(long index,String date) { return enrich(find(index,date,false)); }
+
+    private DailyResultSummary enrich(DailyResultSummary header) {
+        if(header.detailLimit()!=-1)return header;
+        String run=header.runId();
+        if("1".equals(header.detailsExpired()))
+            return header.withCurrent(CurrentDifferenceView.unsupported(run,null,"归档明细已过期，仅保留核对时原始汇总"));
+        if(!header.archivePublished() && !archives.exists(run))
+            return header.withCurrent(CurrentDifferenceView.unsupported(run,null,"历史明细不支持专表实时统计"));
+        try {
+            return header.withCurrent(archives.current(run,false));
+        } catch(ApiException error) {
+            return header.withCurrent(CurrentDifferenceView.failed(run,null,false,error));
+        }
+    }
+
+    private String dailyFilter(long index,String date,String run,String requested) {
+        var header=find(index,date,false);
+        requireVersion(header,run);
+        if(header.archivePublished() || archives.exists(run))
+            return archives.effectiveFilter(run,requested,false);
+        if(requested!=null)throw ApiException.notFound("FILTER_NOT_FOUND","该结果没有对应的过滤版本");
+        return null;
+    }
+
     private record ExportResult(DailyResultSummary summary,int version,int fieldCountSize) {}
-    public DailyResultExportSnapshot exportSnapshot(String date) {
-        try {return exportTransaction.execute(status->readExportSnapshot(date));}
+    public DailyResultExportSnapshot exportSnapshot(String date) {return exportSnapshot(date,false);}
+    public DailyResultExportSnapshot exportSnapshot(String date,boolean original) {
+        try {
+            var runs=jdbc.queryForList("""
+                SELECT r.RUN_ID FROM TSS_BCOMP_RESULT_NEW r LEFT JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
+                WHERE r.RESULT_DATE=? AND (a.RECORD_STORAGE_VERSION=1 OR (a.RUN_ID IS NULL AND r.FULL_ARCHIVE_VERSION=1))
+                ORDER BY r.BCOMP_INDEX
+                """,String.class,date);
+            var revisions=new HashMap<String,CurrentDifferenceView>();
+            for(String run:runs) {
+                var current=archives.current(run,original);
+                current.requireSummary();
+                revisions.put(run,current);
+            }
+            return exportTransaction.execute(status->readExportSnapshot(date,original,revisions));
+        }
         catch(ApiException error){throw error;}
         catch(RuntimeException error){throw ApiException.internal("RESULT_EXPORT_FAILED","读取每日核对字段统计失败，请根据日志检查结果结构及版本",error);}
     }
-    private DailyResultExportSnapshot readExportSnapshot(String date) {
+    private DailyResultExportSnapshot readExportSnapshot(String date,boolean original,Map<String,CurrentDifferenceView> revisions) {
         var rows=jdbc.query("SELECT * FROM TSS_BCOMP_RESULT_NEW WHERE RESULT_DATE=? ORDER BY BCOMP_INDEX FOR UPDATE",
             (rs,n)->new ExportResult(MAPPER.mapRow(rs,n),rs.getInt("FIELD_COUNTS_VERSION"),rs.getInt("FIELD_COUNTS_SIZE")),date);
         if(rows.isEmpty()) return new DailyResultExportSnapshot(List.of());
-        var locked=new LinkedHashMap<Long,ExportResult>();
-        rows.forEach(row->locked.put(row.summary().bcompIndex(),row));
+        var dedicated=new HashSet<>(jdbc.queryForList("""
+            SELECT r.RUN_ID FROM TSS_BCOMP_RESULT_NEW r LEFT JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
+            WHERE r.RESULT_DATE=? AND (a.RECORD_STORAGE_VERSION=1 OR (a.RUN_ID IS NULL AND r.FULL_ARCHIVE_VERSION=1))
+            """,String.class,date));
+        if(!dedicated.equals(revisions.keySet()))throw ApiException.conflict("RESULT_REPLACED","导出期间结果已更新，请重新导出");
+        for(var entry:revisions.entrySet()) {
+            if(!archives.isCurrentRevision(entry.getKey(),original,entry.getValue().revision()))
+                throw ApiException.conflict("FILTER_REVISION_CHANGED","导出期间规则已更新，请重新导出");
+        }
+        var legacy=new LinkedHashMap<Long,ExportResult>();
+        for(var row:rows) {
+            if(!dedicated.contains(row.summary().runId()))legacy.put(row.summary().bcompIndex(),row);
+        }
         var counts=new HashMap<Long,List<DailyResultFieldCounts.StoredFieldCount>>();
-        jdbc.query("SELECT BCOMP_INDEX,RUN_ID,FIELD_NAME,DIFFERENT_COUNT FROM TSS_BCOMP_FIELD_COUNT_NEW WHERE RESULT_DATE=?",
+        if(legacy.values().stream().anyMatch(row->row.version()==1)) {
+            jdbc.query("SELECT BCOMP_INDEX,RUN_ID,FIELD_NAME,DIFFERENT_COUNT FROM TSS_BCOMP_FIELD_COUNT_NEW WHERE RESULT_DATE=?",
             (RowCallbackHandler)rs->{
                 long index=rs.getLong(1);
-                if(locked.containsKey(index)) counts.computeIfAbsent(index,ignored->new ArrayList<>())
+                if(legacy.containsKey(index)) counts.computeIfAbsent(index,ignored->new ArrayList<>())
                     .add(new DailyResultFieldCounts.StoredFieldCount(rs.getString(2),rs.getString(3),rs.getLong(4)));
             },date);
+        }
         var patterns=new HashMap<Long,List<FieldPatternResult>>();
-        if(rows.stream().anyMatch(row->row.version()==0&&row.summary().differentCount()>0)) {
+        if(legacy.values().stream().anyMatch(row->row.version()==0&&row.summary().differentCount()>0)) {
             jdbc.query("SELECT f.BCOMP_INDEX,f.RUN_ID,f.PATTERN_ID,f.FIELDS_JSON,f.DIFFERENT_COUNT,f.SAMPLE_COUNT,f.COLLAPSED_PATTERN_COUNT FROM TSS_BCOMP_FIELD_DIFF_NEW f JOIN TSS_BCOMP_RESULT_NEW r ON r.BCOMP_INDEX=f.BCOMP_INDEX AND r.RESULT_DATE=f.RESULT_DATE WHERE f.RESULT_DATE=? AND r.FIELD_COUNTS_VERSION=0 AND r.DIFFERENT_COUNT>0",
                 (RowCallbackHandler)rs->{
-                    long index=rs.getLong(1);var row=locked.get(index);
+                    long index=rs.getLong(1);var row=legacy.get(index);
                     if(row==null) return;
                     if(!row.summary().runId().equals(rs.getString(2))) {
                         log.warn("Daily result export invalid: date={}, configurationId={}, reason=legacy_run_mismatch",date,index);
@@ -131,6 +186,11 @@ public class DailyResultRepository {
         int unavailableCount=0;
         for(var row:rows) {
             var summary=row.summary();long index=summary.bcompIndex();
+            var current=revisions.get(summary.runId());
+            if(current!=null) {
+                results.add(new DailyResultExportSnapshot.TableResult(summary.withCurrent(current),current.summary().fieldCounts()));
+                continue;
+            }
             try {
                 var storedCounts=counts.getOrDefault(index,List.of());
                 if(row.version()==1 && row.fieldCountSize()!=storedCounts.size())
@@ -159,11 +219,13 @@ public class DailyResultRepository {
         return rows.get(0);
     }
     public record FieldPatternResult(String patternId,List<String> fields,long differentCount,long sampleCount,long collapsedPatternCount) {}
-    public List<FieldPatternResult> fieldPatterns(long index,String date,String version) {
+    public List<FieldPatternResult> fieldPatterns(long index,String date,String version) {return fieldPatterns(index,date,version,null);}
+    public List<FieldPatternResult> fieldPatterns(long index,String date,String version,String requested) {
+        String filter=dailyFilter(index,date,version,requested);
         return transaction.execute(status->{
             var summary=find(index,date,true);
             requireVersion(summary,version);
-            if(archives.exists(version))return archives.patterns(version,null,"remaining");
+            if(summary.archivePublished() || archives.exists(version))return archives.patterns(version,filter,"remaining");
             return jdbc.query("SELECT PATTERN_ID,FIELDS_JSON,DIFFERENT_COUNT,SAMPLE_COUNT,COLLAPSED_PATTERN_COUNT FROM TSS_BCOMP_FIELD_DIFF_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND RUN_ID=? ORDER BY CASE WHEN PATTERN_ID='__OTHER__' THEN 1 ELSE 0 END,DIFFERENT_COUNT DESC,PATTERN_ID ASC",
                 (rs,n)->new FieldPatternResult(rs.getString(1),parseFields(rs.getString(2)),rs.getLong(3),rs.getLong(4),rs.getLong(5)),index,date,version);
         });
@@ -189,10 +251,14 @@ public class DailyResultRepository {
         if(!summary.runId().equals(version)) throw ApiException.conflict("RESULT_REPLACED","当天结果已更新，请刷新后查看");
     }
     public Samples samples(long index,String date,String type,String version,String patternId,long page,int size) {
+        return samples(index,date,type,version,patternId,page,size,null);
+    }
+    public Samples samples(long index,String date,String type,String version,String patternId,long page,int size,String requested) {
+        String filter=dailyFilter(index,date,version,requested);
         return transaction.execute(status->{
             var summary=find(index,date,true);
             requireVersion(summary,version);
-            if(archives.exists(version))return archives.samples(version,type,null,"remaining",patternId,page,size);
+            if(summary.archivePublished() || archives.exists(version))return archives.samples(version,type,filter,"remaining",patternId,page,size);
             if(patternId!=null && !"4".equals(type)) throw ApiException.badRequest("INVALID_PATTERN","只有字段差异支持组合筛选");
             long total;
             if(patternId!=null) {
@@ -227,21 +293,26 @@ public class DailyResultRepository {
         if (rows.isEmpty()) throw ApiException.notFound("RESULT_NOT_FOUND","该核对日期尚无成功发布的结果");
         var row=rows.get(0);
         requireVersion(row.summary(),version);
-        if(archives.exists(version))return archives.queryRun(version);
+        if(row.summary().archivePublished() || archives.exists(version))return archives.queryRun(version);
         return row;
     }
 
     void requireCurrentQueryRun(long index,String date,String version) {
-        var summary=exact(index,date);
+        var summary=find(index,date,false);
         requireVersion(summary,version);
         requireUnexpired(summary);
-        if(archives.exists(version))archives.exact(version);
+        if(summary.archivePublished() || archives.exists(version))archives.requireArchive(version);
     }
 
     QueryData recordQueryData(long index,String date,String version,String type,long sampleNo) {
+        return recordQueryData(index,date,version,type,sampleNo,null);
+    }
+
+    QueryData recordQueryData(long index,String date,String version,String type,long sampleNo,String filterId) {
         return recordQueryTransaction.execute(status->{
             var current=find(index,date,false);requireVersion(current,version);
-            if(archives.exists(version))return archives.recordQueryData(version,type,sampleNo);
+            if(current.archivePublished() || archives.exists(version))return archives.recordQueryData(version,type,sampleNo,filterId);
+            if(filterId!=null)throw ApiException.notFound("FILTER_NOT_FOUND","该结果没有对应的过滤版本");
             var run=queryRun(index,date,version);
             requireUnexpired(run.summary());
             if (run.context()==null)

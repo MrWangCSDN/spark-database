@@ -203,7 +203,7 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
 @media (max-width: 560px) {
   .daily-result-page .facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .daily-result-page .facts > div:nth-child(2) { border-right: 0; }
-  .daily-result-page .detail-tabs { gap: 10px; overflow-x: auto; }
+  .daily-result-page .detail-tabs { gap: 4px 10px; flex-wrap: wrap; }
   .daily-result-page .detail-tabs button { flex: 0 0 auto; font-size: 12px; }
 }
 

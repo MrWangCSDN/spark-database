@@ -7,6 +7,7 @@ import { databaseLabels, domainLabel } from '../database/labels'
 import { Pagination } from '../components/Pagination'
 import { ContentState } from '../components/ContentState'
 import { PageHeader } from '../components/PageHeader'
+import { currentDifferenceMessage, currentDifferenceSummary } from './currentDifferences'
 
 const groupKey = (c: TaskDatabaseContext) => JSON.stringify([c.originDatabaseId, c.originDatabaseName, c.destinationDatabaseId, c.destinationDatabaseName])
 const reviserLabel = (name: string | null, username: string | null) => {
@@ -20,16 +21,24 @@ export function DailyResultsPage() {
   const domain = params.get('domain') || '', configurationName = params.get('configurationName') || '', reviser = params.get('reviser') || ''
   const [draft, setDraft] = useState(date), [page, setPage] = useState(0)
   const [draftDomain, setDraftDomain] = useState(domain), [draftName, setDraftName] = useState(configurationName), [draftReviser, setDraftReviser] = useState(reviser)
-  const [exporting, setExporting] = useState(false), [exportError, setExportError] = useState<string | null>(null)
-  const result = useQuery({ queryKey: ['daily-results', date, domain, configurationName, reviser, page], queryFn: () => api<DailyResults>(query('/api/results', { date, domain, configurationName, reviser, page, size: 20 })), refetchInterval: 15000 })
-  async function exportReport() {
+  const [exporting, setExporting] = useState<'current' | 'original' | null>(null), [exportError, setExportError] = useState<string | null>(null)
+  const result = useQuery({
+    queryKey: ['daily-results', date, domain, configurationName, reviser, page],
+    queryFn: ({ signal }) => api<DailyResults>(query('/api/results', { date, domain, configurationName, reviser, page, size: 20 }), { signal }),
+    refetchInterval: 15000, refetchOnMount: 'always', refetchOnWindowFocus: 'always'
+  })
+  async function exportReport(mode: 'current' | 'original') {
     if(exporting) return
-    setExporting(true);setExportError(null)
-    try { await download(query('/api/results/export',{date}),`每日核对结果-${date}.xlsx`) }
+    setExporting(mode);setExportError(null)
+    try { await download(query('/api/results/export', { date, mode }), `每日核对结果-${date}.xlsx`) }
     catch(error) { setExportError(error instanceof RequestError?error.message:'导出报表失败') }
-    finally { setExporting(false) }
+    finally { setExporting(null) }
   }
-  return <div className="page daily-results-page"><PageHeader eyebrow="DAILY RESULTS" title="每日核对结果" description="按核对业务日期查看每个配置最近一次成功结果；同日重跑成功后替换。数量为全量统计，明细按配置保存为限额样本或全量差异。" actions={<><button className="button primary" disabled={exporting} onClick={exportReport}>{exporting?'正在导出…':'导出报表'}</button><Link className="button ghost" to="/batches">查看执行批次</Link></>} />
+  return <div className="page daily-results-page"><PageHeader eyebrow="DAILY RESULTS" title="每日核对结果"
+    description="按核对业务日期查看每个配置最近一次成功结果。全量差异按当前规则统计，明细按配置保存为限额样本或全量差异。"
+    actions={<><button className="button primary" disabled={!!exporting} onClick={() => void exportReport('current')}>{exporting === 'current' ? '正在导出…' : '导出报表'}</button>
+      <button className="button ghost" disabled={!!exporting} onClick={() => void exportReport('original')}>{exporting === 'original' ? '正在导出…' : '导出原始报表'}</button>
+      <Link className="button ghost" to="/batches">查看执行批次</Link></>} />
     {exportError&&<div className="notice error" role="alert">{exportError}</div>}
     <form className="daily-date-form" onSubmit={e => { e.preventDefault(); setPage(0); setParams({ date: draft, ...(draftDomain.trim() && { domain: draftDomain.trim() }), ...(draftName.trim() && { configurationName: draftName.trim() }), ...(draftReviser.trim() && { reviser: draftReviser.trim() }) }) }}><label>核对业务日期<input value={draft} onChange={e => setDraft(e.target.value)} placeholder="yyyyMMdd" pattern="[0-9]{8}" required /></label><label>领域<input value={draftDomain} onChange={e => setDraftDomain(e.target.value)} placeholder="领域名称或代码" /></label><label>表 / 核对对象<input value={draftName} onChange={e => setDraftName(e.target.value)} placeholder="表名关键词" /></label><label>负责人<input value={draftReviser} onChange={e => setDraftReviser(e.target.value)} placeholder="姓名或 username" /></label><button className="button primary">查询结果</button></form>
     {result.isLoading && <ContentState state="loading" title="正在加载每日结果" />}
@@ -40,7 +49,24 @@ export function DailyResultsPage() {
       {result.data.connections.map(group => {
         const names = databaseLabels(group), items = result.data.results.items.filter(item => groupKey(item) === groupKey(group))
         return <section className="section-block" key={groupKey(group)}><div className="section-heading"><div><h2>{names.origin} / {names.destination}</h2><p>{names.origin}：{group.objectCount} 个核对对象 · {names.destination}：{group.objectCount} 个核对对象</p></div></div>
-          {items.length > 0 ? <div className="table-wrap"><table><thead><tr><th>领域</th><th>表 / 核对对象</th><th>负责人</th><th>真实表名</th><th>配置名称</th><th>查询条件</th><th>{names.origin} 总量</th><th>{names.destination} 总量</th><th>仅 {names.origin} 存在</th><th>仅 {names.destination} 存在</th><th>主键相同、字段不同</th><th></th></tr></thead><tbody>{items.map(item => <tr key={item.bcompIndex}><td>{domainLabel(item.configurationModule)}</td><td>{item.configurationName}</td><td>{reviserLabel(item.reviserName, item.reviserUsername)}</td><td>{item.sourceTableName || '—'}</td><td>{item.configurationDisplayName || '—'}</td><td className="multiline">{item.configurationScope || '—'}</td><td>{item.originCount.toLocaleString()}</td><td>{item.destinationCount.toLocaleString()}</td><td>{item.onlyOriginCount.toLocaleString()}</td><td>{item.onlyDestinationCount.toLocaleString()}</td><td>{item.differentCount.toLocaleString()}</td><td><Link className="row-link" to={`/results/${item.bcompIndex}/${date}`}>{item.detailLimit === -1 ? '查看明细' : '查看样本'}</Link></td></tr>)}</tbody></table></div> : <p className="muted">该连接对的核对对象位于其他分页。</p>}
+          {items.length > 0 ? <div className="table-wrap"><table>
+            <thead><tr><th>领域</th><th>表 / 核对对象</th><th>负责人</th><th>真实表名</th><th>配置名称</th><th>查询条件</th>
+              <th>{names.origin} 核对时总量</th><th>{names.destination} 核对时总量</th>
+              <th>仅 {names.origin} 存在</th><th>仅 {names.destination} 存在</th><th>主键相同、字段不同</th><th></th></tr></thead>
+            <tbody>{items.map(item => {
+              const full = item.detailLimit === -1
+              const current = result.isFetching || result.isError ? undefined : currentDifferenceSummary(item.current, item.runId)
+              const counts = full ? [current?.remainingOnlyOriginCount, current?.remainingOnlyDestinationCount, current?.remainingDifferentCount]
+                : [item.onlyOriginCount, item.onlyDestinationCount, item.differentCount]
+              return <tr key={item.bcompIndex}><td>{domainLabel(item.configurationModule)}</td><td>{item.configurationName}</td>
+                <td>{reviserLabel(item.reviserName, item.reviserUsername)}</td><td>{item.sourceTableName || '—'}</td><td>{item.configurationDisplayName || '—'}</td>
+                <td className="multiline">{item.configurationScope || '—'}</td><td>{item.originCount.toLocaleString()}</td><td>{item.destinationCount.toLocaleString()}</td>
+                {counts.map((count, index) => <td key={index}>{count?.toLocaleString() ?? '—'}</td>)}
+                <td><Link className="row-link" to={`/results/${item.bcompIndex}/${date}`}>{full ? '查看明细' : '查看样本'}</Link>
+                  {full && !current && <small>{result.isFetching ? '正在读取差异' : currentDifferenceMessage(item)}</small>}</td>
+              </tr>
+            })}</tbody>
+          </table></div> : <p className="muted">该连接对的核对对象位于其他分页。</p>}
         </section>
       })}
       <Pagination page={page} size={20} total={result.data.results.total} onChange={setPage} />

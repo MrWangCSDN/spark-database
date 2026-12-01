@@ -37,8 +37,10 @@ describe('DailyResultsPage export', () => {
 
   it('downloads the currently queried date using the response filename', async () => {
     let requestedDate = ''
+    let requestedMode = ''
     server.use(http.get('/api/results/export', ({ request }) => {
       requestedDate = new URL(request.url).searchParams.get('date') ?? ''
+      requestedMode = new URL(request.url).searchParams.get('mode') ?? ''
       return new HttpResponse(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
         headers: {
           'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
@@ -55,8 +57,45 @@ describe('DailyResultsPage export', () => {
 
     await waitFor(() => expect(clickedDownload).toBe('每日核对结果-20260920.xlsx'))
     expect(requestedDate).toBe('20260920')
+    expect(requestedMode).toBe('current')
     expect(clickedHref).toContain('blob:daily-result')
     expect(revokeObjectURL).toHaveBeenCalledWith('blob:daily-result')
+  })
+
+  it('uses the explicit original mode for the original workbook', async () => {
+    let requestedMode: string | null = null
+    server.use(http.get('/api/results/export', ({ request }) => {
+      requestedMode = new URL(request.url).searchParams.get('mode')
+      return new HttpResponse(new Uint8Array([0x50, 0x4b, 0x03, 0x04]))
+    }))
+    renderPage(<DailyResultsPage />, '/results?date=20260920')
+    await userEvent.setup().click(screen.getByRole('button', { name: '导出原始报表' }))
+    await waitFor(() => expect(clickedDownload).toBe('每日核对结果-20260920.xlsx'))
+    expect(requestedMode).toBe('original')
+  })
+
+  it('uses remaining FULL counts and shows an explicit failure in place of stale raw counts', async () => {
+    const item = {
+      bcompIndex: 34, runId: 'run-34', configurationName: '余额配置', configurationModule: 'dept',
+      originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat',
+      originCount: 44, destinationCount: 47, onlyOriginCount: 41, onlyDestinationCount: 42, differentCount: 43, detailLimit: -1
+    }
+    server.use(http.get('/api/results', () => HttpResponse.json({
+      results: { page: 0, size: 20, total: 2, items: [
+        { ...item, current: { state: 'READY', runId: 'run-34', revision: 'active', ignoreSqlAllowed: true,
+          summary: { filterId: 'active-34', archiveRunId: 'run-34', remainingOnlyOriginCount: 1, remainingOnlyDestinationCount: 2, remainingDifferentCount: 3 } } },
+        { ...item, bcompIndex: 35, configurationName: '余额核对失败', runId: 'run-35',
+          current: { state: 'FAILED', runId: 'run-35', ignoreSqlAllowed: true, message: '当前规则无法求值' } }
+      ] },
+      connections: [{ originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat', objectCount: 2 }]
+    })))
+    renderPage(<DailyResultsPage />, '/results?date=20260920')
+    const current = (await screen.findByText('余额配置')).closest('tr')!
+    const failed = (await screen.findByText('余额核对失败')).closest('tr')!
+    const differenceCells = (row: HTMLTableRowElement) => [...row.cells].slice(8, 11).map(cell => cell.textContent)
+    expect(differenceCells(current)).toEqual(['1', '2', '3'])
+    expect(differenceCells(failed)).toEqual(['—', '—', '—'])
+    expect(failed).toHaveTextContent('当前规则无法求值')
   })
 
   it('shows reviser beside object and sends three fuzzy filters', async () => {

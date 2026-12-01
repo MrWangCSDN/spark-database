@@ -9,6 +9,7 @@ import { Pagination } from '../components/Pagination'
 import { databaseLabels } from '../database/labels'
 import { ApplyDifferenceRulesDialog } from './ApplyDifferenceRulesDialog'
 import { formatTime } from './TasksPage'
+import { currentDifferenceMessage, currentDifferenceSummary } from './currentDifferences'
 
 const size = 20
 const batchStatus = { COMPLETE: '成功', SKIPPED: '跳过', FAILED: '失败' }
@@ -23,11 +24,12 @@ export function FullArchivesPage() {
   const client = useQueryClient()
   const list = useQuery({
     queryKey: ['full-archives', filters, page],
-    queryFn: ({ signal }) => api<PageResult<DailyResult>>(query('/api/full-archives', { ...filters, page, size }), { signal })
+    queryFn: ({ signal }) => api<PageResult<DailyResult>>(query('/api/full-archives', { ...filters, page, size }), { signal }),
+    refetchInterval: 15000, refetchOnMount: 'always', refetchOnWindowFocus: 'always'
   })
   const selectedIds = Object.keys(selected)
   return <div className="page archive-list">
-    <div className="page-heading"><div><h1>全量存档</h1><p>按发布时间保留今天和前 6 个自然日内的每次全量运行。可对选中的归档生成过滤版本。</p></div></div>
+    <div className="page-heading"><div><h1>全量存档</h1><p>按发布时间保留今天和前 6 个自然日内的每次全量运行。差异按当前规则统计。</p></div></div>
     <FilterBar label="存档筛选" onSubmit={event => { event.preventDefault(); setFilters(draft); setPage(0) }}
       onReset={() => { const empty = { configurationId: '', date: '' }; setDraft(empty); setFilters(empty); setPage(0) }}>
       <label>配置编号<input value={draft.configurationId} inputMode="numeric" pattern="[1-9][0-9]*" onChange={event => setDraft({ ...draft, configurationId: event.target.value })} /></label>
@@ -44,12 +46,15 @@ export function FullArchivesPage() {
     {list.data && !list.data.items.length && <ContentState state="empty" title="没有可查看的全量存档" description="请调整筛选条件或在核对配置中启用全量保存。" />}
     {!!list.data?.items.length && <div className="table-wrap"><table><thead><tr>
       <th scope="col"><span className="sr-only">选择运行</span></th><th scope="col">核对配置</th><th scope="col">日期 / 批次</th>
-      <th scope="col">数据库</th><th scope="col">原始差异</th><th scope="col">发布时间</th><th scope="col"><span className="sr-only">操作</span></th>
+      <th scope="col">数据库</th><th scope="col">当前差异</th><th scope="col">发布时间</th><th scope="col"><span className="sr-only">操作</span></th>
     </tr></thead><tbody>{list.data.items.map(item => {
       const label = item.configurationDisplayName || item.configurationName
       const names = databaseLabels(item)
+      const current = list.isFetching || list.isError ? undefined : currentDifferenceSummary(item.current, item.runId)
+      const differenceCount = current && current.remainingOnlyOriginCount + current.remainingOnlyDestinationCount + current.remainingDifferentCount
+      const selectedRun = Object.hasOwn(selected, item.runId)
       return <tr key={item.runId}>
-        <td><input className="table-checkbox" type="checkbox" checked={Object.hasOwn(selected, item.runId)}
+        <td><input className="table-checkbox" type="checkbox" checked={selectedRun} disabled={!item.current?.ignoreSqlAllowed && !selectedRun}
           aria-label={`选择 ${label} ${item.taskBatch} ${item.runId}`} onChange={event => {
             const checked = event.target.checked
             setSelected(current => {
@@ -62,7 +67,7 @@ export function FullArchivesPage() {
         <td><strong>{label}</strong><small>#{item.bcompIndex} · {item.sourceTableName || item.configurationName}</small></td>
         <td>{item.resultDate}<small>批次 {item.taskBatch} · {item.timeNode}</small><small className="mono" title={item.runId}>运行 {item.runId.slice(-8)}</small></td>
         <td>{names.origin} → {names.destination}</td>
-        <td>{(item.onlyOriginCount + item.onlyDestinationCount + item.differentCount).toLocaleString()} 行</td>
+        <td>{differenceCount === undefined ? (list.isFetching ? '正在读取差异' : currentDifferenceMessage(item)) : `${differenceCount.toLocaleString()} 行`}</td>
         <td className="mono">{formatTime(item.publishedAt)}</td>
         <td><Link className="row-link" to={`/full-archives/${encodeURIComponent(item.runId)}`}>查看存档</Link></td>
       </tr>

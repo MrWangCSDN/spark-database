@@ -22,6 +22,20 @@ public class DailyResultWorkbookWriter {
             writeSummary(workbook,data,styles);
             writeDetails(workbook,data,styles);
             writeFields(workbook,data,styles);
+            if(!data.versions().isEmpty()) {
+                var sheet=workbook.createSheet("统计口径");
+                var row=sheet.createRow(0);
+                int column=0;
+                for(String title:java.util.List.of("配置编号","运行版本","统计口径","规则修订","过滤版本"))
+                    text(row,column++,title,styles.header);
+                for(var version:data.versions()) {
+                    row=sheet.createRow(sheet.getLastRowNum()+1);
+                    text(row,0,Long.toString(version.configuration()),styles.text);
+                    text(row,1,version.run(),styles.text);text(row,2,version.mode(),styles.text);
+                    text(row,3,version.revision(),styles.text);text(row,4,version.filterId(),styles.text);
+                }
+                for(int i=0;i<5;i++)sheet.setColumnWidth(i,(i==3?67:i==1||i==4?40:24)*256);
+            }
             workbook.write(output);
             return output.toByteArray();
         } catch(IOException error) {

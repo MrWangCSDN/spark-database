@@ -17,13 +17,13 @@ import java.util.*;
 import java.util.regex.Pattern;
 
 @Service
-class SavedFilters {
+public class SavedFilters {
     record Apply(String requestId,List<String> ruleIds) {}
     record Batch(String requestId,List<String> runIds,List<String> ruleIds) {}
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record BatchItem(String runId,String status,String filterId,String errorCode,String message) {}
     record BatchResult(List<BatchItem> items,long completedCount,long skippedCount,long failedCount) {}
-    private record Archive(long configuration,String context,String published,String latest,long onlyOrigin,long onlyDestination,long different,String recordTable) {}
+    private record Archive(long configuration,String context,String published,String latest,String recordTable,int storageVersion,boolean expired) {}
     private record Prior(String filterId,String hash) {}
     private record RequestIdentity(String externalId,String prefix) {
         static RequestIdentity of(String requestId) {
@@ -39,6 +39,75 @@ class SavedFilters {
     private final DifferenceRules rules;
 
     SavedFilters(FilterStore store,DifferenceRules rules) { this.store=store; this.rules=rules; }
+
+    public static SavedFilters forDataSource(javax.sql.DataSource source,cn.sunline.tss.compare.metadata.MetadataSqlDialect dialect,java.time.Clock clock) {
+        var store=new FilterStore(source,dialect,clock);
+        store.jdbc.setQueryTimeout(30);
+        return new SavedFilters(store,new DifferenceRules(store));
+    }
+
+    private record Selection(Archive archive,boolean allowed,List<FilterRule> rules,String revision) {}
+
+    private Selection selection(String runId,boolean original) {
+        return store.reads.execute(tx->{
+            Archive archive=archive(runId,false);
+            boolean allowed=archive.storageVersion()==1 && fullMode(archive.configuration());
+            List<FilterRule> selected=List.of();
+            if(allowed && !original) {
+                var ids=store.jdbc.queryForList("""
+                    SELECT r.RULE_ID FROM TSS_BCOMP_FILTER_RULE_NEW r JOIN TSS_BCOMP_FILTER_BIND_NEW b ON r.RULE_ID=b.RULE_ID
+                    WHERE b.BCOMP_INDEX=? AND r.ENABLED='1' ORDER BY r.RULE_ID
+                    """,String.class,archive.configuration());
+                selected=rules.snapshot(ids);
+            }
+            String revision=FilterStore.hash(store.encode(List.of("fd-v1",runId,allowed,selected)));
+            return new Selection(archive,allowed,selected,revision);
+        });
+    }
+
+    public boolean isCurrentRevision(String runId,boolean original,String revision) {return selection(runId,original).revision().equals(revision);}
+
+    private boolean fullMode(long configuration) {
+        return store.jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2' AND BCOMP_SAMPLE_LIMIT=-1",
+            Long.class,configuration)>0;
+    }
+
+    public CurrentDifferenceView current(String runId,boolean original) {
+        String table=null;
+        boolean allowed=false;
+        try {
+            for(int attempt=0;attempt<2;attempt++) {
+                var selected=selection(runId,original);
+                var archive=selected.archive();
+                table=archive.recordTable();
+                allowed=selected.allowed();
+                if(archive.storageVersion()!=1)
+                    return CurrentDifferenceView.unsupported(runId,table,"历史共享归档不支持专表实时统计，可查看原始明细或已保存的过滤版本");
+                // User request IDs cannot contain !, and batch-derived IDs start with ~.
+                String key="!"+selected.revision().substring(0,63);
+                var summary=store.reads.execute(tx->cached(runId,key,selected.revision()));
+                if(summary==null) summary=store.tx.execute(tx->{
+                    Archive locked=archive(runId,true);
+                    var prior=cached(runId,key,selected.revision());
+                    return prior!=null ? prior : materialize(runId,locked,key,selected.revision(),selected.rules(),false);
+                });
+                // A rule edit may commit while the FD scan is running. Validate in a fresh MVCC snapshot.
+                if(isCurrentRevision(runId,original,selected.revision()))
+                    return new CurrentDifferenceView("READY",runId,table,allowed,allowed?null:"当前配置未开启全量保存，仅显示原始专表差异",null,selected.revision(),summary);
+            }
+            throw ApiException.conflict("FILTER_REVISION_CHANGED","忽略规则已更新，请刷新后重试");
+        } catch(ApiException error) {
+            if(error.status()==HttpStatus.NOT_FOUND || error.status()==HttpStatus.GONE) throw error;
+            return CurrentDifferenceView.failed(runId,table,allowed,error);
+        } catch(DataAccessException error) {
+            return CurrentDifferenceView.failed(runId,table,allowed,ApiException.internal("FILTER_STORAGE_FAILED","无法读取全量差异专表或过滤版本",error));
+        }
+    }
+
+    private FilterSummary cached(String runId,String key,String hash) {
+        Prior prior=prior(key,null,runId);
+        return prior==null?null:replay(prior,hash);
+    }
 
     private static ApiException invalid() { return ApiException.badRequest("INVALID_FILTER_REQUEST","过滤请求标识或选择列表无效"); }
     private static ApiException missing() { return ApiException.notFound("FILTER_NOT_FOUND","过滤版本不存在"); }
@@ -90,13 +159,13 @@ class SavedFilters {
 
     private Archive archive(String runId,boolean lock) {
         var rows=store.jdbc.query("""
-            SELECT BCOMP_INDEX,QUERY_CONTEXT_JSON,PUBLISHED_AT,LAST_FILTER_ID,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,RECORD_STORAGE_VERSION
+            SELECT BCOMP_INDEX,QUERY_CONTEXT_JSON,PUBLISHED_AT,LAST_FILTER_ID,RECORD_STORAGE_VERSION,DETAILS_EXPIRED
             FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?
-            """+(lock?" FOR UPDATE":""),(rs,n)->new Archive(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getLong(5),rs.getLong(6),rs.getLong(7),
-                FullSampleTables.recordTable(rs.getLong(1),rs.getInt(8))),runId);
+            """+(lock?" FOR UPDATE":""),(rs,n)->new Archive(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),
+                FullSampleTables.recordTable(rs.getLong(1),rs.getInt(5)),rs.getInt(5),"1".equals(rs.getString(6))),runId);
         if (rows.isEmpty()) throw ApiException.notFound("ARCHIVE_NOT_FOUND","全量差异存档不存在");
         var archive=rows.get(0);
-        if (archive.published().compareTo(store.cutoff())<0) throw new ApiException(HttpStatus.GONE,"ARCHIVE_EXPIRED","全量差异存档已超过七天保留期");
+        if (archive.expired() || archive.published().compareTo(store.cutoff())<0) throw new ApiException(HttpStatus.GONE,"ARCHIVE_EXPIRED","全量差异存档已超过七天保留期");
         return archive;
     }
 
@@ -163,7 +232,15 @@ class SavedFilters {
             applicable.add(rule);
         }
         if (applicable.isEmpty()) return null;
+        if (archive.storageVersion()!=1 || !fullMode(archive.configuration())) {
+            if(batch!=null)return null;
+            throw DifferenceRules.requiresFull();
+        }
         String storedKey=first ? identity.externalId() : key;
+        return materialize(runId,archive,storedKey,hash,applicable,true);
+    }
+
+    private FilterSummary materialize(String runId,Archive archive,String storedKey,String hash,List<FilterRule> applicable,boolean manual) {
         String filterId=UUID.randomUUID().toString();
         String created=store.now();
         ArchiveFilterPass pass=new ArchiveFilterPass(store,runId,archive.recordTable(),filterId,archive.context(),applicable);
@@ -171,17 +248,22 @@ class SavedFilters {
             INSERT INTO TSS_BCOMP_FILTER_RUN_NEW(FILTER_ID,ARCHIVE_RUN_ID,REQUEST_ID,REQUEST_HASH,STATE,CREATED_AT,RULES_JSON,
             ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,FIELD_COUNTS_JSON)
             VALUES(?,?,?,?,'BUILDING',?,?,?,?,?,'{}')
-            """,filterId,runId,storedKey,hash,created,store.encode(applicable),archive.onlyOrigin(),archive.onlyDestination(),archive.different());
+            """,filterId,runId,storedKey,hash,created,store.encode(applicable),0L,0L,0L);
         pass.execute();
-        if (archive.onlyOrigin()!=pass.original[3] || archive.onlyDestination()!=pass.original[2] || archive.different()!=pass.original[4])
-            throw FilterStore.corrupt("ARCHIVE_ROW_INVALID");
         store.jdbc.update("""
-            UPDATE TSS_BCOMP_FILTER_RUN_NEW SET STATE='COMPLETE',COMPLETED_AT=?,REMAINING_ONLY_ORIGIN_COUNT=?,
+            UPDATE TSS_BCOMP_FILTER_RUN_NEW SET STATE='COMPLETE',COMPLETED_AT=?,ORIGINAL_ONLY_ORIGIN_COUNT=?,ORIGINAL_ONLY_DESTINATION_COUNT=?,ORIGINAL_DIFFERENT_COUNT=?,REMAINING_ONLY_ORIGIN_COUNT=?,
             REMAINING_ONLY_DESTINATION_COUNT=?,REMAINING_DIFFERENT_COUNT=?,HIT_ROW_COUNT=?,EXCLUDED_ROW_COUNT=?,FIELD_COUNTS_JSON=?
             WHERE FILTER_ID=?
-            """,store.now(),pass.remaining[3],pass.remaining[2],pass.remaining[4],pass.hitRows,pass.excludedRows,store.encode(pass.fieldCounts),filterId);
-        store.jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET LAST_FILTER_ID=? WHERE RUN_ID=?",filterId,runId);
+            """,store.now(),pass.original[3],pass.original[2],pass.original[4],pass.remaining[3],pass.remaining[2],pass.remaining[4],pass.hitRows,pass.excludedRows,store.encode(pass.fieldCounts),filterId);
+        if(manual) store.jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET LAST_FILTER_ID=? WHERE RUN_ID=?",filterId,runId);
         return summary(filterId);
+    }
+
+    public CurrentDifferenceView pinned(String runId,String table,String filterId) {
+        var rows=store.jdbc.query("SELECT REQUEST_ID,REQUEST_HASH FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND ARCHIVE_RUN_ID=? AND STATE='COMPLETE'",
+            (rs,n)->rs.getString(1).startsWith("!")?rs.getString(2):filterId,filterId,runId);
+        if(rows.isEmpty())throw missing();
+        return new CurrentDifferenceView("READY",runId,table,fullMode(archive(runId,false).configuration()),null,null,rows.get(0),summary(filterId));
     }
 
     FilterSummary latest(String runId) {
@@ -208,7 +290,7 @@ class SavedFilters {
 
     private PageResult<FilterSummary> versionPage(String runId,int page,int size) {
         archive(runId,false);
-        String where=" FROM TSS_BCOMP_FILTER_RUN_NEW WHERE ARCHIVE_RUN_ID=? AND STATE='COMPLETE'";
+        String where=" FROM TSS_BCOMP_FILTER_RUN_NEW WHERE ARCHIVE_RUN_ID=? AND STATE='COMPLETE' AND REQUEST_ID NOT LIKE '!%'";
         long count=store.jdbc.queryForObject("SELECT COUNT(*)"+where,Long.class,runId);
         var query=store.dialect.page("SELECT FILTER_ID"+where+" ORDER BY CREATED_AT DESC,FILTER_ID",(long)page*size,size);
         var args=new ArrayList<Object>(); args.add(runId); args.addAll(query.parameters());

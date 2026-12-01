@@ -14,7 +14,7 @@ import java.util.Set;
 @RequestMapping("/api/results/{index}/{date}")
 final class RecordQueryController {
     private static final int MAX_BODY_BYTES = 4096;
-    private static final Set<String> MEMBERS = Set.of("version","type","sampleNo","allFields");
+    private static final Set<String> MEMBERS = Set.of("version","type","sampleNo","allFields","filterId");
     private static final Set<String> TYPES = Set.of("2","3","4");
     private final RecordQueryService service;
     private final ObjectMapper json;
@@ -56,7 +56,9 @@ final class RecordQueryController {
             var all=root.path("allFields");
             if (!TYPES.contains(type) || !number.isIntegralNumber() || !number.canConvertToLong()
                 || number.longValue()<=0 || (!all.isMissingNode() && !all.isBoolean())) throw invalid();
-            return new RecordQueryService.Request(version,type,number.longValue(),all.booleanValue());
+            String filter=root.has("filterId") ? RecordQuerySnapshot.requiredText(root,"filterId") : null;
+            if(filter!=null && (filter.isBlank() || filter.length()>36))throw invalid();
+            return new RecordQueryService.Request(version,type,number.longValue(),all.booleanValue(),filter);
         } catch (IOException | IllegalArgumentException error) {
             throw invalid();
         }

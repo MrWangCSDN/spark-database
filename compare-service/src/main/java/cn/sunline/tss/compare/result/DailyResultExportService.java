@@ -15,11 +15,12 @@ public class DailyResultExportService {
         this.repository=repository;this.writer=writer;
     }
 
-    public byte[] export(String date) {
+    public byte[] export(String date) {return export(date,false);}
+    public byte[] export(String date,boolean original) {
         try {
-            var snapshot=repository.exportSnapshot(date);
+            var snapshot=repository.exportSnapshot(date,original);
             if(snapshot.results().isEmpty()) throw ApiException.notFound("RESULT_NOT_FOUND","该日期没有可导出的核对结果");
-            return writer.write(DailyResultExportProjection.build(snapshot));
+            return writer.write(DailyResultExportProjection.build(snapshot,original));
         } catch(ApiException error) {
             log.warn("Daily result export rejected: date={}, code={}, causeType={}",date,error.code(),
                 error.getCause()==null?error.getClass().getSimpleName():error.getCause().getClass().getSimpleName());

@@ -27,7 +27,7 @@ public class ConfigurationController {
     private final ConfigurationService service;
     public ConfigurationController(ConfigurationService service){this.service=service;}
     PageResult<BasicConfiguration> list(int page,int size){return service.list(page,size);}
-    @GetMapping("/api/configurations") PageResult<BasicConfiguration> list(@RequestParam(defaultValue="0")int page,@RequestParam(defaultValue="20")int size,@RequestParam(required=false)String keyword){return service.list(page,size,keyword);}
+    @GetMapping("/api/configurations") PageResult<BasicConfiguration> list(@RequestParam(defaultValue="0")int page,@RequestParam(defaultValue="20")int size,@RequestParam(required=false)String keyword,@RequestParam(defaultValue="false")boolean fullOnly){return service.list(page,size,keyword,fullOnly);}
     @PostMapping(value="/api/configurations/import",consumes=MediaType.MULTIPART_FORM_DATA_VALUE) ConfigScriptImportResult importScript(@RequestPart(value="file",required=false) MultipartFile file){return service.importScript(file);}
     @GetMapping("/api/configurations/{index}") ConfigurationDetail find(@PathVariable long index){return service.find(index);}
     @GetMapping("/api/configurations/{index}/full-sample-storage")

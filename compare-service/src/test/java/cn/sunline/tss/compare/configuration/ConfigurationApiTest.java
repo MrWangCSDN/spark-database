@@ -704,6 +704,46 @@ class ConfigurationApiTest {
         assertThat(jdbc.queryForObject("select BCOMP_SAMPLE_LIMIT from TSS_BCOMP_CONF_NEW where BCOMP_NAME='NEW_SAMPLE_LIMIT'",Integer.class)).isNull();
     }
 
+    @Test void importKeepsOmittedFullModeAndRollsBackExplicitDowngradeWithDisabledBindings() throws Exception {
+        var client=mvc(()->{});
+        client.perform(multipart("/api/configurations/import").file(scriptFile(sampleScript("-1")))).andExpect(status().isOk());
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_RULE_NEW VALUES('bound','disabled','1=1','ROW','[]','0',1,'20261201000000','20261201000000')");
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_BIND_NEW VALUES('bound',1)");
+        client.perform(multipart("/api/configurations/import").file(scriptFile(axonScript("HASH_TABLE")))).andExpect(status().isOk());
+        client.perform(multipart("/api/configurations/import").file(scriptFile(sampleScript("0"))))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CONFIGURATION_HAS_IGNORE_RULES"));
+        assertThat(jdbc.queryForObject("SELECT BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",Integer.class)).isEqualTo(-1);
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FILTER_BIND_NEW",Long.class)).isOne();
+    }
+
+    @Test void importCannotChangeBoundFullConfigurationTypeAndAllowsTrueRemoval() throws Exception {
+        var reloads=new AtomicInteger();
+        var client=mvc(reloads::incrementAndGet);
+        client.perform(multipart("/api/configurations/import").file(scriptFile(sampleScript("-1")))).andExpect(status().isOk());
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_RULE_NEW VALUES('bound','disabled','1=1','ROW','[]','0',1,'20261201000000','20261201000000')");
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_BIND_NEW VALUES('bound',1)");
+        for(String replacement:new String[]{sampleScript("0"),sampleScript("-1"),axonScript("HASH_TABLE")}) {
+            String changedType=replacement.replace("'配置''说明','2','1','3'","'被撤销','1','1','3'");
+            client.perform(multipart("/api/configurations/import").file(scriptFile(changedType)))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("CONFIGURATION_HAS_IGNORE_RULES"));
+            assertThat(jdbc.queryForObject("SELECT BCOMP_TYPE FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",String.class)).isEqualTo("2");
+            assertThat(jdbc.queryForObject("SELECT BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",Integer.class)).isEqualTo(-1);
+        }
+        assertThat(reloads.get()).isEqualTo(1);
+        client.perform(multipart("/api/configurations/import").file(scriptFile(axonScript("OTHER_TABLE")))).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",Long.class)).isZero();
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FILTER_BIND_NEW WHERE BCOMP_INDEX=1",Long.class)).isOne();
+    }
+
+    @Test void importAllowsUnchangedHistoricalSampledConfigurationWithAnInactiveBinding() throws Exception {
+        var client=mvc(()->{});
+        client.perform(multipart("/api/configurations/import").file(scriptFile(sampleScript("20")))).andExpect(status().isOk());
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_RULE_NEW VALUES('legacy','old','1=1','ROW','[]','1',1,'20261201000000','20261201000000')");
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_BIND_NEW VALUES('legacy',1)");
+        client.perform(multipart("/api/configurations/import").file(scriptFile(sampleScript("20")))).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",Integer.class)).isEqualTo(20);
+    }
+
     @Test void invalidSampleLimitsRollBackReplacementAndDoNotRefresh() throws Exception {
         mvc(() -> {}).perform(post("/api/configurations").contentType(APPLICATION_JSON).content(valid(22,"保留配置")))
             .andExpect(status().isCreated());

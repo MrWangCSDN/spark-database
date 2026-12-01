@@ -4,7 +4,7 @@
 
 源码 ZIP 只包含后端 `compare-service`、Spark 作业 `compare-spark` 及构建/部署文件，包含共享JDBC源码 `shared`，不包含 `compare-ui` 工程。前端已在外网构建，并直接放入 `compare-service/src/main/resources/static/`；内网 Maven 会将这些静态资源打入后端 JAR 的 `BOOT-INF/classes/static/`。使用下文的跳过参数时，无需安装 Node/npm 或重新编译前端。如需修改前端页面，须回到含 `compare-ui` 的完整工程重新构建并生成源码 ZIP。
 
-源码包不包含 `.git`、`compare-ui` 源码、`node_modules`、`target`、本地数据库配置、密码或依赖缓存。`SOURCE-COMMIT.txt` 记录打包提交，ZIP 旁的 `.sha256` 文件用于传输校验。
+源码包不包含 `.git`、`compare-ui` 源码、`node_modules`、`target`、本地数据库配置、密码或完整依赖缓存；仅提供下述精选离线补充。`SOURCE-COMMIT.txt` 记录打包提交，ZIP 旁的 `.sha256` 文件用于传输校验。
 
 ## 内网构建前置条件
 
@@ -170,16 +170,21 @@ ORDER BY table_name, ordinal_position;
 
 升级全量差异模式时，停服并等待在途 Spark 任务结束，根据元库选择 `sql/add_bcomp_full_details_new.sql`（GaussDB）或 `sql/add_bcomp_full_details_gdb.sql`（GDB/MySQL）。确认运行标识、暂存、获胜分区三张表均已创建，差异明细序号及已存数量列已扩为 BIGINT，再同时部署服务、Spark JAR 和内嵌前端。全量比对和清理需要暂存及结果表的读写权限和事务日志空间。
 
-结构升级完成后，同步替换 service、Spark JAR 和内嵌前端，再启动服务。页面右上角显示“导出报表”，按已查询日期导出全部成功结果，包含领域汇总、表明细和表字段明细。样本过期后新版全量字段统计仍可导出。历史结果缺少精确统计时会提示 `FIELD_COUNTS_UNAVAILABLE`，需用新版 Spark 重跑对应业务日期。该日期无成功结果时会提示没有可导出的结果。
+结构升级完成后，同步替换 service、Spark JAR 和内嵌前端，再启动服务。页面右上角显示“导出报表”，按已查询日期导出全部成功结果，包含领域汇总、表明细和表字段明细。普通抽样结果的精确字段统计独立保存，样本过期后仍可导出；新版全量专表结果须在七个自然日保留期内读取实际差异及规则版本，过期后不回退冻结计数冒充当前结果。历史结果缺少精确统计时会提示 `FIELD_COUNTS_UNAVAILABLE`，需用新版 Spark 重跑对应业务日期。该日期无成功结果时会提示没有可导出的结果。
 
 ### 执行构建
 
+以下以默认包名为例；使用交付的实际ZIP文件名及同目录校验文件，在独立目录操作。SHA-256和ZIP完整性校验通过，并确认 `SOURCE-COMMIT.txt` 与本次交付提交一致后，才继续安装和构建。若 `settings.xml` 配置了自定义 `<localRepository>`，将安装命令改为 `bash offline-maven/install.sh /实际本地仓库路径`。现场Spark3.4使用下列profile；其他版本按现场选择。
+
 ```bash
+sha256sum -c tss-compare-source-1.0.0-SNAPSHOT.zip.sha256
+unzip -t tss-compare-source-1.0.0-SNAPSHOT.zip
 unzip tss-compare-source-1.0.0-SNAPSHOT.zip
 cd tss-compare-source-1.0.0-SNAPSHOT
+cat SOURCE-COMMIT.txt
 export JAVA_HOME=/path/to/jdk17
-mvn -Dskip.installnodenpm=true -Dskip.npm=true clean verify
-bin/package.sh -Dskip.installnodenpm=true -Dskip.npm=true
+bash offline-maven/install.sh
+bash bin/package.sh -Pspark-3.4 -Dskip.installnodenpm=true -Dskip.npm=true clean
 ```
 
 构建成功后检查：
@@ -219,6 +224,12 @@ tar -tzf target/tss-compare-1.0.0-SNAPSHOT.tar.gz \
 
 ## 全量存档与规则过滤升级
 
-本版须先执行对应 `add_bcomp_full_archive_filters_*` 增量，再同时替换服务、Spark 和前端。完整执行顺序、七天保留语义及规则例子见 [全量存档与规则过滤升级](full-archive-rules.md)。无新增必填配置。
+尚未创建全量存档/规则基础表的环境，先执行对应 `add_bcomp_full_archive_filters_*` 增量，再同时替换服务、Spark和前端。已有这些基础表的环境不要重复执行，按实际列结构判断是否只需下述专表单列增量；完整执行顺序、七天保留语义及规则例子见 [全量存档与规则过滤升级](full-archive-rules.md)。无新增必填配置。
 
 按配置自动创建专表的新版增量仅在已有全量归档头缺少RECORD_STORAGE_VERSION时执行 `add_bcomp_full_record_storage_*`。其余动态表由程序自动创建，不需逐表DDL，账号须具备相应建表权限；见[升级说明](full-archive-rules.md)。
+
+## 全量专表实时统计升级
+
+已具备上述专表结构的环境，本次无新增DDL、无新增必填配置，Spark及共享表结构不变。更新服务及其内嵌前端即可使用当前规则实时统计；若现场仍是更早版本，先完成前述基础迁移并同步升级服务、Spark和前端。源码包已嵌入本次编译的前端，内网无需Node/npm。
+
+每个全量核对配置使用自己的 `TSS_BCOMP_FD_<配置编号>`，同一业务表的多个配置不会共用差异表。每日结果、全量存档的当前差异及导出按当前启用且绑定的规则从专表计算；规则变更后下一次读取自动生效，保留未忽略原始及历史手动版本。两侧输入量、原匹配量和任务/批次结果标为核对时执行快照。仅显式全量配置可绑定忽略SQL，退出全量前须解除全部规则绑定；Axon显式降级也会检查。保留最近七个自然日多次运行的政策不变。升级后用一个小配置验证规则保存、刷新、字段差异、分页与导出的统计一致；完整操作见[全量存档与规则过滤升级](full-archive-rules.md)。

@@ -71,8 +71,9 @@ class FullArchiveApiTest {
         try(var connection=source.getConnection()) {
             cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,34);
         }
-        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1 WHERE RUN_ID='run2'");
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1,QUERY_CONTEXT_JSON=? WHERE RUN_ID='run2'","{\"version\":1,\"fields\":[{\"name\":\"amount\",\"comparisonType\":\"2\"},{\"name\":\"name\",\"comparisonType\":\"1\"}]}");
         jdbc.update("INSERT INTO TSS_BCOMP_FD_34 SELECT * FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID='run2'");
+        jdbc.update("UPDATE TSS_BCOMP_FD_34 SET ORIGIN_ROW_JSON='[\"1\",\"a\"]', DESTINATION_ROW_JSON='[\"1.1\",\"b\"]' WHERE RUN_ID='run2'");
         jdbc.update("DELETE FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID='run2'");
         mvc.perform(get("/api/full-archives/run1/storage")).andExpect(status().isOk())
             .andExpect(jsonPath("$.tableName").value("TSS_BCOMP_FULL_RECORD_NEW")).andExpect(jsonPath("$.ready").value(true));

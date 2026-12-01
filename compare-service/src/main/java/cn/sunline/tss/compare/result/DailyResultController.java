@@ -27,9 +27,10 @@ public class DailyResultController {
         validate(date,page,size);return repository.list(date,page,size,domain,configurationName,reviser);
     }
     @GetMapping("/export")
-    ResponseEntity<byte[]> export(@RequestParam(required=false) String date) {
+    ResponseEntity<byte[]> export(@RequestParam(required=false) String date,@RequestParam(defaultValue="current") String mode) {
         validate(date,0,20);
-        byte[] body=exportService.export(date);
+        if(!java.util.Set.of("current","original").contains(mode))throw ApiException.badRequest("INVALID_EXPORT_MODE","统计口径必须为 current 或 original");
+        byte[] body=exportService.export(date,"original".equals(mode));
         String encoded=URLEncoder.encode("每日核对结果-"+date+".xlsx",StandardCharsets.UTF_8).replace("+","%20");
         return ResponseEntity.ok()
             .contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
@@ -39,16 +40,16 @@ public class DailyResultController {
     @GetMapping("/{index}/{date}")
     DailyResultSummary exact(@PathVariable long index,@PathVariable String date) { validate(date,0,20);return repository.exact(index,date); }
     @GetMapping("/{index}/{date}/field-patterns")
-    java.util.List<DailyResultRepository.FieldPatternResult> fieldPatterns(@PathVariable long index,@PathVariable String date,@RequestParam String version) {
-        validate(date,0,20);return repository.fieldPatterns(index,date,version);
+    java.util.List<DailyResultRepository.FieldPatternResult> fieldPatterns(@PathVariable long index,@PathVariable String date,@RequestParam String version,@RequestParam(required=false) String filterId) {
+        validate(date,0,20);return repository.fieldPatterns(index,date,version,filterId);
     }
     @GetMapping("/{index}/{date}/differences")
-    DailyResultRepository.Samples samples(@PathVariable long index,@PathVariable String date,@RequestParam String type,@RequestParam String version,@RequestParam(required=false) String patternId,
+    DailyResultRepository.Samples samples(@PathVariable long index,@PathVariable String date,@RequestParam String type,@RequestParam String version,@RequestParam(required=false) String patternId,@RequestParam(required=false) String filterId,
                                         @RequestParam(defaultValue="0") long page,@RequestParam(defaultValue="20") int size) {
         validate(date,page,size);
         if(!java.util.Set.of("2","3","4").contains(type)) throw ApiException.badRequest("INVALID_DIFFERENCE_TYPE","请选择有效差异类型");
         if(patternId!=null&&!patternId.matches("[a-f0-9]{64}")) throw ApiException.badRequest("INVALID_PATTERN","字段组合编号不合法");
-        return repository.samples(index,date,type,version,patternId,page,size);
+        return repository.samples(index,date,type,version,patternId,page,size,filterId);
     }
     static void validate(String date,long page,int size) {
         try { if(!date.matches("[0-9]{8}")) throw new IllegalArgumentException();LocalDate.parse(date,DateTimeFormatter.BASIC_ISO_DATE); }

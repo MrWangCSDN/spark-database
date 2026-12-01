@@ -431,7 +431,7 @@ test('daily results show full counts and bounded named field samples', async ({ 
   })
   await page.goto('/results?date=20260920')
   await expect(page.getByText('1,000,005', { exact: true })).toBeVisible()
-  await expect(page.getByText('sit 总量', { exact: true })).toBeVisible()
+  await expect(page.getByText('sit 核对时总量', { exact: true })).toBeVisible()
   await page.screenshot({ path: '../output/playwright/daily-results.png', fullPage: true, animations: 'disabled' })
   await page.getByRole('link', { name: '查看样本' }).click()
   await expect(page.getByText(/实际差异 1,000,000 条 · 已保存明细 1,000 条/)).toBeVisible()

@@ -2,8 +2,10 @@ package cn.sunline.tss.compare.result;
 
 import java.util.List;
 
-public record DailyResultExportData(List<DatabaseSection> sections) {
-    public DailyResultExportData { sections=List.copyOf(sections); }
+public record DailyResultExportData(List<DatabaseSection> sections,List<Version> versions) {
+    public record Version(long configuration,String run,String mode,String revision,String filterId) {}
+    public DailyResultExportData(List<DatabaseSection> sections) {this(sections,List.of());}
+    public DailyResultExportData { sections=List.copyOf(sections);versions=List.copyOf(versions); }
 
     public record DatabasePair(Long originDatabaseId,String originDatabaseName,
                                Long destinationDatabaseId,String destinationDatabaseName) {}

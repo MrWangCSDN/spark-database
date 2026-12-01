@@ -48,7 +48,7 @@ test('uses database names for missing records, contents and counts', async () =>
   expect(screen.getByText('sit 缺少记录')).toBeVisible()
   expect(screen.getByText('仅 sit 存在')).toBeVisible()
   expect(screen.getByText('uat 缺少记录')).toBeVisible()
-  expect(screen.getByText('sit 总量')).toBeVisible()
+  expect(screen.getByText('sit 核对时总量')).toBeVisible()
   expect(screen.getByText('uat 缺失或值不一致')).toBeVisible()
   await user.click(screen.getAllByRole('button', { name: '查看两侧内容' })[0])
   expect(screen.getByText('sit 内容')).toBeVisible()
@@ -61,7 +61,7 @@ test('keeps results readable when database names cannot be loaded', async () => 
   renderPage(<TaskDetailPage />, '/tasks/8/20260920/1/D')
   expect(await screen.findByText('数据库名称读取失败，暂以数据库 A / B 标识。')).toBeVisible()
   expect(screen.getByText('值不一致')).toBeVisible()
-  expect(screen.getByText('数据库 A（名称不可用） 总量')).toBeVisible()
+  expect(screen.getByText('数据库 A（名称不可用） 核对时总量')).toBeVisible()
 })
 
 test('shows when a daily-mode task uses current configuration as its connection fallback', async () => {

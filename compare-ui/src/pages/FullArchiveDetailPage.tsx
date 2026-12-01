@@ -12,9 +12,10 @@ import { ApplyDifferenceRulesDialog } from './ApplyDifferenceRulesDialog'
 import { DailySampleGrid } from './DailySampleGrid'
 import { RecordQueryDialog } from './RecordQueryDialog'
 import { formatTime } from './TasksPage'
+import { currentDifferenceMessage, currentDifferenceSummary, loadOriginalDifferences } from './currentDifferences'
 
 const count = (value: number) => value.toLocaleString()
-const archiveErrors = new Set(['ARCHIVE_EXPIRED', 'ARCHIVE_NOT_FOUND', 'RESULT_EXPIRED', 'SAMPLE_NOT_FOUND'])
+const archiveErrors = new Set(['ARCHIVE_EXPIRED', 'ARCHIVE_NOT_FOUND', 'RESULT_EXPIRED', 'SAMPLE_NOT_FOUND', 'FILTER_NOT_FOUND'])
 const blockedQueryErrors = new Set([...archiveErrors, 'QUERY_CONTEXT_CHANGED', 'KEY_LOOKUP_UNAVAILABLE'])
 
 function errorCode(error: unknown) {
@@ -40,13 +41,21 @@ function FullArchiveRun({ runId }: { runId: string }) {
   const [applying, setApplying] = useState(false)
   const client = useQueryClient()
   const base = `/api/full-archives/${encodeURIComponent(runId)}`
-  const mode = params.get('filterId') || 'latest'
+  const mode = params.get('filterId') || 'current'
+  const historical = mode !== 'current' && mode !== 'original'
   const archive = useQuery({
     queryKey: ['full-archive', runId],
     queryFn: ({ signal }) => api<DailyResult>(base, { signal }),
-    retry: false, refetchInterval: 15000
+    retry: false, refetchInterval: mode === 'current' ? 15000 : false,
+    refetchOnMount: 'always', refetchOnWindowFocus: 'always'
   })
   const available = archive.isSuccess && !archive.isError
+  const original = useQuery({
+    queryKey: ['archive-original', runId],
+    queryFn: ({ signal }) => loadOriginalDifferences(runId, signal),
+    enabled: available && mode === 'original' && archive.data.current?.state !== 'UNSUPPORTED',
+    retry: false
+  })
   const versions = useQuery({
     queryKey: ['archive-filters', runId, 'list', versionPage],
     queryFn: ({ signal }) => api<PageResult<FilterSummary>>(query(`${base}/filters`, { page: versionPage, size: 20 }), { signal }),
@@ -65,16 +74,23 @@ function FullArchiveRun({ runId }: { runId: string }) {
         throw error
       }
     },
-    enabled: available && mode !== 'original',
+    enabled: available && historical,
     staleTime: 0, retry: false
   })
-  const filter = mode === 'original' ? undefined : version.data ?? undefined
+  const projection = mode === 'original' ? original.data : archive.data?.current
+  const readingProjection = mode === 'current' ? archive.isFetching : mode === 'original' && original.isFetching
+  const filter = historical ? version.data ?? undefined
+    : mode === 'original' && original.isError ? undefined : currentDifferenceSummary(projection, runId)
+  const legacyOriginal = mode === 'original' && projection?.state !== 'FAILED' &&
+    (archive.data?.current?.state === 'UNSUPPORTED' || original.data?.state === 'UNSUPPORTED')
+  const hasProjection = !!filter || legacyOriginal
   const exportStats = useMutation({
-    mutationFn: (filterId: string) => download(query(`${base}/filter-export`, { filterId }), `过滤统计-${filterId}.xlsx`)
+    mutationFn: ({ filterId, original }: { filterId?: string; original?: string }) =>
+      download(query(`${base}/filter-export`, { filterId, original }), `差异统计-${filterId ?? runId}.xlsx`)
   })
   const selectVersion = (next: string) => {
     const nextParams = new URLSearchParams(params)
-    if (next === 'latest') nextParams.delete('filterId')
+    if (next === 'current') nextParams.delete('filterId')
     else nextParams.set('filterId', next)
     setParams(nextParams)
     exportStats.reset()
@@ -89,8 +105,12 @@ function FullArchiveRun({ runId }: { runId: string }) {
   </div>
   const names = databaseLabels(item)
   const listed = versions.data?.items ?? []
-  const explicit = mode !== 'latest' && mode !== 'original'
+  const explicit = historical && mode !== 'latest'
   const validConfigId = Number.isSafeInteger(item.bcompIndex) && item.bcompIndex > 0
+  const refreshProjection = () => {
+    if (mode === 'original' && !legacyOriginal) void original.refetch()
+    else void archive.refetch()
+  }
   return <div className="page daily-result-page archive-detail">
     <Link to="/full-archives" className="back-link">← 返回全量存档</Link>
     <div className="page-heading compact">
@@ -102,36 +122,49 @@ function FullArchiveRun({ runId }: { runId: string }) {
         <div className="full-storage-field"><span>归档差异明细表</span><FullStorageStatus runId={runId} /></div>
       </div>
       <div className="archive-actions">
-        <button type="button" className="button primary" disabled={!validConfigId} title={validConfigId ? undefined : '配置编号超出浏览器安全整数范围'} onClick={() => setApplying(true)}>应用规则</button>
+        {item.current?.ignoreSqlAllowed && <button type="button" className="button primary" disabled={!validConfigId}
+          title={validConfigId ? undefined : '配置编号超出浏览器安全整数范围'} onClick={() => setApplying(true)}>生成手动过滤版本</button>}
       </div>
     </div>
     <section className="facts archive-facts" aria-label="原始核对统计">
-      <div><span>{names.origin} 原始总量</span><strong>{count(item.originCount)}</strong></div>
-      <div><span>{names.destination} 原始总量</span><strong>{count(item.destinationCount)}</strong></div>
-      <div><span>原始核对一致</span><strong>{count(item.matchedCount)}</strong></div>
+      <div><span>{names.origin} 核对时总量</span><strong>{count(item.originCount)}</strong></div>
+      <div><span>{names.destination} 核对时总量</span><strong>{count(item.destinationCount)}</strong></div>
+      <div><span>核对时一致行数</span><strong>{count(item.matchedCount)}</strong></div>
     </section>
     <section className="archive-version-panel" aria-label="过滤版本">
       <div className="archive-version-controls">
         <label>查看版本<select value={mode} onChange={event => selectVersion(event.target.value)}>
-          <option value="latest">最新过滤版本</option>
-          <option value="original">原始归档</option>
-          {explicit && !listed.some(item => item.filterId === mode) && <option value={mode}>{filter ? `${formatTime(filter.completedAt)} · ${mode.slice(-8)}` : mode}</option>}
-          {listed.map(item => <option value={item.filterId} key={item.filterId}>{formatTime(item.completedAt)} · {item.filterId.slice(-8)}</option>)}
+          <option value="current">当前规则</option>
+          <option value="original">未忽略原始差异</option>
+          {mode === 'latest' && <option value="latest">最新手动版本</option>}
+          {explicit && !listed.some(item => item.filterId === mode) && <option value={mode}>指定版本 · {mode.slice(-8)}</option>}
+          {listed.map(item => <option value={item.filterId} key={item.filterId}>手动 · {formatTime(item.completedAt)} · {item.filterId.slice(-8)}</option>)}
         </select></label>
-        {filter && !version.isError && <button className="button ghost" disabled={exportStats.isPending} onClick={() => exportStats.mutate(filter.filterId)}>导出过滤统计</button>}
+        {hasProjection && !version.isError && <button className="button ghost" disabled={readingProjection || exportStats.isPending}
+          onClick={() => exportStats.mutate(filter ? { filterId: filter.filterId } : { original: 'true' })}>{mode === 'original' ? '导出原始统计' : '导出过滤统计'}</button>}
       </div>
       {versions.data && (versionPage > 0 || versions.data.total > versions.data.size) && <Pagination page={versionPage} size={versions.data.size} total={versions.data.total} onChange={setVersionPage} />}
       {versions.isError && <ContentState state="error" title="版本列表读取失败" description={versions.error.message}
         action={<button className="button ghost small" onClick={() => void versions.refetch()}>重试</button>} />}
       {exportStats.error && <ContentState state="error" title="过滤统计导出失败" description={exportStats.error.message} />}
-      {mode !== 'original' && version.isLoading && <ContentState state="loading" title="正在读取过滤版本" />}
-      {mode !== 'original' && version.isError && <ContentState state="error" title="过滤版本读取失败" description={version.error.message}
+      {historical && version.isLoading && <ContentState state="loading" title="正在读取手动过滤版本" />}
+      {historical && version.isError && <ContentState state="error" title="过滤版本读取失败" description={version.error.message}
         action={<button className="button ghost small" onClick={() => void version.refetch()}>重试</button>} />}
-      {mode === 'latest' && version.isSuccess && !filter && <p className="archive-version-note">暂无过滤版本，当前展示原始归档。</p>}
+      {mode === 'latest' && version.isSuccess && !filter && <p className="archive-version-note">暂无手动过滤版本。</p>}
+      {legacyOriginal && <p className="archive-version-note">历史原始归档</p>}
+      {mode === 'current' && !readingProjection && filter && projection?.message &&
+        <p className="archive-version-note">{projection.message}</p>}
+      {!historical && readingProjection && <ContentState state="loading" title="正在读取差异统计" />}
+      {!historical && !readingProjection && !hasProjection &&
+        <ContentState state={projection?.state === 'UNSUPPORTED' ? 'empty' : 'error'} title={mode === 'original' ? '原始差异读取失败' : '当前差异统计不可用'}
+          description={mode === 'original' ? original.error?.message || projection?.message || undefined : currentDifferenceMessage(item)}
+          action={projection?.state !== 'UNSUPPORTED' && <button className="button ghost small" onClick={refreshProjection}>重试</button>} />}
     </section>
-    {filter && !version.isError && <FilterStatistics filter={filter} item={item} names={names} />}
-    {(mode === 'original' || version.isSuccess && !version.isError) &&
-      <ArchiveDifferences key={filter?.filterId ?? 'original'} base={base} item={item} names={names} filter={filter} refreshArchive={() => void archive.refetch()} />}
+    {hasProjection && !version.isError && <div hidden={readingProjection}>
+      {filter && <FilterStatistics key={filter.filterId} filter={filter} item={item} names={names} isOriginal={mode === 'original'} />}
+      <ArchiveDifferences key={filter?.filterId ?? 'original'} base={base} item={item} names={names} filter={filter}
+        isOriginal={mode === 'original' || !filter} refreshing={readingProjection} refreshArchive={refreshProjection} />
+    </div>}
     {applying && <ApplyDifferenceRulesDialog target={{ mode: 'single', runId, configurationId: item.bcompIndex, onComplete: result => {
       client.setQueryData(['archive-filters', runId, result.filterId], result)
       void client.invalidateQueries({ queryKey: ['archive-filters', runId] })
@@ -141,21 +174,21 @@ function FullArchiveRun({ runId }: { runId: string }) {
   </div>
 }
 
-function FilterStatistics({ item, names, filter }: { item: DailyResult; names: DatabaseLabels; filter: FilterSummary }) {
+function FilterStatistics({ item, names, filter, isOriginal }: { item: DailyResult; names: DatabaseLabels; filter: FilterSummary; isOriginal: boolean }) {
   const hits = new Map(filter.ruleHits.map(hit => [hit.ruleId, hit.matchedRows]))
-  return <section className="archive-filter-stats section-block" aria-label="过滤统计">
+  return <section className="archive-filter-stats section-block" aria-label={isOriginal ? '原始差异统计' : '过滤统计'}>
     <div className="section-heading">
-      <div><h2>过滤统计</h2><p>版本 {filter.filterId} · 完成于 {formatTime(filter.completedAt)}</p></div>
-      <div className="archive-stat-totals"><span>命中 <strong>{count(filter.hitRowCount)}</strong> 行（去重）</span><span>整行移除 <strong>{count(filter.excludedRowCount)}</strong> 行</span></div>
+      <div><h2>{isOriginal ? '原始差异统计' : '过滤统计'}</h2><p>版本 {filter.filterId} · 完成于 {formatTime(filter.completedAt)}</p></div>
+      {!!filter.rules.length && <div className="archive-stat-totals"><span>命中 <strong>{count(filter.hitRowCount)}</strong> 行（去重）</span><span>整行移除 <strong>{count(filter.excludedRowCount)}</strong> 行</span></div>}
     </div>
     <div className="archive-stat-grid">
       <div className="table-wrap"><table>
-        <thead><tr><th scope="col">差异分类</th><th scope="col">原始</th><th scope="col">剩余</th><th scope="col">已排除</th></tr></thead>
+        <thead><tr><th scope="col">差异分类</th><th scope="col">原始</th>{!isOriginal && <><th scope="col">剩余</th><th scope="col">已排除</th></>}</tr></thead>
         <tbody>{archiveCategories(item, names, filter).map(category => <tr key={category.type}>
-          <th scope="row">{category.label}</th><td>{count(category.original)}</td><td>{count(category.remaining)}</td><td>{count(category.original - category.remaining)}</td>
+          <th scope="row">{category.label}</th><td>{count(category.original)}</td>{!isOriginal && <><td>{count(category.remaining)}</td><td>{count(category.original - category.remaining)}</td></>}
         </tr>)}</tbody>
       </table></div>
-      <div>
+      {!!filter.rules.length && <div>
         <p className="archive-hits-note">每条规则独立统计，命中行可重叠。</p>
         <div className="table-wrap archive-hits"><table>
           <thead><tr><th scope="col">本版本规则</th><th scope="col">命中行</th></tr></thead>
@@ -165,10 +198,10 @@ function FilterStatistics({ item, names, filter }: { item: DailyResult; names: D
             </details></td><td>{count(hits.get(rule.ruleId) ?? 0)}</td>
           </tr>)}</tbody>
         </table></div>
-      </div>
+      </div>}
     </div>
     {!!Object.keys(filter.fieldCounts).length && <details className="archive-field-counts">
-      <summary>剩余字段计数</summary>
+      <summary>{isOriginal ? '原始差异字段计数' : '剩余字段计数'}</summary>
       <div className="table-wrap"><table>
         <thead><tr><th scope="col">字段</th><th scope="col">差异行</th></tr></thead>
         <tbody>{Object.entries(filter.fieldCounts).map(([field, rows]) => <tr key={field}><th scope="row">{field}</th><td>{count(rows)}</td></tr>)}</tbody>
@@ -177,8 +210,8 @@ function FilterStatistics({ item, names, filter }: { item: DailyResult; names: D
   </section>
 }
 
-function ArchiveDifferences({ base, item, names, filter, refreshArchive }: {
-  base: string; item: DailyResult; names: DatabaseLabels; filter?: FilterSummary; refreshArchive: () => void
+function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing, refreshArchive }: {
+  base: string; item: DailyResult; names: DatabaseLabels; filter?: FilterSummary; isOriginal: boolean; refreshing: boolean; refreshArchive: () => void
 }) {
   const [type, setType] = useState<SampleDifferenceType>('4')
   const [view, setView] = useState<'remaining' | 'excluded'>('remaining')
@@ -233,7 +266,7 @@ function ArchiveDifferences({ base, item, names, filter, refreshArchive }: {
         {context.data.destinationSql && <SqlReadOnlyView title={names.destination} kind="核对" sql={context.data.destinationSql} />}
       </div>}
     </section>
-    {filter && <div className="archive-actions archive-view-toggle" role="group" aria-label="过滤明细范围">
+    {!!filter?.rules.length && !isOriginal && <div className="archive-actions archive-view-toggle" role="group" aria-label="过滤明细范围">
       <button className="button small" aria-pressed={view === 'remaining'} onClick={() => { setView('remaining'); resetPage() }}>剩余差异</button>
       <button className="button small" aria-pressed={view === 'excluded'} onClick={() => { setView('excluded'); resetPage() }}>已排除</button>
     </div>}
@@ -243,8 +276,8 @@ function ArchiveDifferences({ base, item, names, filter, refreshArchive }: {
       </button>
     )}</div>
     <section className="detail-panel">
-      <div className="section-heading"><div><h2>{filter ? view === 'excluded' ? '已排除明细' : '剩余差异明细' : '原始差异明细'}</h2>
-        <p>{view === 'excluded' ? '展示被完全移除的行。' : filter && type === '4' ? '仅展示过滤后仍有差异的字段。' : '过长的字段值或过多字段可能截断展示。'}</p>
+      <div className="section-heading"><div><h2>{isOriginal ? '原始差异明细' : view === 'excluded' ? '已排除明细' : '剩余差异明细'}</h2>
+        <p>{view === 'excluded' ? '展示被完全移除的行。' : !isOriginal && type === '4' ? '仅展示过滤后仍有差异的字段。' : '过长的字段值或过多字段可能截断展示。'}</p>
       </div></div>
       {type === '4' && view === 'remaining' && <>
         {patterns.isError && <ContentState state="error" title="字段组合读取失败" description={patterns.error.message} />}
@@ -261,11 +294,11 @@ function ArchiveDifferences({ base, item, names, filter, refreshArchive }: {
       {samples.isSuccess && !samples.isError && (samples.data.items.length
         ? <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields}
           queryDisabledReason={contextReason || (samples.data.summary.runId !== item.runId ? '明细版本与归档不一致' : undefined)}
-          onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false })} />
+          onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false, filterId: filter?.filterId })} />
         : <ContentState state="empty" title={view === 'excluded' ? '该分类没有被排除的行' : '该分类没有差异'} />)}
       {samples.data && !samples.isError && <Pagination page={page} size={samples.data.size} total={samples.data.total} onChange={setPage} />}
     </section>
-    {request && <RecordQueryDialog request={request} names={names} archive isPending={record.isPending} data={blocked ? undefined : record.data}
+    {request && !refreshing && <RecordQueryDialog request={request} names={names} archive isPending={record.isPending} data={blocked ? undefined : record.data}
       error={record.error?.message} blocked={blocked} onClose={closeRecord} onModeChange={allFields => runRecord({ ...request, allFields })}
       recovery={archiveErrors.has(errorCode(record.error))
         ? { label: '刷新存档', onClick: () => { closeRecord(); refreshDifferences(); void context.refetch() } }

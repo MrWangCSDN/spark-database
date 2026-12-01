@@ -5,6 +5,8 @@ const earlierRunId = '6652fd80-95b9-4720-959a-7f7ff438be01'
 const expiredRunId = '6652fd80-95b9-4720-959a-7f7ff438be02'
 const filterId = '6652fd80-95b9-4720-959a-7f7ff438be10'
 const laterFilterId = '6652fd80-95b9-4720-959a-7f7ff438be11'
+const currentFilterId = '6652fd80-95b9-4720-959a-7f7ff438be12'
+const originalFilterId = '6652fd80-95b9-4720-959a-7f7ff438be13'
 const fieldRuleId = '6652fd80-95b9-4720-959a-7f7ff438be20'
 const rowRuleId = '6652fd80-95b9-4720-959a-7f7ff438be21'
 const unselectedRunId = '6652fd80-95b9-4720-959a-7f7ff438be03'
@@ -28,6 +30,11 @@ const summary = {
   hitRowCount: 4, excludedRowCount: 3, fieldCounts: { status: 1 }, rules: [fieldRule, rowRule],
   ruleHits: [{ ruleId: fieldRuleId, name: fieldRule.name, matchedRows: 3 }, { ruleId: rowRuleId, name: rowRule.name, matchedRows: 2 }]
 }
+const current = { state: 'READY', runId, tableName: 'TSS_BCOMP_FD_34', ignoreSqlAllowed: true, revision: 'revision-1',
+  summary: { ...summary, filterId: currentFilterId } }
+const original = { ...current, revision: 'unfiltered', summary: { ...summary, filterId: originalFilterId, remainingOnlyOriginCount: 2,
+  remainingOnlyDestinationCount: 1, remainingDifferentCount: 3, hitRowCount: 0, excludedRowCount: 0,
+  fieldCounts: { amount: 2, status: 1 }, rules: [], ruleHits: [] } }
 const field = (name: string, originValue: string | null, destinationValue: string | null) => ({ name, originValue, destinationValue })
 const ledgerRow = (sampleNo: number, value: string, columns: ReturnType<typeof field>[]) => ({
   businessKey: JSON.stringify([value]), sampleNo, detail: { keys: [{ name: 'id', value, originRawValue: value, destinationRawValue: value }], rawKeysAvailable: true, fields: columns, truncated: false }
@@ -54,7 +61,10 @@ async function mockArchive(page: Page) {
   await page.route('**/api/full-archives/**', route => {
     const url = new URL(route.request().url())
     if (url.pathname === `/api/full-archives/${expiredRunId}`) return route.fulfill({ status: 410, json: { code: 'ARCHIVE_EXPIRED', message: '归档已超过 7 天保留期限' } })
-    if (url.pathname === archivePath) return route.fulfill({ json: archive })
+    if (url.pathname === archivePath) return route.fulfill({ json: { ...archive, current } })
+    if (url.pathname === `${archivePath}/current`) {
+      return route.fulfill({ json: url.searchParams.get('original') === 'true' ? original : current })
+    }
     if (url.pathname === `${archivePath}/storage`) return route.fulfill({ json: {
       full: true, tableName: 'TSS_BCOMP_FD_34', ready: true, message: null
     } })
@@ -70,16 +80,19 @@ async function mockArchive(page: Page) {
     }
     if (url.pathname === `${archivePath}/differences`) {
       differences.push(url.searchParams)
-      const filtered = url.searchParams.has('filterId')
+      const filtered = url.searchParams.has('filterId') && url.searchParams.get('filterId') !== originalFilterId
       const excluded = url.searchParams.get('view') === 'excluded'
       const items = url.searchParams.get('type') === '4'
         ? excluded ? [ledgerRow(16, 'excluded-row', [field('amount', '2.0', '2.1')])]
           : [ledgerRow(17, 'account-17', [...(filtered ? [] : [field('amount', '1.0', '1.1')]), field('status', null, 'OPEN')])]
         : [ledgerRow(18, 'origin-only', [field('amount', '2.0', null)])]
+      if (url.searchParams.get('type') === '4' && !filtered && !url.searchParams.has('patternId')) {
+        items.push(ledgerRow(16, 'excluded-row', [field('amount', '2.0', '2.1')]), ledgerRow(19, 'account-19', [field('amount', '3.0', '3.1')]))
+      }
       return route.fulfill({ json: { ...pagination(items, 0, 100), summary: archive } })
     }
     if (url.pathname === `${archivePath}/field-patterns`) {
-      const fields = url.searchParams.has('filterId') ? ['status'] : ['amount', 'status']
+      const fields = url.searchParams.has('filterId') && url.searchParams.get('filterId') !== originalFilterId ? ['status'] : ['amount', 'status']
       return route.fulfill({ json: [{ patternId: fields.length === 1 ? statusPattern : originalPattern, fields, differentCount: 1, sampleCount: 1, collapsedPatternCount: 0 }] })
     }
     if (url.pathname === `${archivePath}/query-context`) {
@@ -95,7 +108,7 @@ async function mockArchive(page: Page) {
       }] } })
     }
     if (url.pathname === `${archivePath}/filter-export`) {
-      expect(url.searchParams.get('filterId')).toBe(filterId)
+      expect(url.searchParams.get('filterId')).toBe(currentFilterId)
       return route.fulfill({ body: 'mock workbook', headers: {
         'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'content-disposition': 'attachment; filename="statistics.xlsx"'
       } })
@@ -105,7 +118,7 @@ async function mockArchive(page: Page) {
   return { records, differences, applied }
 }
 
-test('archive uses the latest pointer, preserves partial fields and can view the raw and excluded rows', async ({ page }, testInfo) => {
+test('archive applies current rules by default and pins details, query, export, and alternate versions', async ({ page }, testInfo) => {
   const mock = await mockArchive(page)
   await page.goto(`/full-archives/${runId}`)
   await expect(page.getByRole('heading', { name: '账户余额' })).toBeVisible()
@@ -114,6 +127,9 @@ test('archive uses the latest pointer, preserves partial fields and can view the
   await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
   await expect(page.getByRole('tab', { name: '仅 UAT 存在 1' })).toBeVisible()
   await expect(page.getByRole('tab', { name: '主键相同、字段不同 1' })).toBeVisible()
+  await expect(page.getByLabel('查看版本')).toHaveValue('current')
+  await expect(page.getByRole('option', { name: /手动 ·/ })).toHaveCount(2)
+  await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(currentFilterId)
   const grid = page.getByRole('region', { name: '差异明细宽表' })
   await expect(grid.getByRole('columnheader', { name: 'status' })).toBeVisible()
   await expect(grid.getByRole('columnheader', { name: 'amount' })).toHaveCount(0)
@@ -128,7 +144,7 @@ test('archive uses the latest pointer, preserves partial fields and can view the
   expect(file.suggestedFilename()).toBe('statistics.xlsx')
   await grid.getByRole('button', { name: 'DB 查询' }).click()
   await expect(page.getByRole('dialog').getByRole('cell', { name: 'account-17' })).toBeVisible()
-  expect(mock.records).toEqual([{ version: runId, type: '4', sampleNo: 17, allFields: false }])
+  expect(mock.records).toEqual([{ version: runId, type: '4', sampleNo: 17, allFields: false, filterId: currentFilterId }])
   await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
   await page.getByRole('button', { name: '已排除', exact: true }).click()
   await expect(grid.getByText('excluded-row')).toBeVisible()
@@ -136,9 +152,12 @@ test('archive uses the latest pointer, preserves partial fields and can view the
   await expect(page.getByRole('tab', { name: '仅 UAT 存在 0' })).toBeVisible()
   await expect(page.getByRole('tab', { name: '主键相同、字段不同 2' })).toBeVisible()
   await expect.poll(() => mock.differences.at(-1)?.get('view')).toBe('excluded')
+  await grid.getByRole('button', { name: 'DB 查询' }).click()
+  await expect.poll(() => mock.records.at(-1)).toEqual({ version: runId, type: '4', sampleNo: 16, allFields: false, filterId: currentFilterId })
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
   await page.getByLabel('查看版本').selectOption('original')
   await expect(grid.getByRole('columnheader', { name: 'amount' })).toBeVisible()
-  await expect.poll(() => mock.differences.at(-1)?.has('filterId')).toBe(false)
+  await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(originalFilterId)
   await page.getByLabel('查看版本').selectOption(laterFilterId)
   await expect(grid.getByRole('columnheader', { name: 'amount' })).toHaveCount(0)
   await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(laterFilterId)
@@ -147,11 +166,18 @@ test('archive uses the latest pointer, preserves partial fields and can view the
 test('archive keeps its filtered rows available and can recover the historical shared table status', async ({ page }, testInfo) => {
   await mockArchive(page)
   let available = false
+  await page.route(`**${archivePath}`, route => route.fulfill({ json: { ...archive,
+    current: { state: 'UNSUPPORTED', runId, tableName: 'TSS_BCOMP_FULL_RECORD_NEW', ignoreSqlAllowed: false,
+      message: '历史共享表仅支持原始差异和已有手动版本' }
+  } }))
   await page.route(`**${archivePath}/storage`, route => available
     ? route.fulfill({ json: { full: true, tableName: 'TSS_BCOMP_FULL_RECORD_NEW', ready: true, message: null } })
     : route.fulfill({ status: 503, json: { code: 'TEMPORARY_FAILURE', message: '状态查询暂不可用' } }))
   await page.goto(`/full-archives/${runId}`)
   await expect(page.getByText('存储状态读取失败')).toBeVisible()
+  await expect(page.getByText('历史共享表仅支持原始差异和已有手动版本')).toBeVisible()
+  await expect(page.getByRole('button', { name: '生成手动过滤版本' })).toHaveCount(0)
+  await page.getByLabel('查看版本').selectOption(filterId)
   const grid = page.getByRole('region', { name: '差异明细宽表' })
   await expect(grid.getByRole('columnheader', { name: 'status' })).toBeVisible()
 
@@ -201,7 +227,7 @@ test('configuration lists full storage and the editor can recheck an unready tab
 test('single apply reuses a lost-response request ID after reload and retires it after success', async ({ page }) => {
   const mock = await mockArchive(page)
   await page.goto(`/full-archives/${runId}`)
-  const open = () => page.getByRole('button', { name: '应用规则' }).click()
+  const open = () => page.getByRole('button', { name: '生成手动过滤版本' }).click()
   const dialog = page.getByRole('dialog', { name: '应用差异规则' })
   const execute = dialog.getByRole('button', { name: '生成过滤版本' })
   const amount = dialog.getByRole('checkbox', { name: /金额容差/ })
@@ -245,7 +271,7 @@ test('ambiguous gateway responses keep the request ID until a definitive rule re
     return route.fulfill({ status: 201, json: summary })
   })
   await page.goto(`/full-archives/${runId}`)
-  await page.getByRole('button', { name: '应用规则' }).click()
+  await page.getByRole('button', { name: '生成手动过滤版本' }).click()
   const dialog = page.getByRole('dialog', { name: '应用差异规则' })
   await dialog.getByRole('checkbox', { name: /金额容差/ }).check()
   const execute = dialog.getByRole('button', { name: '生成过滤版本' })
@@ -264,7 +290,7 @@ test('expired or unavailable versions show an explicit error', async ({ page }) 
   await mockArchive(page)
   await page.goto(`/full-archives/${expiredRunId}`)
   await expect(page.getByRole('alert')).toContainText('归档已过期')
-  await expect(page.getByRole('button', { name: '应用规则' })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: '生成手动过滤版本' })).toHaveCount(0)
   await page.goto(`/full-archives/${runId}?filterId=6652fd80-95b9-4720-959a-7f7ff438beff`)
   await expect(page.getByRole('alert')).toContainText('该过滤版本不存在')
   await page.goto(`/full-archives/${runId}?filterId=${unselectedRunId}`)
@@ -276,8 +302,9 @@ test('expired or unavailable versions show an explicit error', async ({ page }) 
 test('batch reuses a lost-response request ID after reopening and reports partial outcomes', async ({ page }) => {
   const bodies: unknown[] = []
   await page.route('**/api/full-archives?*', route => route.fulfill({ json: pagination([
-    archive, { ...archive, runId: earlierRunId, taskBatch: 'batch-B' }, { ...archive, runId: expiredRunId, taskBatch: 'batch-C' },
-    { ...archive, runId: unselectedRunId, taskBatch: 'batch-D' }
+    { ...archive, current }, { ...archive, runId: earlierRunId, taskBatch: 'batch-B', current: { ...current, runId: earlierRunId } },
+    { ...archive, runId: expiredRunId, taskBatch: 'batch-C', current: { ...current, runId: expiredRunId } },
+    { ...archive, runId: unselectedRunId, taskBatch: 'batch-D', current: { ...current, runId: unselectedRunId, ignoreSqlAllowed: false } }
   ]) }))
   await page.route('**/api/difference-rules?*', route => route.fulfill({ json: pagination([fieldRule, rowRule]) }))
   await page.route('**/api/difference-filter-runs/batch', route => {
@@ -296,6 +323,7 @@ test('batch reuses a lost-response request ID after reopening and reports partia
   await expect(page.getByRole('row', { name: /batch-B/ })).toBeVisible()
   const batch = page.getByRole('button', { name: '批量应用规则' })
   await expect(batch).toBeDisabled()
+  await expect(page.getByRole('row', { name: /batch-D/ }).getByRole('checkbox')).toBeDisabled()
   for (const batchId of ['batch-A', 'batch-B', 'batch-C']) await page.getByRole('row', { name: new RegExp(batchId) }).getByRole('checkbox').check()
   await batch.click()
   const dialog = page.getByRole('dialog', { name: '批量应用差异规则' })
@@ -325,6 +353,9 @@ test('rule form searches configurations across pages and validates SQL and FIELD
   const payload = { name: '金额容差', conditionSql: 'ABS(a.amount-b.amount)<=0.1', action: 'FIELD', fields: ['amount'], enabled: true, configurationIds: [34, 367] }
   await page.route('**/api/configurations?*', route => {
     const params = new URL(route.request().url()).searchParams
+    if (params.get('fullOnly') !== 'true') {
+      return route.fulfill({ json: pagination([{ ...config.basic, bcompIndex: 13, configurationName: '抽样配置', sampleLimit: 5 }]) })
+    }
     const next = Number(params.get('page'))
     if (params.get('keyword') === '余额') return route.fulfill({ json: pagination([config.basic], 0, 20) })
     const matching = next === 0 ? [config.basic] : [{ ...config.basic, bcompIndex: 367, name: 'balances_history', configurationName: '余额历史' }]
@@ -374,6 +405,57 @@ test('rule form searches configurations across pages and validates SQL and FIELD
   expect(created).toEqual({ ...payload, action: 'ROW', fields: [] })
 })
 
+test('editing a legacy binding keeps removal available without offering sampled configurations', async ({ page }) => {
+  const legacy = { ...config.basic, bcompIndex: 13, configurationName: '抽样配置', sampleLimit: 5 }
+  let saved: number[] = []
+  await page.route('**/api/configurations?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    return route.fulfill({ json: pagination(params.get('fullOnly') === 'true' ? [config.basic] : [config.basic, legacy]) })
+  })
+  await page.route('**/api/configurations/34', route => route.fulfill({ json: config }))
+  await page.route('**/api/difference-rules?*', route => route.fulfill({ json: pagination([fieldRule]) }))
+  await page.route(`**/api/difference-rules/${fieldRuleId}`, route => {
+    if (route.request().method() === 'PUT') {
+      saved = route.request().postDataJSON().configurationIds
+      return route.fulfill({ json: fieldRule })
+    }
+    return route.fulfill({ json: { ...fieldRule, configurationIds: [34, 13] } })
+  })
+  await page.goto(`/difference-rules/${fieldRuleId}`)
+  await expect(page.getByRole('checkbox', { name: /账户余额/ })).toBeVisible()
+  await expect(page.getByRole('checkbox', { name: /抽样配置/ })).toHaveCount(0)
+  await page.getByRole('button', { name: '移除绑定 #13' }).click()
+  await page.getByRole('button', { name: '保存规则' }).click()
+  await expect(page.getByRole('heading', { name: '差异规则', exact: true })).toBeVisible()
+  expect(saved).toEqual([34])
+})
+
+test('the open current archive refreshes rule changes and keeps unfiltered access after a failed revision', async ({ page }, testInfo) => {
+  const mock = await mockArchive(page)
+  let latest: object = current
+  await page.route(`**${archivePath}`, route => route.fulfill({ json: { ...archive, current: latest } }))
+  await page.route(`**${archivePath}/current?*`, route => {
+    const raw = new URL(route.request().url()).searchParams.get('original') === 'true'
+    return route.fulfill({ json: raw ? original : latest })
+  })
+  await page.clock.install()
+  await page.goto(`/full-archives/${runId}`)
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 1' })).toBeVisible()
+  latest = { ...current, revision: 'revision-2', summary: { ...current.summary, filterId: laterFilterId, remainingDifferentCount: 2 } }
+  await page.clock.fastForward(16000)
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 2' })).toBeVisible()
+  await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(laterFilterId)
+  latest = { ...current, state: 'FAILED', revision: null, summary: null, message: '当前规则与该运行的字段不匹配' }
+  await page.clock.fastForward(16000)
+  await expect(page.getByText('当前规则与该运行的字段不匹配')).toBeVisible()
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 1' })).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 2' })).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 3' })).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('archive-current-failed.png'), fullPage: true, animations: 'disabled' })
+  await page.getByLabel('查看版本').selectOption('original')
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 3' })).toBeVisible()
+})
+
 test('configuration selects full retention, an explicit sample size, or the service default', async ({ page }) => {
   const saved: unknown[] = []
   let sampleLimit: number | null = -1
@@ -415,22 +497,95 @@ test('configuration selects full retention, an explicit sample size, or the serv
   await expect.poll(() => saved).toEqual([{ sampleLimit: 0 }, { sampleLimit: -1 }, { sampleLimit: null }])
 })
 
-test('daily full results link to the independently published run and retain original statistics', async ({ page }) => {
+test('daily FULL counts and row queries use the same current version and support the unfiltered view', async ({ page }, testInfo) => {
   await mockArchive(page)
+  const requests: URLSearchParams[] = []
   await page.route('**/api/results/**', route => {
     const url = new URL(route.request().url())
     if (url.pathname.endsWith('/query-context')) return route.fulfill({ json: { available: true, keys: [] } })
-    if (url.pathname.endsWith('/differences')) return route.fulfill({ json: { ...pagination([], 0, 100), summary: archive } })
-    return route.fulfill({ json: archive })
+    if (url.pathname.endsWith('/differences')) {
+      requests.push(url.searchParams)
+      const items = url.searchParams.get('type') === '4'
+        ? [ledgerRow(17, 'account-17', [field('status', null, 'OPEN')])] : []
+      return route.fulfill({ json: { ...pagination(items, 0, 100), summary: archive } })
+    }
+    if (url.pathname.endsWith('/field-patterns')) {
+      requests.push(url.searchParams)
+      return route.fulfill({ json: [{ patternId: statusPattern, fields: ['status'], differentCount: 1, sampleCount: 1, collapsedPatternCount: 0 }] })
+    }
+    if (url.pathname.endsWith('/record-query')) return route.fulfill({ json: { queriedAt: '2026-12-01T05:30:00Z', allFields: false, sides: [] } })
+    return route.fulfill({ json: { ...archive, current } })
   })
   await page.goto('/results/34/20261130')
   const link = page.getByRole('link', { name: '查看该次全量存档' })
   await expect(link).toHaveAttribute('href', `/full-archives/${runId}`)
-  await expect(page.getByText('此页显示原始核对统计。')).toBeVisible()
+  await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
+  await page.getByRole('tab', { name: /主键相同、字段不同/ }).click()
+  await expect(page.getByRole('button', { name: /\[status\]/ })).toBeVisible()
+  await expect.poll(() => requests.filter(params => params.get('filterId') === currentFilterId).length).toBe(3)
+  await page.evaluate(() => window.scrollTo(0, 0))
+  await page.screenshot({ path: testInfo.outputPath('daily-current.png'), fullPage: true, animations: 'disabled' })
+  const [lookup] = await Promise.all([
+    page.waitForRequest(request => request.url().endsWith('/record-query')),
+    page.getByRole('button', { name: 'DB 查询' }).click()
+  ])
+  expect(lookup.postDataJSON()).toEqual({ version: runId, type: '4', sampleNo: 17, allFields: false, filterId: currentFilterId })
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
+  await page.getByLabel('差异口径').selectOption('original')
   await expect(page.getByRole('tab', { name: '仅 SIT 存在 2' })).toBeVisible()
+  await expect.poll(() => requests.at(-1)?.get('filterId')).toBe(originalFilterId)
   await link.click()
   await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
 })
+
+const unavailableArchives = [
+  { name: 'crosses the retention deadline', detailFlag: '0', state: 'FAILED', code: 'ARCHIVE_EXPIRED', status: '全量归档已过期' },
+  { name: 'loses its archived run', detailFlag: '0', state: 'FAILED', code: 'ARCHIVE_NOT_FOUND', status: '全量归档已清理或不存在' },
+  { name: 'reports cleanup complete', detailFlag: '1', state: 'UNSUPPORTED', code: null, status: '全量归档已过期' }
+]
+
+for (const unavailable of unavailableArchives) {
+  test(`daily original hides pinned counts, rows and an open lookup when it ${unavailable.name}`, async ({ page }) => {
+    await mockArchive(page)
+    let header: object = { ...archive, current }
+    await page.route('**/api/results/**', route => {
+      const pathname = new URL(route.request().url()).pathname
+      if (pathname.endsWith('/query-context')) return route.fulfill({ json: { available: true, keys: [] } })
+      if (pathname.endsWith('/field-patterns')) {
+        return route.fulfill({ json: [{ patternId: statusPattern, fields: ['status'], differentCount: 3, sampleCount: 3, collapsedPatternCount: 0 }] })
+      }
+      if (pathname.endsWith('/differences')) {
+        const items = [ledgerRow(17, 'cached-original-row', [field('status', null, 'OPEN')])]
+        return route.fulfill({ json: { ...pagination(items, 0, 100, 3), summary: archive } })
+      }
+      if (pathname.endsWith('/record-query')) return route.fulfill({ json: { queriedAt: '2026-12-01T05:30:00Z', allFields: false, sides: [] } })
+      return route.fulfill({ json: header })
+    })
+    await page.clock.install()
+    await page.goto('/results/34/20261130?mode=original')
+    await page.getByRole('tab', { name: '主键相同、字段不同 3' }).click()
+    await expect(page.getByRole('button', { name: /\[status\]/ })).toBeVisible()
+    await expect(page.getByText('cached-original-row')).toBeVisible()
+    await page.getByRole('button', { name: 'DB 查询' }).click()
+    await expect(page.getByRole('dialog', { name: 'DB 查询' })).toBeVisible()
+
+    header = { ...archive, originCount: 9, current: { ...current, state: 'FAILED', errorCode: 'FILTER_EVALUATION_FAILED', revision: null, summary: null } }
+    await page.clock.fastForward(16000)
+    await expect(page.getByText('9', { exact: true })).toBeVisible()
+    await expect(page.getByRole('dialog', { name: 'DB 查询' })).toBeVisible()
+
+    header = { ...archive, detailsExpired: unavailable.detailFlag,
+      current: { state: unavailable.state, runId, ignoreSqlAllowed: false, errorCode: unavailable.code, revision: null, summary: null } }
+    await page.clock.fastForward(16000)
+    await expect(page.getByText(unavailable.status, { exact: true })).toBeVisible()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('tablist', { name: '差异分类' })).toHaveCount(0)
+    await expect(page.getByRole('group', { name: '差异字段组合' })).toHaveCount(0)
+    await expect(page.getByText('cached-original-row')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'DB 查询' })).toHaveCount(0)
+    await expect(page.getByLabel('分页')).toHaveCount(0)
+  })
+}
 
 test('rule update and confirmed deletion carry the optimistic version', async ({ page }) => {
   const writes: unknown[] = []
@@ -467,17 +622,16 @@ test('rule update and confirmed deletion carry the optimistic version', async ({
   await expect(page.getByRole('heading', { name: '差异规则' })).toBeVisible()
 })
 
-test('an archive without a filter falls back to the original and fits a narrow viewport', async ({ page }) => {
+test('an archive with zero enabled rules uses a real unfiltered version and fits a narrow viewport', async ({ page }, testInfo) => {
   const mock = await mockArchive(page)
-  await page.route(`**${archivePath}/filters/latest`, route => route.fulfill({
-    status: 404, json: { code: 'FILTER_NOT_FOUND', message: '过滤版本不存在' }
-  }))
+  await page.route(`**${archivePath}`, route => route.fulfill({ json: { ...archive, current: original } }))
+  await page.route(`**${archivePath}/current?*`, route => route.fulfill({ json: original }))
   await page.setViewportSize({ width: 390, height: 844 })
   await page.goto(`/full-archives/${runId}`)
-  await expect(page.getByText('暂无过滤版本，当前展示原始归档。')).toBeVisible()
+  await expect(page.getByLabel('查看版本')).toHaveValue('current')
   await expect(page.getByRole('tab', { name: '主键相同、字段不同 3' })).toBeVisible()
   await expect(page.getByRole('region', { name: '差异明细宽表' }).getByRole('columnheader', { name: 'amount' })).toBeVisible()
-  expect(mock.differences.at(-1)?.has('filterId')).toBe(false)
+  expect(mock.differences.at(-1)?.get('filterId')).toBe(originalFilterId)
   const viewport = await page.evaluate(() => ({
     width: document.documentElement.scrollWidth,
     overflow: [...document.querySelectorAll('.archive-detail *')].flatMap(element => {
@@ -486,6 +640,10 @@ test('an archive without a filter falls back to the original and fits a narrow v
     })
   }))
   expect(viewport.width, viewport.overflow.join('; ')).toBe(390)
+  const tabs = page.getByRole('tablist', { name: '差异分类' })
+  expect(await tabs.evaluate(element => element.scrollWidth)).toBe(await tabs.evaluate(element => element.clientWidth))
+  await expect(page.getByText('第 1 / 1 页 · 共 3 条')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('archive-current-mobile.png'), fullPage: true, animations: 'disabled' })
 })
 
 test('a fresh revision opens with values and version from the same rule snapshot', async ({ page }) => {

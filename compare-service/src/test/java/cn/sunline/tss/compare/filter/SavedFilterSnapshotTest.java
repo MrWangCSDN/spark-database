@@ -60,6 +60,33 @@ class SavedFilterSnapshotTest {
 
     void cleanup(){assertThat(fixture.jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",fixture.runId)).isOne();}
 
+    @Test void automaticReadRechecksTheRuleSetAfterAConcurrentRuleEditDuringMaterialization() {
+        var filters=beforeQuery("INSERT INTO TSS_BCOMP_FILTER_DETAIL_NEW",()->
+            fixture.jdbc.update("UPDATE TSS_BCOMP_FILTER_RULE_NEW SET CONDITION_SQL='1=2',VERSION=VERSION+1 WHERE RULE_ID=?",rule));
+        var view=filters.current(fixture.runId,false);
+        assertThat(view.state()).isEqualTo("READY");
+        assertThat(view.summary().rules().get(0).version()).isEqualTo(2);
+        assertThat(view.summary().remainingDifferentCount()).isEqualTo(2);
+        assertThat(filters.latest(fixture.runId).filterId()).isEqualTo(filter);
+    }
+
+    @Test void concurrentReadersMaterializeOneAutomaticVersion() throws Exception {
+        var filters=SavedFilters.forDataSource(fixture.jdbc.getDataSource(),MetadataSqlDialect.forType(MetadataDbType.GAUSSDB),clock);
+        var gate=new java.util.concurrent.CountDownLatch(1);
+        var pool=Executors.newFixedThreadPool(4);
+        try {
+            var reads=new java.util.ArrayList<java.util.concurrent.Future<String>>();
+            for(int i=0;i<4;i++) reads.add(pool.submit(()->{
+                gate.await();return filters.current(fixture.runId,false).requireSummary().filterId();
+            }));
+            gate.countDown();
+            var versions=new java.util.HashSet<String>();
+            for(var read:reads)versions.add(read.get(5,TimeUnit.SECONDS));
+            assertThat(versions).hasSize(1);
+            assertThat(fixture.count("RUN")).isEqualTo(2); // one manual and one automatic
+        } finally {pool.shutdownNow();}
+    }
+
     @Test void detailKeepsHitsFromSameSnapshotWhenCleanupCommitsAfterSummaryRead(){
         var reader=beforeQuery("FROM TSS_BCOMP_FILTER_HIT_NEW",this::cleanup);
         var old=reader.get(filter);

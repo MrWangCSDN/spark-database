@@ -23,6 +23,9 @@ public class FullArchiveController {
         if(configurationId!=null&&configurationId<1)throw invalid();return repository.list(page,size,configurationId,date);
     }
     @GetMapping("/{runId}") DailyResultSummary exact(@PathVariable String runId) {id(runId);return repository.exact(runId);}
+    @GetMapping("/{runId}/current") cn.sunline.tss.compare.filter.CurrentDifferenceView current(@PathVariable String runId,@RequestParam(defaultValue="false")boolean original) {
+        id(runId);return repository.current(runId,original);
+    }
     @GetMapping("/{runId}/storage") FullSampleStorageStatus storage(@PathVariable String runId) {id(runId);return repository.storage(runId);}
     @GetMapping("/{runId}/differences") DailyResultRepository.Samples differences(@PathVariable String runId,@RequestParam String type,
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,@RequestParam(required=false)String patternId,
@@ -31,11 +34,11 @@ public class FullArchiveController {
         if(!Set.of("2","3","4").contains(type))throw invalid();
         if(patternId!=null&&(!"4".equals(type)||!patternId.matches("[a-f0-9]{64}")))throw invalid();
         if(filterId==null&&!"remaining".equals(view))throw invalid();
-        return repository.samples(runId,type,filterId,view,patternId,page,size);
+        return repository.samples(runId,type,repository.effectiveFilter(runId,filterId,false),view,patternId,page,size);
     }
     @GetMapping("/{runId}/field-patterns") List<DailyResultRepository.FieldPatternResult> patterns(@PathVariable String runId,
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view) {
-        id(runId);if(filterId!=null)id(filterId);view(view);return repository.patterns(runId,filterId,view);
+        id(runId);if(filterId!=null)id(filterId);view(view);return repository.patterns(runId,repository.effectiveFilter(runId,filterId,false),view);
     }
     @GetMapping("/{runId}/query-context") RecordQueryService.Context context(@PathVariable String runId,@RequestParam String version) {
         identity(runId,version);return queries.archiveContext(runId);
@@ -44,9 +47,9 @@ public class FullArchiveController {
     RecordQueryResponse query(@PathVariable String runId,HttpServletRequest request) {
         var input=parser.readRequest(request);identity(runId,input.version());return queries.archiveQuery(runId,input);
     }
-    @GetMapping("/{runId}/filter-export") ResponseEntity<byte[]> export(@PathVariable String runId,@RequestParam(required=false)String filterId) {
+    @GetMapping("/{runId}/filter-export") ResponseEntity<byte[]> export(@PathVariable String runId,@RequestParam(required=false)String filterId,@RequestParam(defaultValue="false")boolean original) {
         id(runId);if(filterId!=null)id(filterId);
-        var snapshot=repository.export(runId,filterId);
+        var snapshot=repository.export(runId,repository.effectiveFilter(runId,filterId,original));
         var body=new FullArchiveWorkbookWriter().write(snapshot);
         String fileName="full-archive-"+filePart(snapshot.summary().runId())+"-"+filePart(snapshot.versionLabel())+".xlsx";
         return ResponseEntity.ok().contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
