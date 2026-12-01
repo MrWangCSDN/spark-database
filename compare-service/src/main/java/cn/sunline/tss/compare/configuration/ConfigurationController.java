@@ -3,6 +3,11 @@ package cn.sunline.tss.compare.configuration;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.api.ApiError;
 import cn.sunline.tss.compare.api.ApiException;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.DeserializationFeature;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.ObjectReader;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.web.bind.annotation.*;
@@ -14,6 +19,10 @@ import org.springframework.web.multipart.MultipartFile;
 
 @RestController
 public class ConfigurationController {
+    private static final ObjectReader SAMPLE_LIMIT_JSON=new ObjectMapper()
+        .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS,DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY)
+        .readerFor(JsonNode.class);
+
     private final ConfigurationService service;
     public ConfigurationController(ConfigurationService service){this.service=service;}
     PageResult<BasicConfiguration> list(int page,int size){return service.list(page,size);}
@@ -22,6 +31,22 @@ public class ConfigurationController {
     @GetMapping("/api/configurations/{index}") ConfigurationDetail find(@PathVariable long index){return service.find(index);}
     @PostMapping("/api/configurations") ResponseEntity<ConfigurationSaveResult> create(@RequestBody ConfigurationCommand command){var result=service.create(command);return ResponseEntity.created(URI.create("/api/configurations/"+result.configuration().basic().bcompIndex())).body(result);}
     @PutMapping("/api/configurations/{index}") ConfigurationSaveResult update(@PathVariable long index,@RequestBody ConfigurationCommand command){return service.update(index,command);}
+    @PutMapping(value="/api/configurations/{index}/sample-limit",consumes=MediaType.APPLICATION_JSON_VALUE)
+    ConfigurationSaveResult updateSampleLimit(@PathVariable long index,@RequestBody(required=false) String body) {
+        if(body==null) throw ConfigurationService.invalidSampleLimit();
+        JsonNode request;
+        try {
+            request=SAMPLE_LIMIT_JSON.readValue(body);
+        } catch(JsonProcessingException error) {
+            throw ConfigurationService.invalidSampleLimit();
+        }
+        if(!request.isObject() || request.size()!=1 || !request.has("sampleLimit"))
+            throw ConfigurationService.invalidSampleLimit();
+        JsonNode limit=request.get("sampleLimit");
+        if(limit.isNull()) return service.updateSampleLimit(index,null);
+        if(!limit.isIntegralNumber() || !limit.canConvertToInt()) throw ConfigurationService.invalidSampleLimit();
+        return service.updateSampleLimit(index,limit.intValue());
+    }
     @PostMapping("/api/configurations/{index}/copy") ResponseEntity<ConfigurationSaveResult> copy(@PathVariable long index,@RequestBody CopyConfigurationRequest request){var result=service.copy(index,request);return ResponseEntity.created(URI.create("/api/configurations/"+result.configuration().basic().bcompIndex())).body(result);}
     @GetMapping("/api/configuration-options") ConfigurationOptions options(){return service.options();}
 

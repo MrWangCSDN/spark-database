@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api } from '../api/client'
 import type { ConfigurationDetail, ConfigurationOptions, ConfigurationSaveResult, DatabaseSummary, PageResult } from '../api/types'
 import { databaseLabels } from '../database/labels'
@@ -10,19 +10,60 @@ import { SaveWarning } from '../components/SaveWarning'
 
 const empty: ConfigurationDetail = { basic: { bcompIndex: 0, name: '', module: '', memo: '', range: '', timeNode: '', state: '', partitionNum: 1, maxPartitionNum: 64, dateMode: '1' }, tableSql: { origDatabaseId: 0, destDatabaseId: 0, origSql: '', destSql: '' }, fields: [{ name: '', type: '1', memo: '', oldIndex: 1, newIndex: 1, indexFlag: '1', enumFlag: '0', enumIndex: null, partitionFlag: '0', ignoreValue: null, ignoreFlag: '0' }] }
 const partitionLimitError = '最大 HASH 分区数必须为 1～256 的整数'
+const sampleLimitError = '每组样本上限必须为 0～10000 的整数'
+type SampleMode = 'inherit' | 'sample' | 'full'
 
 export function ConfigurationEditorPage() {
   const raw = useLocation().pathname.split('/').filter(Boolean)[1], creating = raw === 'new', index = Number(raw)
+  const validIndex = Number.isSafeInteger(index) && index > 0
   const navigate = useNavigate(), [model, setModel] = useState<ConfigurationDetail>(empty), [warning, setWarning] = useState<string | null>(null), [validation, setValidation] = useState('')
-  const detail = useQuery({ queryKey: ['configuration', index], queryFn: () => api<ConfigurationDetail>(`/api/configurations/${index}`), enabled: !creating && Number.isFinite(index) })
+  const [sampleMode, setSampleMode] = useState<SampleMode>('inherit')
+  const [sampleSize, setSampleSize] = useState('100')
+  const [savedSampleLimit, setSavedSampleLimit] = useState<number | null>(null)
+  const client = useQueryClient()
+  const detail = useQuery({ queryKey: ['configuration', index], queryFn: () => api<ConfigurationDetail>(`/api/configurations/${index}`), enabled: !creating && validIndex })
   const options = useQuery({ queryKey: ['configuration-options'], queryFn: () => api<ConfigurationOptions>('/api/configuration-options') })
   const databases = useQuery({ queryKey: ['databases-all'], queryFn: () => api<PageResult<DatabaseSummary>>('/api/databases?page=0&size=100') })
-  useEffect(() => { if (detail.data) setModel({ ...detail.data, basic: { ...detail.data.basic, maxPartitionNum: detail.data.basic.maxPartitionNum ?? 64, configurationName: detail.data.basic.configurationName ?? detail.data.basic.name } }) }, [detail.data])
-  const save = useMutation({ mutationFn: (configuration: ConfigurationDetail) => api<ConfigurationSaveResult>(creating ? '/api/configurations' : `/api/configurations/${index}`, { method: creating ? 'POST' : 'PUT', body: JSON.stringify(configuration) }), onSuccess: result => { setWarning(result.warning ?? null); if (creating) navigate(`/configurations/${result.configuration.basic.bcompIndex}`, { replace: true }) }, onError: (error: Error) => setValidation(error.message) })
+  useEffect(() => {
+    if (!detail.data) return
+    const { basic } = detail.data
+    setModel({ ...detail.data, basic: { ...basic, maxPartitionNum: basic.maxPartitionNum ?? 64, configurationName: basic.configurationName ?? basic.name } })
+    const stored = basic.sampleLimit ?? null
+    setSavedSampleLimit(stored)
+    setSampleMode(stored === -1 ? 'full' : stored === null ? 'inherit' : 'sample')
+    setSampleSize(stored === null || stored === -1 ? '100' : String(stored))
+  }, [detail.data])
+  const save = useMutation({
+    mutationFn: async ({ configuration, sampleLimit }: { configuration: ConfigurationDetail; sampleLimit: number | null }) => {
+      // The configuration update also serves older clients. Only the dedicated endpoint changes this setting.
+      const { sampleLimit: _sampleLimit, ...basic } = configuration.basic
+      const result = await api<ConfigurationSaveResult>(creating ? '/api/configurations' : `/api/configurations/${index}`, {
+        method: creating ? 'POST' : 'PUT', body: JSON.stringify({ ...configuration, basic })
+      })
+      if (!result.saved || sampleLimit === savedSampleLimit) return { result }
+      try {
+        const updated = await api<ConfigurationSaveResult>(`/api/configurations/${creating ? result.configuration.basic.bcompIndex : index}/sample-limit`, {
+          method: 'PUT', body: JSON.stringify({ sampleLimit })
+        })
+        return { result: updated, sampleLimit }
+      } catch (error) {
+        return { result, settingError: error instanceof Error ? error.message : '请求失败' }
+      }
+    },
+    onSuccess: ({ result, sampleLimit, settingError }) => {
+      setWarning(result.warning ?? null)
+      if (settingError) setValidation(`配置已保存，差异明细设置保存失败。 ${settingError}`)
+      if (sampleLimit !== undefined && result.saved) setSavedSampleLimit(sampleLimit)
+      if (result.saved) void client.invalidateQueries({ queryKey: ['configurations'] })
+      if (creating) navigate(`/configurations/${result.configuration.basic.bcompIndex}`, { replace: true })
+    },
+    onError: (error: Error) => setValidation(error.message)
+  })
   const fieldMatchByName = options.data?.fieldMatchByName ?? false
   const localError = useMemo(() => {
     const old = model.fields.map(field => field.oldIndex), next = model.fields.map(field => field.newIndex)
-    if (!model.basic.bcompIndex || !model.basic.name || !model.basic.state || !model.tableSql.origDatabaseId || !model.tableSql.destDatabaseId || !model.tableSql.origSql || !model.tableSql.destSql || !model.fields.length) return '请完整填写基本信息、数据库、SQL 和字段规则'
+    if (!Number.isSafeInteger(model.basic.bcompIndex) || model.basic.bcompIndex <= 0) return '请输入有效的配置编号'
+    if (!model.basic.name || !model.basic.state || !model.tableSql.origDatabaseId || !model.tableSql.destDatabaseId || !model.tableSql.origSql || !model.tableSql.destSql || !model.fields.length) return '请完整填写基本信息、数据库、SQL 和字段规则'
     const limit = model.basic.maxPartitionNum
     if (limit == null || !Number.isInteger(limit) || limit < 1 || limit > 256) return partitionLimitError
     if (model.fields.some(field => !field.name.trim() || !['1', '2', '3', '4'].includes(field.type))) return '请填写字段英文名和有效类型'
@@ -39,10 +80,13 @@ export function ConfigurationEditorPage() {
   const keyFields = [...new Set(model.fields.filter(field => field.indexFlag === '1').map(field => field.name.trim()).filter(Boolean))]
   const submit = (event: FormEvent) => {
     event.preventDefault()
+    if (save.isPending) return
     const mapping = normalizeRecordQuery(model.tableSql.recordQuery, keyFields)
-    const error = localError || mapping.error || ''
+    const sampleLimit = sampleMode === 'full' ? -1 : sampleMode === 'inherit' ? null : Number(sampleSize)
+    const badSample = sampleMode === 'sample' && (!sampleSize || !Number.isInteger(sampleLimit) || Number(sampleLimit) < 0 || Number(sampleLimit) > 10000)
+    const error = localError || mapping.error || (badSample ? sampleLimitError : '')
     setValidation(error)
-    if (!error) save.mutate({ ...model, tableSql: { ...model.tableSql, recordQuery: mapping.value } })
+    if (!error) save.mutate({ configuration: { ...model, tableSql: { ...model.tableSql, recordQuery: mapping.value } }, sampleLimit })
   }
   const basic = (patch: Partial<ConfigurationDetail['basic']>) => setModel(value => ({ ...value, basic: { ...value.basic, ...patch } }))
   const sql = (patch: Partial<ConfigurationDetail['tableSql']>) => setModel(value => ({ ...value, tableSql: { ...value.tableSql, ...patch } }))
@@ -52,9 +96,16 @@ export function ConfigurationEditorPage() {
     destinationDatabaseId: model.tableSql.destDatabaseId || null,
     destinationDatabaseName: databases.data?.items.find(db => db.databaseId === model.tableSql.destDatabaseId)?.databaseName ?? null
   })
+  if (!creating && !validIndex) return <div className="page"><div className="notice error" role="alert">配置编号无效或超出浏览器安全整数范围。</div></div>
   return <form className="page" onSubmit={submit}><div className="page-heading"><div><span className="eyebrow">CONFIG EDITOR</span><h1>{creating ? '新建核对配置' : `编辑配置 #${index}`}</h1><p>一次保存完整配置聚合；运行中的配置不可修改。</p></div><button className="button primary" disabled={save.isPending}>保存配置</button></div><SaveWarning message={warning} />{validation && <div className="notice error" role="alert">{validation}</div>}
     <section className="section-block" aria-label="基本信息"><div className="section-heading"><div><h2>基本信息</h2><p>按全部主键字段 HASH 分区；运行前根据两侧数据量自动计算实际分区数，不超过本表上限，默认 64。</p></div></div><div className="editor-grid"><label>配置编号<input type="number" min="1" disabled={!creating} value={model.basic.bcompIndex || ''} onChange={e => basic({ bcompIndex: Number(e.target.value) })} /></label><label>固定配置标识<input maxLength={100} disabled={!creating} value={model.basic.name} onChange={e => basic({ name: e.target.value })} /></label><label>配置名称<input maxLength={200} value={model.basic.configurationName ?? model.basic.name} onChange={e => basic({ configurationName: e.target.value })} /></label><label>真实表名<input maxLength={256} readOnly={!creating} value={model.basic.sourceTableName ?? model.basic.name} onChange={e => basic({ sourceTableName: e.target.value })} /></label><label>所属模块<input value={model.basic.module} onChange={e => basic({ module: e.target.value })} /></label><label>状态<select value={model.basic.state} onChange={e => basic({ state: e.target.value })}><option value="">请选择</option>{options.data?.states.map(value => <option key={value}>{value}</option>)}</select></label><label>时点<input value={model.basic.timeNode} onChange={e => basic({ timeNode: e.target.value })} /></label><label>日期模式<select value={model.basic.dateMode ?? ''} onChange={e => basic({ dateMode: e.target.value || null })}><option value="">未指定</option><option value="1">1 · 同日</option><option value="2">2 · 指定核验日期</option></select></label>
       <label>最大 HASH 分区数<input type="number" min="1" max="256" step="1" required value={model.basic.maxPartitionNum ?? ''} onChange={e => basic({ maxPartitionNum: e.target.value === '' ? null : Number(e.target.value) })} onInvalid={() => setValidation(partitionLimitError)} /></label>
+      <label>差异明细保存方式<select value={sampleMode} onChange={event => { setSampleMode(event.target.value as SampleMode); setValidation('') }}>
+        <option value="inherit">沿用全局抽样上限</option><option value="sample">按表设定抽样上限</option><option value="full">全量存档</option>
+      </select><small>全量差异按运行保存 7 天。</small></label>
+      {sampleMode === 'sample' && <label>每组样本上限<input type="number" min="0" max="10000" step="1" required value={sampleSize}
+        onChange={event => { setSampleSize(event.target.value); setValidation('') }} onInvalid={() => setValidation(sampleLimitError)} />
+        <small>0 只保存汇总。</small></label>}
       <label className="span-2">查询条件<textarea rows={3} readOnly value={model.basic.configurationScope ?? ''} /></label><label className="span-2">备注<input value={model.basic.memo} onChange={e => basic({ memo: e.target.value })} /></label></div></section>
     <section className="section-block" aria-label="两侧查询"><div className="section-heading"><div><h2>两侧查询</h2><p>SQL 原样保存，不在页面执行或格式化。</p></div></div><div className="sql-grid"><div><label>数据库 A<select value={model.tableSql.origDatabaseId || ''} onChange={e => sql({ origDatabaseId: Number(e.target.value) })}><option value="">请选择</option>{databases.data?.items.map(db => <option key={db.databaseId} value={db.databaseId}>{db.databaseId} · {db.databaseName}</option>)}</select></label><label>{names.origin} SQL<textarea rows={10} value={model.tableSql.origSql} onChange={e => sql({ origSql: e.target.value })} /></label></div><div><label>数据库 B<select value={model.tableSql.destDatabaseId || ''} onChange={e => sql({ destDatabaseId: Number(e.target.value) })}><option value="">请选择</option>{databases.data?.items.map(db => <option key={db.databaseId} value={db.databaseId}>{db.databaseId} · {db.databaseName}</option>)}</select></label><label>{names.destination} SQL<textarea rows={10} value={model.tableSql.destSql} onChange={e => sql({ destSql: e.target.value })} /></label></div></div></section>
     <FieldRulesEditor fieldMatchByName={fieldMatchByName} names={names} fields={model.fields} onChange={fields => setModel(value => ({ ...value, fields }))} />

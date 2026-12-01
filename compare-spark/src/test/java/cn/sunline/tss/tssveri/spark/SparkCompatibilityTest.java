@@ -96,14 +96,21 @@ class SparkCompatibilityTest {
             if ("HASH".equals(strategy)) {
                 assertEquals(List.of(1,1),jdbcStagePartitions);
             }
+            int resolved=tableLimit==null?globalLimit:tableLimit;
+            int samples=resolved==-1?2:Math.min(2,resolved);
+            String detailQuery=resolved==-1?"""
+                SELECT r.LINE_RESULT,r.DETAIL_JSON,a.RESULT_DATE
+                FROM TSS_BCOMP_FULL_RECORD_NEW r JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
+                """:"SELECT LINE_RESULT,DETAIL_JSON,RESULT_DATE FROM TSS_BCOMP_DTL_NEW";
             var codes=new HashMap<String,Integer>();
-            try(var r=s.executeQuery("select * from TSS_BCOMP_DTL_NEW")) { while(r.next()) {
+            try(var r=s.executeQuery(detailQuery)) { while(r.next()) {
                 codes.merge(r.getString("LINE_RESULT"),1,Integer::sum);
                 assertNotNull(r.getString("DETAIL_JSON"));
                 assertEquals("20260919",r.getString("RESULT_DATE"));
             }}
-            int resolved=tableLimit==null?globalLimit:tableLimit;
-            int samples=resolved==-1?2:Math.min(2,resolved);
+            try(var r=s.executeQuery(resolved==-1?"SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW":"SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW")) {
+                assertTrue(r.next());assertEquals(0,r.getLong(1));
+            }
             assertEquals(samples==0?Map.of():Map.of("4",samples+extraChanged,"2",samples,"3",samples),codes);
             try(var r=s.executeQuery("select * from TSS_BCOMP_RESULT_NEW")) {
                 assertTrue(r.next());assertEquals(resolved,r.getInt("DETAIL_LIMIT"));assertEquals(6+extraChanged,r.getLong("ORIGIN_COUNT"));assertEquals(6+extraChanged,r.getLong("DESTINATION_COUNT"));

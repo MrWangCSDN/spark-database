@@ -304,7 +304,8 @@ public class SparkHandlerTable {
                 manifest.totals.countDifference(compared.type,compared.differingFields,compared.differences);
                 SampleRow row=projection.sample(compared.type,compared.origin,compared.destination,compared.differingFields);
                 FieldPattern pattern="4".equals(compared.type)?new FieldPattern(compared.differingFields):null;
-                writer.append(row,pattern,compared.differences);
+                writer.append(row,pattern,compared.differences,
+                    compared.origin==null?null:compared.origin.values,compared.destination==null?null:compared.destination.values);
             }
             writer.flush();
         }

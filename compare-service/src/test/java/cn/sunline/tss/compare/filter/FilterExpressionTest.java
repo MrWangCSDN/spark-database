@@ -1,0 +1,67 @@
+package cn.sunline.tss.compare.filter;
+
+import java.util.Arrays;
+import java.util.List;
+import cn.sunline.tss.compare.api.ApiException;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import static org.assertj.core.api.Assertions.*;
+
+class FilterExpressionTest {
+    final List<FilterExpression.Field> fields = List.of(new FilterExpression.Field("Amount","2"),new FilterExpression.Field("memo","1"));
+    final FilterExpression.Row row = new FilterExpression.Row(
+        Arrays.asList("9007199254740993.01"," a'b "),Arrays.asList("9007199254740992.91",null),4);
+
+    @ParameterizedTest
+    @ValueSource(strings={"ABS(a.amount-b.Amount)<=0.1","a.amount = 9007199254740993.01",
+        "origin_exists AND destination_exists AND difference_type IN (2,4)",
+        "UPPER(TRIM(a.memo)) = 'A''B' AND CHAR_LENGTH(LOWER(a.memo))=5",
+        "b.memo IS NULL AND NOT (difference_type BETWEEN 1 AND 3)",
+        "CASE WHEN b.memo IS NULL THEN 1 ELSE 1/0 END = 1",
+        "CASE difference_type WHEN 4 THEN 1 ELSE 1/3 END=1",
+        "COALESCE(NULL, 1, 1/0)=1 AND NULLIF(a.amount,a.amount) IS NULL",
+        "CAST('1.245' AS DECIMAL(4,2))=1.25 AND ROUND(-1.245,2)=-1.25",
+        "CAST(a.amount AS VARCHAR)='9007199254740993.01'","(b.memo='x' OR 1=1) AND 1/8=0.125",
+        "9999999999999999999999999999999 + 1 = 10000000000000000000000000000000"})
+    void exactAndLazy(String sql){assertThat(FilterExpression.compile(sql,fields).matches(row)).isTrue();}
+
+    @ParameterizedTest @ValueSource(strings={"NOT (b.memo='x')","1 NOT IN (2,NULL)","2 BETWEEN NULL AND 3","NULL = NULL","b.memo='x' OR 1=2"})
+    void unknownNeverMatches(String sql){assertThat(FilterExpression.compile(sql,fields).matches(row)).isFalse();}
+
+    @ParameterizedTest @ValueSource(strings={"1/3=0","1/0=1","CAST(a.memo AS DECIMAL)=0","CAST(123 AS DECIMAL(2,0))=1","CAST('1e99999' AS DECIMAL)>0"})
+    void executionErrorsHaveFixedCode(String sql){
+        var expression=FilterExpression.compile(sql,fields);
+        assertThatThrownBy(()->expression.matches(row)).isInstanceOfSatisfying(ApiException.class,e->assertThat(e.code()).isEqualTo("FILTER_EVALUATION_FAILED"));
+    }
+
+    @ParameterizedTest @ValueSource(strings={"a.missing=1","amount=1","c.amount=1","a.memo>1","a.memo+1=2","a.amount","ABS(a.memo)=0",
+        "1 IN (SELECT 1)","EXISTS (SELECT 1)","random()>0","schema.abs(1)=1","sum(a.amount)>0",
+        "ABS(DISTINCT a.amount)>0","1=1; SELECT 1","a.amount=1 trailing","CAST(1 AS CHAR(0))='x'",
+        "CAST(1 AS DECIMAL(5000,0))=1","CASE WHEN 1=2 THEN a.memo ELSE 1 END = 1"})
+    void rejectsUnsupportedSqlDuringValidation(String sql){
+        assertThatThrownBy(()->FilterExpression.compile(sql,fields)).isInstanceOf(ApiException.class);
+    }
+
+    @Test void absentSideIsDifferentFromPresentNull(){
+        var condition=FilterExpression.compile("NOT destination_exists AND b.memo IS NULL AND origin_exists",fields);
+        assertThat(condition.matches(new FilterExpression.Row(Arrays.asList("3",null),null,2))).isTrue();
+        assertThat(condition.matches(row)).isFalse();
+    }
+    @Test void validationReturnsCanonicalReferencedFieldsAndRejectsAmbiguity(){
+        assertThat(FilterExpression.compile("a.amount=b.AMOUNT AND a.memo IS NULL",fields).referencedFields()).containsExactly("Amount","memo");
+        assertThatThrownBy(()->FilterExpression.compile("a.amount=0",List.of(fields.get(0),fields.get(0)))).isInstanceOf(ApiException.class);
+    }
+    @Test void quotedIdentifiersUseConfiguredNamesIncludingEscapedQuotesAndParentheses(){
+        var names=List.of(new FilterExpression.Field("gross amount","2"),new FilterExpression.Field("he\"s('","1"));
+        var expression=FilterExpression.compile("a.\"gross amount\">0 AND b.\"he\"\"s('\"='ok'",names);
+        assertThat(expression.referencedFields()).containsExactly("gross amount","he\"s('");
+        assertThat(expression.matches(new FilterExpression.Row(List.of("1",""),List.of("0","ok"),4))).isTrue();
+    }
+
+    @Test void boundsLengthDepthAndNodeCount(){
+        for(String sql: List.of(" ".repeat(8192)+"1=1","(".repeat(70)+"1=1"+")".repeat(70),"1 IN ("+"1,".repeat(1024)+"1)")){
+            assertThatThrownBy(()->FilterExpression.compile(sql,fields)).isInstanceOf(ApiException.class);
+        }
+    }
+}

@@ -28,7 +28,9 @@ public class DailyResultRepository {
     private final TransactionTemplate recordQueryTransaction;
     private final ObjectMapper json;
     private final MetadataSqlDialect dialect;
-    private static final RowMapper<DailyResultSummary> MAPPER=(rs,n)->new DailyResultSummary(
+    private final FullArchiveRepository archives;
+    FullArchiveRepository archives(){return archives;}
+    static final RowMapper<DailyResultSummary> MAPPER=(rs,n)->new DailyResultSummary(
         rs.getLong("BCOMP_INDEX"),rs.getString("RESULT_DATE"),rs.getString("RUN_ID"),rs.getString("TASK_BUSI_DATE"),
         rs.getString("TASK_BATCH"),rs.getString("TIME_NODE"),rs.getString("CONFIGURATION_NAME"),rs.getString("CONFIGURATION_MODULE"),
         rs.getString("REVISER_NAME"),rs.getString("REVISER_USERNAME"),rs.getObject("ORIGIN_DATABASE_ID",Long.class),
@@ -44,6 +46,7 @@ public class DailyResultRepository {
         jdbc=new JdbcTemplate(source);jdbc.setQueryTimeout(30);
         maintenance=new JdbcTemplate(source);
         transaction=new TransactionTemplate(new DataSourceTransactionManager(source));this.json=json;this.dialect=dialect;
+        archives=new FullArchiveRepository(source,json,dialect);
         exportTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
         exportTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         exportTransaction.setTimeout(30);
@@ -160,6 +163,7 @@ public class DailyResultRepository {
         return transaction.execute(status->{
             var summary=find(index,date,true);
             requireVersion(summary,version);
+            if(archives.exists(version))return archives.patterns(version,null,"remaining");
             return jdbc.query("SELECT PATTERN_ID,FIELDS_JSON,DIFFERENT_COUNT,SAMPLE_COUNT,COLLAPSED_PATTERN_COUNT FROM TSS_BCOMP_FIELD_DIFF_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND RUN_ID=? ORDER BY CASE WHEN PATTERN_ID='__OTHER__' THEN 1 ELSE 0 END,DIFFERENT_COUNT DESC,PATTERN_ID ASC",
                 (rs,n)->new FieldPatternResult(rs.getString(1),parseFields(rs.getString(2)),rs.getLong(3),rs.getLong(4),rs.getLong(5)),index,date,version);
         });
@@ -188,6 +192,7 @@ public class DailyResultRepository {
         return transaction.execute(status->{
             var summary=find(index,date,true);
             requireVersion(summary,version);
+            if(archives.exists(version))return archives.samples(version,type,null,"remaining",patternId,page,size);
             if(patternId!=null && !"4".equals(type)) throw ApiException.badRequest("INVALID_PATTERN","只有字段差异支持组合筛选");
             long total;
             if(patternId!=null) {
@@ -222,6 +227,7 @@ public class DailyResultRepository {
         if (rows.isEmpty()) throw ApiException.notFound("RESULT_NOT_FOUND","该核对日期尚无成功发布的结果");
         var row=rows.get(0);
         requireVersion(row.summary(),version);
+        if(archives.exists(version))return archives.queryRun(version);
         return row;
     }
 
@@ -229,10 +235,13 @@ public class DailyResultRepository {
         var summary=exact(index,date);
         requireVersion(summary,version);
         requireUnexpired(summary);
+        if(archives.exists(version))archives.exact(version);
     }
 
     QueryData recordQueryData(long index,String date,String version,String type,long sampleNo) {
         return recordQueryTransaction.execute(status->{
+            var current=find(index,date,false);requireVersion(current,version);
+            if(archives.exists(version))return archives.recordQueryData(version,type,sampleNo);
             var run=queryRun(index,date,version);
             requireUnexpired(run.summary());
             if (run.context()==null)
@@ -245,8 +254,8 @@ public class DailyResultRepository {
             var sample=run.context().sample(json,rows.get(0));
             var summary=run.summary();
             var targets=new ArrayList<QueryTarget>(2);
-            if (!"2".equals(type)) targets.add(queryTarget(true,summary.originDatabaseId(),summary.originDatabaseName()));
-            if (!"3".equals(type)) targets.add(queryTarget(false,summary.destinationDatabaseId(),summary.destinationDatabaseName()));
+            if (!"2".equals(type)) targets.add(queryTarget(jdbc,true,summary.originDatabaseId(),summary.originDatabaseName()));
+            if (!"3".equals(type)) targets.add(queryTarget(jdbc,false,summary.destinationDatabaseId(),summary.destinationDatabaseName()));
             return new QueryData(run.context(),sample,List.copyOf(targets));
         });
     }
@@ -255,7 +264,7 @@ public class DailyResultRepository {
         if ("1".equals(summary.detailsExpired())) throw ApiException.conflict("RESULT_EXPIRED","此结果的差异样本已过期");
     }
 
-    private QueryTarget queryTarget(boolean origin,Long databaseId,String databaseName) {
+    static QueryTarget queryTarget(JdbcTemplate jdbc,boolean origin,Long databaseId,String databaseName) {
         if (databaseId==null) return new QueryTarget(origin,null,databaseName,null);
         var records=jdbc.query("""
             SELECT DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION,DATABASE_GENERATERKEY
@@ -279,7 +288,7 @@ public class DailyResultRepository {
 
     /** Lock/recheck each bounded publication, sharing publisher lock order on the summary row. */
     public int expire(String cutoff) {
-        var candidateSql=dialect.limit("SELECT BCOMP_INDEX,RESULT_DATE FROM TSS_BCOMP_RESULT_NEW WHERE DETAILS_EXPIRED='0' AND PUBLISHED_AT<? ORDER BY PUBLISHED_AT",100);
+        var candidateSql=dialect.limit("SELECT BCOMP_INDEX,RESULT_DATE FROM TSS_BCOMP_RESULT_NEW WHERE DETAILS_EXPIRED='0' AND PUBLISHED_AT<? AND NOT EXISTS (SELECT 1 FROM TSS_BCOMP_FULL_ARCHIVE_NEW a WHERE a.RUN_ID=TSS_BCOMP_RESULT_NEW.RUN_ID) ORDER BY PUBLISHED_AT",100);
         var candidateParams=new ArrayList<Object>();candidateParams.add(cutoff);candidateParams.addAll(candidateSql.parameters());
         var candidates=maintenance.query(candidateSql.sql(),
             (rs,n)->Map.entry(rs.getLong(1),rs.getString(2)),candidateParams.toArray());
@@ -291,7 +300,7 @@ public class DailyResultRepository {
                 // Import cleanup may have removed a candidate after the outer selection.
                 if(locked.isEmpty()) return false;
                 var summary=locked.get(0);
-                if("1".equals(summary.detailsExpired()) || summary.publishedAt().compareTo(cutoff)>=0) return false;
+                if("1".equals(summary.detailsExpired()) || summary.publishedAt().compareTo(cutoff)>=0 || maintenance.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",Long.class,summary.runId())>0) return false;
                 maintenance.execute("DELETE FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=?",
                     (PreparedStatementCallback<Void>)ps->{
                         ps.setLong(1,candidate.getKey());ps.setString(2,candidate.getValue());

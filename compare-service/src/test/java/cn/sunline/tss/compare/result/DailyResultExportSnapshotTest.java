@@ -67,9 +67,11 @@ class DailyResultExportSnapshotTest {
         jdbc.update("UPDATE TSS_BCOMP_RESULT_NEW SET DIFFERENT_COUNT=0,ORIGIN_COUNT=0,DESTINATION_COUNT=0,FIELD_COUNTS_SIZE=0");
         assertThat(repository.exportSnapshot("20260928").results().get(0).fieldCounts()).isEmpty();
     }
-    @Test void maintenanceUsesUnboundedJdbcStatementsWhileInteractiveReadsKeepTheirTimeout() {
+    @Test void maintenanceUsesUnboundedJdbcStatementsWhileInteractiveReadsKeepTheirTimeout() throws Exception {
         insert(1,1,1);
-        var observed=new ArrayList<Integer>();
+        var observed=new CopyOnWriteArrayList<Integer>();
+        var workerSql=new CopyOnWriteArrayList<String>();
+        var waitingForArchive=new CountDownLatch(1);
         var monitored=new AbstractDataSource() {
             @Override public Connection getConnection() throws SQLException {
                 var connection=source.getConnection();
@@ -78,7 +80,14 @@ class DailyResultExportSnapshotTest {
                     if(!(result instanceof Statement statement)) return result;
                     Class<?> api=statement instanceof PreparedStatement?PreparedStatement.class:Statement.class;
                     return Proxy.newProxyInstance(api.getClassLoader(),new Class<?>[]{api},(unused,method,params)->{
-                        if(method.getName().startsWith("execute")) observed.add(statement.getQueryTimeout());
+                        if(method.getName().startsWith("execute")) {
+                            observed.add(statement.getQueryTimeout());
+                            if(m.getName().equals("prepareStatement")) {
+                                String sql=args[0].toString();
+                                workerSql.add(sql);
+                                if(sql.contains("FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=? FOR UPDATE")) waitingForArchive.countDown();
+                            }
+                        }
                         return invoke(statement,method,params);
                     });
                 });
@@ -92,6 +101,30 @@ class DailyResultExportSnapshotTest {
         repo.removeFinishedStages();
         assertThat(repo.expire("20261001000000")).isEqualTo(1);
         assertThat(observed).hasSizeGreaterThanOrEqualTo(6).containsOnly(0);
+
+        observed.clear(); workerSql.clear();
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,
+            ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,
+            DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT)
+            VALUES(1,'20260928','run-1','20260928','batch','D',1,1,0,0,0,1,-1,0,0,1,'20000101000000')
+            """);
+        var worker=Executors.newSingleThreadExecutor();
+        try(var c=source.getConnection();var lock=c.prepareStatement("SELECT RUN_ID FROM TSS_BCOMP_FULL_ARCHIVE_NEW FOR UPDATE")){
+            c.setAutoCommit(false);
+            try(var rows=lock.executeQuery()){assertThat(rows.next()).isTrue();}
+            var cleanup=worker.submit(()->new FullArchiveRetention(monitored).clean());
+            assertThat(waitingForArchive.await(5,TimeUnit.SECONDS)).isTrue();
+            assertThatThrownBy(()->cleanup.get(150,TimeUnit.MILLISECONDS)).isInstanceOf(TimeoutException.class);
+            c.commit();
+            cleanup.get(5,TimeUnit.SECONDS);
+        }finally{worker.shutdownNow();}
+        assertThat(observed).hasSizeGreaterThanOrEqualTo(5).containsOnly(0);
+        assertThat(workerSql).anyMatch(sql->sql.contains("WHERE PUBLISHED_AT<?"))
+            .anyMatch(sql->sql.contains("FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? FOR UPDATE"))
+            .anyMatch(sql->sql.contains("FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=? FOR UPDATE"))
+            .anyMatch(sql->sql.contains("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW"));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW",Long.class)).isZero();
     }
 
     private static Object invoke(Object target,Method method,Object[] args) throws Throwable {

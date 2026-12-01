@@ -37,6 +37,11 @@ export function DailyResultDetailPage() {
     gcTime: 0
   })
   const fullDetails = result.data?.detailLimit === -1
+  const archive = useQuery({
+    queryKey: ['full-archive', version],
+    queryFn: ({ signal }) => api<DailyResult>(`/api/full-archives/${encodeURIComponent(version!)}`, { signal }),
+    enabled: fullDetails && !!version && result.data?.detailsExpired !== '1', retry: false
+  })
   const patterns = useQuery({ queryKey: ['daily-field-patterns', identity, result.data?.runId], queryFn: () => api<FieldPattern[]>(query(`/api/results/${identity}/field-patterns`, { version: result.data?.runId })), enabled: !!result.data && type === '4', refetchInterval: 15000 })
   const selectablePatterns = patterns.data?.filter(pattern => pattern.patternId !== '__OTHER__') ?? []
   const collapsedPattern = patterns.data?.find(pattern => pattern.patternId === '__OTHER__')
@@ -100,7 +105,9 @@ export function DailyResultDetailPage() {
     { value: '4', label: '主键相同、字段不同', count: item.differentCount }
   ]
   return <div className="page daily-result-page"><Link className="back-link" to={`/results?date=${item.resultDate}`}>← 返回每日结果</Link>
-    <div className="page-heading compact"><div><span className="eyebrow">DAILY RESULT</span><h1>{item.configurationDisplayName || item.configurationName}</h1><p>核对日期 {item.resultDate} · 最近成功批次 {item.taskBatch} · 完成于 {formatTime(item.publishedAt)}</p></div></div>
+    <div className="page-heading compact"><div><span className="eyebrow">DAILY RESULT</span><h1>{item.configurationDisplayName || item.configurationName}</h1><p>核对日期 {item.resultDate} · 最近成功批次 {item.taskBatch} · 完成于 {formatTime(item.publishedAt)}</p>
+      {fullDetails && <p>此页显示原始核对统计。</p>}
+    </div>{archive.data?.runId === item.runId && !archive.isError && <Link className="button ghost" to={`/full-archives/${encodeURIComponent(item.runId)}`}>查看该次全量存档</Link>}</div>
     {(item.sourceTableName || item.configurationDisplayName || item.configurationScope) && <section className="facts" aria-label="配置快照"><div><span>固定配置标识</span><strong>{item.configurationName}</strong></div><div><span>真实表名</span><strong>{item.sourceTableName || item.configurationName}</strong></div></section>}
     <section className="snapshot-sql" aria-label="核对 SQL 来源" key={version}>
       <h2>核对 SQL 来源</h2>

@@ -12,6 +12,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     const body = await response.json().catch(() => ({ code: 'HTTP_ERROR', message: '请求失败' })) as ApiError
     throw new RequestError(response.status, body.code, body.message, body.traceId)
   }
+  if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
 
@@ -46,4 +47,11 @@ export function query(path: string, values: Record<string, string | number | und
   Object.entries(values).forEach(([key, value]) => { if (value !== undefined && value !== null && value !== '') params.set(key, String(value)) })
   const text = params.toString()
   return text ? `${path}?${text}` : path
+}
+
+// getRandomValues also works on internal HTTP pages where randomUUID is unavailable.
+export function requestIdentity() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }

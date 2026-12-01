@@ -1,0 +1,319 @@
+package cn.sunline.tss.compare.filter;
+
+import cn.sunline.tss.compare.api.ApiExceptionHandler;
+import cn.sunline.tss.compare.metadata.MetadataDbType;
+import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.nio.charset.StandardCharsets;
+import java.time.*;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.*;
+import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class RuleApiTest {
+    static final String RULES = "/api/difference-rules", RUNS = "/api/difference-filter-runs";
+    final ObjectMapper json = new ObjectMapper();
+    final String runId = id(), otherId = id(), missing = id();
+    JdbcTemplate jdbc;
+    MockMvc mvc;
+
+    void setup(MetadataDbType type) {
+        String mode = type == MetadataDbType.GDB ? "MySQL" : "PostgreSQL";
+        var ds = new DriverManagerDataSource("jdbc:h2:mem:"+id()+";MODE="+mode+";LOCK_TIMEOUT=12000;DB_CLOSE_DELAY=-1","sa","");
+        new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(ds);
+        jdbc = new JdbcTemplate(ds);
+        Clock clock = Clock.fixed(Instant.parse("2026-12-01T04:00:00Z"), ZoneId.of("Asia/Shanghai"));
+        var store = new FilterStore(ds, MetadataSqlDialect.forType(type), clock);
+        var rules = new DifferenceRules(store);
+        mvc = MockMvcBuilders.standaloneSetup(new FilterController(rules, new SavedFilters(store,rules)))
+            .setControllerAdvice(new ApiExceptionHandler()).build();
+        for (int i=1;i<=2;i++) {
+            jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE) VALUES(?,'2')",i);
+            jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE) VALUES(?,'Amount','2'),(?,'memo','1')",i,i);
+        }
+        archive(runId,1);
+        archive(otherId,2);
+    }
+
+    void archive(String id, int configuration) {
+        String context = """
+            {"version":1,"fields":[{"name":"Amount","comparisonType":"2"},{"name":"memo","comparisonType":"1"}]}
+            """;
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,
+            QUERY_CONTEXT_JSON,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,
+            DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT)
+            VALUES(?,'19991231',?,'20261130','01','D',?,3,3,0,1,1,2,-1,1,1,2,'20261130120000')
+            """,configuration,id,context);
+        String memo = "x".repeat(2000)+"!";
+        record(id,1,"4","[\"2.01\",\""+memo+"\"]","[\"2.00\",null]","[\"memo\",\"Amount\"]");
+        record(id,2,"4","[\"2.01\",null]","[\"2.00\",null]","[\"Amount\"]");
+        record(id,3,"3","[\"1\",null]",null,"[]");
+        record(id,4,"2",null,"[null,null]","[]");
+    }
+    void record(String id,long seq,String type,String a,String b,String fields) {
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON)
+            VALUES(?,?,?,?,?,?,'{}')
+            """,id,seq,type,a,b,fields);
+    }
+    static String id(){return UUID.randomUUID().toString();}
+    String path(String archive){return "/api/full-archives/"+archive+"/filters";}
+    Map<String,Object> draft(String name,String sql,String action,List<String> fields,List<Integer> bindings){
+        return Map.of("name",name,"conditionSql",sql,"action",action,"fields",fields,"enabled",true,"configurationIds",bindings);
+    }
+    JsonNode postJson(String path,Object body,int status) throws Exception{
+        byte[] data=mvc.perform(post(path).contentType("application/json").content(json.writeValueAsBytes(body)))
+            .andExpect(status().is(status)).andReturn().getResponse().getContentAsByteArray();
+        return json.readTree(data);
+    }
+    JsonNode apply(String request,List<String> ids,int status) throws Exception {
+        return postJson(path(runId),Map.of("requestId",request,"ruleIds",ids),status);
+    }
+    String create(String name,String sql,String action,List<String> fields) throws Exception{
+        return postJson(RULES,draft(name,sql,action,fields,List.of(1)),201).required("ruleId").asText();
+    }
+    long count(String table){return jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FILTER_"+table+"_NEW",Long.class);}
+
+    @ParameterizedTest @EnumSource(MetadataDbType.class)
+    void independentRulesDeduplicateAndFreezeExactPartialResults(MetadataDbType dialect) throws Exception {
+        setup(dialect);
+        String tolerance=create("tolerance","ABS(a.amount-b.amount)<=0.01","FIELD",List.of("amount"));
+        String overlap=create("overlap","LENGTH(a.memo)=2001","FIELD",List.of("Amount"));
+        String origin=create("one side","origin_exists AND NOT destination_exists","ROW",List.of());
+        var selection=List.of(tolerance,overlap,origin);
+        String req=id();
+        var summary=apply(req,selection,201);
+        String filter=summary.required("filterId").asText();
+        assertThat(summary.required("originalOnlyOriginCount").asLong()).isEqualTo(1);
+        assertThat(summary.required("remainingOnlyOriginCount").asLong()).isZero();
+        assertThat(summary.required("remainingOnlyDestinationCount").asLong()).isOne();
+        assertThat(summary.required("remainingDifferentCount").asLong()).isOne();
+        assertThat(summary.required("hitRowCount").asLong()).isEqualTo(3);
+        assertThat(summary.required("excludedRowCount").asLong()).isEqualTo(2);
+        assertThat(summary.required("fieldCounts").toString()).isEqualTo("{\"memo\":1}");
+        assertThat(summary.required("ruleHits")).extracting(n->n.get("matchedRows").asLong()).containsExactlyInAnyOrder(1L,2L,1L);
+        assertThat(count("DETAIL")).isEqualTo(4);
+        assertThat(count("HIT")).isEqualTo(4);
+        assertThat(jdbc.queryForObject("SELECT REMAINING_FIELDS_JSON FROM TSS_BCOMP_FILTER_DETAIL_NEW WHERE DIFF_NO=1",String.class)).isEqualTo("[\"memo\"]");
+        String expectedPattern=java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest("[\"memo\"]".getBytes(StandardCharsets.UTF_8)));
+        assertThat(jdbc.queryForObject("SELECT PATTERN_ID FROM TSS_BCOMP_FILTER_PATTERN_NEW",String.class)).isEqualTo(expectedPattern);
+        assertThat(jdbc.queryForObject("SELECT FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND DIFF_NO=1",String.class,runId)).isEqualTo("[\"memo\",\"Amount\"]");
+        var update=new java.util.HashMap<>(draft("changed","1=2","FIELD",List.of("Amount"),List.of(1,2)));
+        update.put("version",1);
+        mvc.perform(put(RULES+"/"+tolerance).contentType("application/json").content(json.writeValueAsBytes(update)))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.version").value(2));
+        mvc.perform(put(RULES+"/"+tolerance).contentType("application/json").content(json.writeValueAsBytes(update)))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("RULE_VERSION_CONFLICT"));
+        var next=apply(id(),List.of(tolerance),201);
+        mvc.perform(delete(RULES+"/"+tolerance).param("version","2")).andExpect(status().isNoContent());
+        assertThat(apply(req,List.of(origin,overlap,tolerance),201)).isEqualTo(summary);
+        assertThat(apply(req,List.of(origin),409).get("code").asText()).isEqualTo("FILTER_REQUEST_CONFLICT");
+        mvc.perform(get(path(runId)+"/latest")).andExpect(status().isOk()).andExpect(jsonPath("$.filterId").value(next.get("filterId").asText()));
+        mvc.perform(get(RUNS+"/"+filter)).andExpect(status().isOk()).andExpect(jsonPath("$.state").value("COMPLETE"));
+        mvc.perform(get(path(runId)).param("size","1")).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2));
+    }
+
+    @ParameterizedTest @EnumSource(MetadataDbType.class)
+    void bindingValidationAndRollbackAcrossChunks(MetadataDbType dialect) throws Exception {
+        setup(dialect);
+        var draft=draft("check","a.amount>=0","FIELD",List.of("Amount"),List.of(1,2));
+        assertThat(postJson(RULES+"/validate",draft,200).required("referencedFields").get(0).asText()).isEqualTo("Amount");
+        jdbc.update("DELETE FROM TSS_BCOMP_FIELD_NEW WHERE BCOMP_INDEX=2 AND FIELD_NAME='Amount'");
+        assertThat(postJson(RULES,draft,422).required("code").asText()).isEqualTo("FILTER_EXPRESSION_INVALID");
+        String rule=create("evaluate","CASE WHEN difference_type=2 THEN 1/0 ELSE 1 END=1","ROW",List.of());
+        // Insert plenty of early rows so failure occurs after earlier page writes.
+        jdbc.update("UPDATE TSS_BCOMP_FULL_RECORD_NEW SET DIFF_NO=1000 WHERE RUN_ID=? AND DIFF_NO=4",runId);
+        for(int i=5;i<=300;i++)record(runId,i,"3","[\"1\",null]",null,"[]");
+        assertThat(apply(id(),List.of(rule),422).get("code").asText()).isEqualTo("FILTER_EVALUATION_FAILED");
+        for(String table:List.of("RUN","DETAIL","HIT","PATTERN"))assertThat(count(table)).isZero();
+        mvc.perform(get(path(runId)+"/latest")).andExpect(status().isNotFound());
+        jdbc.update("UPDATE TSS_BCOMP_FULL_RECORD_NEW SET ORIGIN_ROW_JSON='[100,null]' WHERE RUN_ID=? AND DIFF_NO=1",runId);
+        assertThat(apply(id(),List.of(rule),422).get("code").asText()).isEqualTo("ARCHIVE_ROW_INVALID");
+    }
+
+    @Test void batchPartialResultsAndReplayAfterDeletion() throws Exception {
+        setup(MetadataDbType.GDB);
+        String rule=create("text","1=1","FIELD",List.of("memo"));
+        Map<String,Object> batch=Map.of("requestId",id(),"runIds",List.of(runId,otherId,missing),"ruleIds",List.of(rule));
+        var result=postJson(RUNS+"/batch",batch,200);
+        assertThat(result.get("items")).extracting(n->n.get("status").asText()).containsExactly("COMPLETE","SKIPPED","FAILED");
+        assertThat(result.get("completedCount").asInt()).isOne();
+        assertThat(result.get("skippedCount").asInt()).isOne();
+        assertThat(result.get("failedCount").asInt()).isOne();
+        mvc.perform(delete(RULES+"/"+rule).param("version","1")).andExpect(status().isNoContent());
+        var replay=postJson(RUNS+"/batch",batch,200);
+        assertThat(replay.get("items").get(0)).isEqualTo(result.get("items").get(0));
+        assertThat(replay.at("/items/1/status").asText()).isEqualTo("SKIPPED");
+        var changed=new java.util.HashMap<>(batch);
+        changed.put("runIds",List.of(otherId));
+        assertThat(postJson(RUNS+"/batch",changed,409).get("code").asText()).isEqualTo("FILTER_REQUEST_CONFLICT");
+        assertThat(count("RUN")).isOne();
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20261124115959' WHERE RUN_ID=?",runId);
+        mvc.perform(get(path(runId)+"/latest")).andExpect(status().isGone());
+        mvc.perform(get(RUNS+"/"+result.at("/items/0/filterId").asText())).andExpect(status().isGone());
+        assertThat(apply(id(),List.of(rule),410).get("code").asText()).isEqualTo("ARCHIVE_EXPIRED");
+    }
+
+    @Test void fieldEligibilityBindingAndDisabledStateAreCheckedAgainstFrozenRun() throws Exception {
+        setup(MetadataDbType.GDB);
+        String rule=create("valid on row 1 only","1=CASE WHEN difference_type=4 AND b.amount=2 THEN 1 ELSE 1/0 END","FIELD",List.of("memo"));
+        var summary=apply(id(),List.of(rule),201);
+        assertThat(summary.get("hitRowCount").asLong()).isOne();
+        assertThat(summary.get("excludedRowCount").asLong()).isZero();
+        assertThat(postJson(path(otherId),Map.of("requestId",id(),"ruleIds",List.of(rule)),422).get("code").asText())
+            .isEqualTo("FILTER_RULE_NOT_APPLICABLE");
+        jdbc.update("UPDATE TSS_BCOMP_FILTER_RULE_NEW SET ENABLED='0', VERSION=2 WHERE RULE_ID=?",rule);
+        assertThat(apply(id(),List.of(rule),422).get("code").asText()).isEqualTo("FILTER_RULE_DISABLED");
+        mvc.perform(get(RULES).param("configurationId","1")).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1));
+        mvc.perform(get(RULES).param("configurationId","2")).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        mvc.perform(delete(RULES+"/"+rule).param("version","1")).andExpect(status().isConflict());
+        jdbc.update("UPDATE TSS_BCOMP_FILTER_RULE_NEW SET ENABLED='1' WHERE RULE_ID=?",rule);
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET QUERY_CONTEXT_JSON='{}' WHERE RUN_ID=?",runId);
+        assertThat(apply(id(),List.of(rule),422).get("code").asText()).isEqualTo("ARCHIVE_CONTEXT_UNAVAILABLE");
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void differentConcurrentSubmissionsCannotReserveTheSameRequestIdOnDisjointArchives(boolean mixedEndpoints) throws Exception {
+        setup(MetadataDbType.GAUSSDB);
+        String rule=postJson(RULES,draft("both","1=1","ROW",List.of(),List.of(1,2)),201).get("ruleId").asText();
+        String request=id();
+        var executor=Executors.newFixedThreadPool(2);
+        try(var gate=jdbc.getDataSource().getConnection()) {
+            gate.setAutoCommit(false);
+            try(var stmt=gate.prepareStatement("SELECT RUN_ID FROM TSS_BCOMP_FULL_ARCHIVE_NEW FOR UPDATE"); var rows=stmt.executeQuery()) {
+                while(rows.next()) assertThat(rows.getString(1)).isIn(runId,otherId);
+            }
+            var calls=new java.util.ArrayList<Future<Integer>>();
+            for(String target:List.of(runId,otherId)) calls.add(executor.submit(()->{
+                boolean single=mixedEndpoints && target.equals(runId);
+                var payload=single ? Map.of("requestId",request,"ruleIds",List.of(rule))
+                    : Map.of("requestId",request,"runIds",List.of(target),"ruleIds",List.of(rule));
+                return mvc.perform(post(single ? path(target) : RUNS+"/batch").contentType("application/json").content(json.writeValueAsBytes(payload)))
+                    .andReturn().getResponse().getStatus();
+            }));
+            long deadline=System.nanoTime()+TimeUnit.SECONDS.toNanos(5);
+            while(jdbc.queryForObject("SELECT COUNT(*) FROM INFORMATION_SCHEMA.SESSIONS WHERE SESSION_STATE='BLOCKED'",Integer.class)<2) {
+                if(System.nanoTime()>deadline)throw new AssertionError("Both submissions must reach their archive lock");
+                Thread.sleep(10);
+            }
+            gate.commit();
+            int first=calls.get(0).get(10,TimeUnit.SECONDS), second=calls.get(1).get(10,TimeUnit.SECONDS);
+            if (first==409) assertThat(second).isEqualTo(200);
+            else { assertThat(first).isEqualTo(mixedEndpoints ? 201 : 200); assertThat(second).isEqualTo(409); }
+            assertThat(count("RUN")).isOne();
+        } finally {executor.shutdownNow();}
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void completedRequestIdsConflictAcrossEndpointsInEitherOrder(boolean batchFirst) throws Exception {
+        setup(MetadataDbType.GDB);
+        String rule=create("same id","1=1","ROW",List.of()), request=id();
+        var selection=List.of(rule);
+        var batch=Map.of("requestId",request,"runIds",List.of(runId,otherId),"ruleIds",selection);
+        JsonNode rejected;
+        if(batchFirst) {
+            postJson(RUNS+"/batch",batch,200);
+            rejected=apply(request,selection,409);
+        } else {
+            apply(request,selection,201);
+            rejected=postJson(RUNS+"/batch",batch,409);
+        }
+        assertThat(rejected.get("code").asText()).isEqualTo("FILTER_REQUEST_CONFLICT");
+        assertThat(count("RUN")).isOne();
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(strings={"1.9","1.0","\"1\"","true","9223372036854775808"})
+    void configurationAndVersionMustBePositiveJsonIntegerLiterals(String literal) throws Exception {
+        setup(MetadataDbType.GDB);
+        var valid=draft("precise","1=1","ROW",List.of(),List.of(1));
+        String rule=postJson(RULES,valid,201).get("ruleId").asText();
+        var change=new java.util.HashMap<String,Object>(valid);
+        change.put("name","should not save");
+        change.put("version",json.readTree(literal));
+        mvc.perform(put(RULES+"/"+rule).contentType("application/json").content(json.writeValueAsBytes(change)))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_FILTER_RULE"));
+        change.remove("version");
+        change.put("configurationIds",List.of(json.readTree(literal)));
+        assertThat(postJson(RULES,change,400).get("code").asText()).isEqualTo("INVALID_FILTER_RULE");
+        assertThat(count("RULE")).isOne();
+        mvc.perform(get(RULES+"/"+rule)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.version").value(1)).andExpect(jsonPath("$.name").value("precise"));
+    }
+
+    @ParameterizedTest
+    @org.junit.jupiter.params.provider.ValueSource(booleans={false,true})
+    void cleanupAndReuseNeverRedirectAnOldVersionLink(boolean batch) throws Exception {
+        setup(MetadataDbType.GDB);
+        String request=id();
+        String rule=postJson(RULES,draft("both","1=1","ROW",List.of(),List.of(1,2)),201).get("ruleId").asText();
+        var payload=Map.of("requestId",request,"ruleIds",List.of(rule));
+        String oldId=batch
+            ? postJson(RUNS+"/batch",Map.of("requestId",request,"runIds",List.of(runId),"ruleIds",List.of(rule)),200).at("/items/0/filterId").asText()
+            : postJson(path(runId),payload,201).get("filterId").asText();
+        jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",runId);
+        mvc.perform(get(RUNS+"/"+oldId)).andExpect(status().isNotFound());
+        String newId=batch
+            ? postJson(RUNS+"/batch",Map.of("requestId",request,"runIds",List.of(otherId),"ruleIds",List.of(rule)),200).at("/items/0/filterId").asText()
+            : postJson(path(otherId),payload,201).get("filterId").asText();
+        assertThat(newId).isNotEqualTo(oldId);
+        mvc.perform(get(RUNS+"/"+oldId)).andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("FILTER_NOT_FOUND"));
+        mvc.perform(get(RUNS+"/"+newId)).andExpect(status().isOk()).andExpect(jsonPath("$.archiveRunId").value(otherId));
+    }
+
+    @Test void survivingBatchItemsKeepTheirRequestIdentityAfterFirstArchiveCleanup() throws Exception {
+        setup(MetadataDbType.GAUSSDB);
+        String request=id();
+        String rule=postJson(RULES,draft("both","1=1","ROW",List.of(),List.of(1,2)),201).get("ruleId").asText();
+        var batch=Map.of("requestId",request,"runIds",List.of(runId,otherId),"ruleIds",List.of(rule));
+        var initial=postJson(RUNS+"/batch",batch,200);
+        assertThat(initial.get("completedCount").asLong()).isEqualTo(2);
+        jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",runId);
+        mvc.perform(delete(RULES+"/"+rule).param("version","1")).andExpect(status().isNoContent());
+        var retry=postJson(RUNS+"/batch",batch,200);
+        assertThat(retry.at("/items/1")).isEqualTo(initial.at("/items/1"));
+        assertThat(retry.at("/items/0/errorCode").asText()).isEqualTo("ARCHIVE_NOT_FOUND");
+        assertThat(postJson(path(otherId),Map.of("requestId",request,"ruleIds",List.of(rule)),409).get("code").asText())
+            .isEqualTo("FILTER_REQUEST_CONFLICT");
+        assertThat(count("RUN")).isOne();
+    }
+
+    @Test void malformedFilterRequestsReturnClientErrors() throws Exception {
+        setup(MetadataDbType.GDB);
+        mvc.perform(post(RULES).contentType("application/json").content("{"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_FILTER_RULE"));
+        mvc.perform(get(path(runId)).param("page","bad"))
+            .andExpect(status().isBadRequest()).andExpect(jsonPath("$.code").value("INVALID_FILTER_REQUEST"));
+    }
+
+    @Test void concurrentSameRequestPublishesOneVersion() throws Exception {
+        setup(MetadataDbType.GAUSSDB);
+        String rule=create("one","1=1","ROW",List.of()), request=id();
+        var start=new CountDownLatch(1);
+        ExecutorService pool=Executors.newFixedThreadPool(2);
+        try {
+            Callable<JsonNode> call=()->{start.await();return apply(request,List.of(rule),201);};
+            var a=pool.submit(call);var b=pool.submit(call);start.countDown();
+            assertThat(a.get(10,TimeUnit.SECONDS)).isEqualTo(b.get(10,TimeUnit.SECONDS));
+            assertThat(count("RUN")).isOne();
+        } finally { pool.shutdownNow(); }
+    }
+}

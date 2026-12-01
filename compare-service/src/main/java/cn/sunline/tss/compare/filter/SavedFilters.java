@@ -1,0 +1,242 @@
+package cn.sunline.tss.compare.filter;
+
+import cn.sunline.tss.compare.api.ApiException;
+import cn.sunline.tss.compare.api.PageResult;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.*;
+import java.util.regex.Pattern;
+
+@Service
+class SavedFilters {
+    record Apply(String requestId,List<String> ruleIds) {}
+    record Batch(String requestId,List<String> runIds,List<String> ruleIds) {}
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    record BatchItem(String runId,String status,String filterId,String errorCode,String message) {}
+    record BatchResult(List<BatchItem> items,long completedCount,long skippedCount,long failedCount) {}
+    private record Archive(long configuration,String context,String published,String latest,long onlyOrigin,long onlyDestination,long different) {}
+    private record Prior(String filterId,String hash) {}
+    private record RequestIdentity(String externalId,String prefix) {
+        static RequestIdentity of(String requestId) {
+            return new RequestIdentity(requestId,"~"+FilterStore.hash(requestId).substring(0,30)+"~");
+        }
+        String key(String archive) { return prefix+FilterStore.hash(archive).substring(0,32); }
+    }
+    private record Persisted(String filterId,String runId,String created,String completed,String rules,String counts,
+                             long originalOrigin,long originalDestination,long originalDifferent,
+                             long remainingOrigin,long remainingDestination,long remainingDifferent,long hits,long excluded) {}
+    private static final Pattern REQUEST = Pattern.compile("[A-Za-z0-9_.:-]{1,64}");
+    private final FilterStore store;
+    private final DifferenceRules rules;
+
+    SavedFilters(FilterStore store,DifferenceRules rules) { this.store=store; this.rules=rules; }
+
+    private static ApiException invalid() { return ApiException.badRequest("INVALID_FILTER_REQUEST","过滤请求标识或选择列表无效"); }
+    private static ApiException missing() { return ApiException.notFound("FILTER_NOT_FOUND","过滤版本不存在"); }
+    private static ApiException conflict() { return ApiException.conflict("FILTER_REQUEST_CONFLICT","请求标识已用于其他过滤内容"); }
+    private static void request(String id) { if (id==null || !REQUEST.matcher(id).matches()) throw invalid(); }
+    private static List<String> ids(List<String> input) {
+        if (input==null || input.isEmpty()) throw invalid();
+        var selected=new LinkedHashSet<String>();
+        for (String id:input) {
+            if (id==null || id.isBlank() || id.length()>36 || !selected.add(id)) throw invalid();
+        }
+        return List.copyOf(selected);
+    }
+
+    FilterSummary apply(String runId,Apply input) {
+        if (input==null) throw invalid();
+        request(input.requestId());
+        var selected=ids(input.ruleIds()).stream().sorted().toList();
+        String hash=FilterStore.hash(store.encode(List.of(runId,selected)));
+        return publish(runId,input.requestId(),hash,selected,null);
+    }
+
+    BatchResult batch(Batch input) {
+        if (input==null) throw invalid();
+        request(input.requestId());
+        List<String> archives=ids(input.runIds()), selected=ids(input.ruleIds()).stream().sorted().toList();
+        String hash=FilterStore.hash(store.encode(List.of(archives.stream().sorted().toList(),selected)));
+        RequestIdentity identity=RequestIdentity.of(input.requestId());
+        isFirstVersion(identity,hash);
+        List<BatchItem> items=new ArrayList<>();
+        long completed=0,skipped=0,failed=0;
+        for (String archive:archives) {
+            String key=identity.key(archive);
+            try {
+                FilterSummary summary=publish(archive,key,hash,selected,identity);
+                if (summary==null) {skipped++; items.add(new BatchItem(archive,"SKIPPED",null,null,"没有适用规则"));}
+                else {completed++; items.add(new BatchItem(archive,"COMPLETE",summary.filterId(),null,null));}
+            } catch (ApiException e) {
+                if (e.code().equals("FILTER_REQUEST_CONFLICT")) throw e;
+                failed++;
+                items.add(new BatchItem(archive,"FAILED",null,e.code(),e.getMessage()));
+            } catch (DataAccessException e) {
+                failed++;
+                items.add(new BatchItem(archive,"FAILED",null,"FILTER_STORAGE_FAILED","过滤结果写入失败"));
+            }
+        }
+        return new BatchResult(items,completed,skipped,failed);
+    }
+
+    private Archive archive(String runId,boolean lock) {
+        var rows=store.jdbc.query("""
+            SELECT BCOMP_INDEX,QUERY_CONTEXT_JSON,PUBLISHED_AT,LAST_FILTER_ID,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT
+            FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?
+            """+(lock?" FOR UPDATE":""),(rs,n)->new Archive(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getLong(5),rs.getLong(6),rs.getLong(7)),runId);
+        if (rows.isEmpty()) throw ApiException.notFound("ARCHIVE_NOT_FOUND","全量差异存档不存在");
+        var archive=rows.get(0);
+        if (archive.published().compareTo(store.cutoff())<0) throw new ApiException(HttpStatus.GONE,"ARCHIVE_EXPIRED","全量差异存档已超过七天保留期");
+        return archive;
+    }
+
+    private Prior prior(String key,RequestIdentity batch,String runId) {
+        // The first successful item owns the external request key. Later batch items own per-archive keys.
+        // A first item's key can identify its own replay only on its original archive.
+        String externalKey=batch==null ? key : batch.externalId();
+        return store.jdbc.query("""
+            SELECT FILTER_ID,REQUEST_HASH FROM TSS_BCOMP_FILTER_RUN_NEW
+            WHERE STATE='COMPLETE' AND (REQUEST_ID=? OR (REQUEST_ID=? AND ARCHIVE_RUN_ID=?))
+            """,(rs,n)->new Prior(rs.getString(1),rs.getString(2)),key,externalKey,runId).stream().findFirst().orElse(null);
+    }
+
+    private FilterSummary replay(Prior previous,String hash) {
+        if (!previous.hash().equals(hash)) throw conflict();
+        return summary(previous.filterId());
+    }
+
+    private boolean isFirstVersion(RequestIdentity identity,String hash) {
+        var previous=store.jdbc.queryForList(
+            "SELECT DISTINCT REQUEST_HASH FROM TSS_BCOMP_FILTER_RUN_NEW WHERE REQUEST_ID=? OR REQUEST_ID LIKE ?",
+            String.class,identity.externalId(),identity.prefix()+"%");
+        if (previous.stream().anyMatch(value->!value.equals(hash))) throw conflict();
+        return previous.isEmpty();
+    }
+
+    private FilterSummary publish(String runId,String key,String hash,List<String> selected,RequestIdentity batch) {
+        try {
+            return store.tx.execute(tx->build(runId,key,hash,selected,batch));
+        } catch (DuplicateKeyException duplicate) {
+            // Inspect the committed winner in a fresh snapshot only after the failed writer has rolled back.
+            FilterSummary winner=store.reads.execute(tx->{
+                archive(runId,false);
+                Prior previous=prior(key,batch,runId);
+                if (previous!=null) return replay(previous,hash);
+                RequestIdentity identity=batch==null ? RequestIdentity.of(key) : batch;
+                if (!isFirstVersion(identity,hash) && batch!=null) return null;
+                throw duplicate;
+            });
+            if (winner!=null) return winner;
+            // A different archive won the first item of the same batch. Retry on a fresh write transaction.
+            return store.tx.execute(tx->build(runId,key,hash,selected,batch));
+        }
+    }
+
+    private FilterSummary build(String runId,String key,String hash,List<String> selected,RequestIdentity batch) {
+        Archive archive=archive(runId,true);
+        Prior previous=prior(key,batch,runId);
+        if (previous!=null) return replay(previous,hash);
+        RequestIdentity identity=batch==null ? RequestIdentity.of(key) : batch;
+        boolean first=isFirstVersion(identity,hash);
+        List<FilterRule> definitions=rules.snapshot(selected);
+        if (batch==null && definitions.size()!=selected.size()) throw DifferenceRules.missing();
+        var applicable=new ArrayList<FilterRule>();
+        for (FilterRule rule:definitions) {
+            if (!rule.configurationIds().contains(archive.configuration())) {
+                if (batch!=null) continue;
+                throw ApiException.unprocessable("FILTER_RULE_NOT_APPLICABLE","规则未绑定该归档配置",null);
+            }
+            if (!rule.enabled()) {
+                if (batch!=null) continue;
+                throw ApiException.unprocessable("FILTER_RULE_DISABLED","所选规则已停用",null);
+            }
+            applicable.add(rule);
+        }
+        if (applicable.isEmpty()) return null;
+        String storedKey=first ? identity.externalId() : key;
+        String filterId=UUID.randomUUID().toString();
+        String created=store.now();
+        ArchiveFilterPass pass=new ArchiveFilterPass(store,runId,filterId,archive.context(),applicable);
+        store.jdbc.update("""
+            INSERT INTO TSS_BCOMP_FILTER_RUN_NEW(FILTER_ID,ARCHIVE_RUN_ID,REQUEST_ID,REQUEST_HASH,STATE,CREATED_AT,RULES_JSON,
+            ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,FIELD_COUNTS_JSON)
+            VALUES(?,?,?,?,'BUILDING',?,?,?,?,?,'{}')
+            """,filterId,runId,storedKey,hash,created,store.encode(applicable),archive.onlyOrigin(),archive.onlyDestination(),archive.different());
+        pass.execute();
+        if (archive.onlyOrigin()!=pass.original[3] || archive.onlyDestination()!=pass.original[2] || archive.different()!=pass.original[4])
+            throw FilterStore.corrupt("ARCHIVE_ROW_INVALID");
+        store.jdbc.update("""
+            UPDATE TSS_BCOMP_FILTER_RUN_NEW SET STATE='COMPLETE',COMPLETED_AT=?,REMAINING_ONLY_ORIGIN_COUNT=?,
+            REMAINING_ONLY_DESTINATION_COUNT=?,REMAINING_DIFFERENT_COUNT=?,HIT_ROW_COUNT=?,EXCLUDED_ROW_COUNT=?,FIELD_COUNTS_JSON=?
+            WHERE FILTER_ID=?
+            """,store.now(),pass.remaining[3],pass.remaining[2],pass.remaining[4],pass.hitRows,pass.excludedRows,store.encode(pass.fieldCounts),filterId);
+        store.jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET LAST_FILTER_ID=? WHERE RUN_ID=?",filterId,runId);
+        return summary(filterId);
+    }
+
+    FilterSummary latest(String runId) {
+        return store.reads.execute(tx->{
+            String filterId=archive(runId,false).latest();
+            if (filterId==null) throw missing();
+            return summary(filterId);
+        });
+    }
+
+    FilterSummary get(String filterId) {
+        return store.reads.execute(tx->{
+            var ids=store.jdbc.queryForList("SELECT ARCHIVE_RUN_ID FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND STATE='COMPLETE'",String.class,filterId);
+            if (ids.isEmpty()) throw missing();
+            archive(ids.get(0),false);
+            return summary(filterId);
+        });
+    }
+
+    PageResult<FilterSummary> list(String runId,int page,int size) {
+        FilterStore.checkPage(page,size);
+        return store.reads.execute(tx->versionPage(runId,page,size));
+    }
+
+    private PageResult<FilterSummary> versionPage(String runId,int page,int size) {
+        archive(runId,false);
+        String where=" FROM TSS_BCOMP_FILTER_RUN_NEW WHERE ARCHIVE_RUN_ID=? AND STATE='COMPLETE'";
+        long count=store.jdbc.queryForObject("SELECT COUNT(*)"+where,Long.class,runId);
+        var query=store.dialect.page("SELECT FILTER_ID"+where+" ORDER BY CREATED_AT DESC,FILTER_ID",(long)page*size,size);
+        var args=new ArrayList<Object>(); args.add(runId); args.addAll(query.parameters());
+        return new PageResult<>(store.jdbc.queryForList(query.sql(),String.class,args.toArray()).stream().map(this::summary).toList(),page,size,count);
+    }
+
+    private FilterSummary summary(String id) {
+        var rows=store.jdbc.query("""
+            SELECT FILTER_ID,ARCHIVE_RUN_ID,CREATED_AT,COMPLETED_AT,RULES_JSON,FIELD_COUNTS_JSON,
+            ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,
+            REMAINING_ONLY_ORIGIN_COUNT,REMAINING_ONLY_DESTINATION_COUNT,REMAINING_DIFFERENT_COUNT,HIT_ROW_COUNT,EXCLUDED_ROW_COUNT
+            FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND STATE='COMPLETE'
+            """,(rs,n)->persisted(rs),id);
+        if (rows.isEmpty()) throw missing();
+        Persisted p=rows.get(0);
+        List<FilterRule> frozen;
+        Map<String,Long> counts;
+        try {
+            frozen=store.json.readValue(p.rules(),new TypeReference<>(){});
+            counts=store.json.readValue(p.counts(),new TypeReference<>(){});
+        } catch (JsonProcessingException e) { throw FilterStore.corrupt("ARCHIVE_ROW_INVALID"); }
+        var hits=new HashMap<String,Long>();
+        store.jdbc.query("SELECT RULE_ID,COUNT(*) FROM TSS_BCOMP_FILTER_HIT_NEW WHERE FILTER_ID=? GROUP BY RULE_ID",
+            rs->{ hits.put(rs.getString(1),rs.getLong(2)); },id);
+        var ruleHits=frozen.stream().map(r->new FilterSummary.RuleHit(r.ruleId(),r.name(),hits.getOrDefault(r.ruleId(),0L))).toList();
+        return new FilterSummary(p.filterId(),p.runId(),"COMPLETE",p.created(),p.completed(),p.originalOrigin(),p.originalDestination(),p.originalDifferent(),
+            p.remainingOrigin(),p.remainingDestination(),p.remainingDifferent(),p.hits(),p.excluded(),counts,frozen,ruleHits);
+    }
+    private static Persisted persisted(ResultSet rs) throws SQLException {
+        return new Persisted(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),
+            rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getLong(10),rs.getLong(11),rs.getLong(12),rs.getLong(13),rs.getLong(14));
+    }
+}

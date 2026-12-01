@@ -6,13 +6,14 @@ import type { DatabaseLabels } from '../database/labels'
 
 type RecoveryAction = { label: string; onClick: () => void }
 
-export function RecordQueryDialog({ request, names, isPending, data, error, blocked, recovery, onModeChange, onClose }: {
+export function RecordQueryDialog({ request, names, isPending, data, error, blocked, recovery, onModeChange, onClose, archive = false }: {
   request: RecordQueryRequest
   names: DatabaseLabels
   isPending: boolean
   data?: RecordQueryResult
   error?: string
   blocked: boolean
+  archive?: boolean
   recovery?: RecoveryAction
   onModeChange: (allFields: boolean) => void
   onClose: () => void
@@ -37,14 +38,14 @@ export function RecordQueryDialog({ request, names, isPending, data, error, bloc
     <header className="record-query-header">
       <div>
         <h2 id={titleId}>DB 查询</h2>
-        <p id={descriptionId}>按样本主键只读查询数据库当前记录。核对时的差异值保存在样本表格中。</p>
+        <p id={descriptionId}>{archive ? '按归档主键只读查询数据库当前记录。归档保留核对时的差异值。' : '按样本主键只读查询数据库当前记录。核对时的差异值保存在样本表格中。'}</p>
       </div>
       <button type="button" className="button ghost small" onClick={onClose}>关闭</button>
     </header>
     <div className="record-query-toolbar">
       <label><input type="checkbox" checked={request.allFields} disabled={blocked || isPending}
         onChange={event => onModeChange(event.target.checked)} />主表全部物理字段</label>
-      <span>{request.allFields ? '包含原 SQL 未投影的列' : request.type === '4' ? '显示主键与差异字段' : '显示主键与核对字段'}</span>
+      <span>{request.allFields ? '包含原 SQL 未投影的列' : request.type === '4' ? archive ? '显示主键与原始差异字段' : '显示主键与差异字段' : '显示主键与核对字段'}</span>
       {data && <time dateTime={data.queriedAt}>查询于 {new Date(data.queriedAt).toLocaleString('zh-CN', { hour12: false })}</time>}
     </div>
     <div className="record-query-body" aria-busy={isPending}>

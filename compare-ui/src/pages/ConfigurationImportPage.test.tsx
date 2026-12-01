@@ -116,7 +116,7 @@ test('shows a real zero-deletion cleanup response', async () => {
 
 test('invalidates configuration and all result caches after committed import and cleanup', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-  const keys = [['configurations', 'loan', 0], ['daily-results', '20261101', '', '', '', 0], ['daily-result', '8/20261101'], ['daily-field-patterns', '8/20261101', 'old-run'], ['daily-samples', '8/20261101', 'old-run', '3', null, 0], ['differences', '8/20261101/b1/D', 0]]
+  const keys = [['configurations', 'loan', 0], ['daily-results', '20261101', '', '', '', 0], ['daily-result', '8/20261101'], ['daily-field-patterns', '8/20261101', 'old-run'], ['daily-samples', '8/20261101', 'old-run', '3', null, 0], ['differences', '8/20261101/b1/D', 0], ['full-archives', {}, 0], ['full-archive', 'archive-run'], ['archive-filters', 'archive-run', 'latest'], ['archive-differences', 'archive-run', {}, '4']]
   for (const key of keys) client.setQueryData(key, { cached: true })
   client.setQueryData(['databases'], { cached: true })
   server.use(http.post('/api/configurations/import', () => HttpResponse.json({ ...imported, cacheRefreshed: false, warning: '配置已导入，但缓存刷新失败', cleanup })))
@@ -130,4 +130,16 @@ test('invalidates configuration and all result caches after committed import and
     view.unmount()
     client.clear()
   }
+})
+
+test('shows the dedicated full archive cleanup counts and retains rule definitions', async () => {
+  server.use(http.post('/api/configurations/import', () => HttpResponse.json({
+    ...imported, cleanup: { ...cleanup, deletedFullArchives: 3, deletedFullRecords: 714 }
+  })))
+  renderPage(<ConfigurationImportPage />, '/configurations/new')
+  await submitPastedImport()
+
+  const result = await screen.findByRole('region', { name: '历史结果清理' })
+  expect(result).toHaveTextContent('全量存档 3 次运行，归档差异明细 714 条')
+  expect(result).toHaveTextContent('差异规则与绑定保留')
 })

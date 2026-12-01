@@ -40,7 +40,7 @@ final class RecordQueryController {
         return service.query(index,date,input);
     }
 
-    private RecordQueryService.Request readRequest(HttpServletRequest request) {
+    RecordQueryService.Request readRequest(HttpServletRequest request) {
         try {
             byte[] bytes=request.getInputStream().readNBytes(MAX_BODY_BYTES+1);
             if (bytes.length>MAX_BODY_BYTES) throw invalid();

@@ -1,0 +1,208 @@
+package cn.sunline.tss.compare.result;
+
+import cn.sunline.tss.compare.api.*;
+import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import com.fasterxml.jackson.databind.*;
+import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.*;
+import org.springframework.jdbc.datasource.DataSourceTransactionManager;
+import org.springframework.stereotype.Repository;
+import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.support.TransactionTemplate;
+import javax.sql.DataSource;
+import java.time.Clock;
+import java.util.*;
+
+/** Immutable published archives; all derived views are joined to a specific completed filter version. */
+@Repository
+public class FullArchiveRepository {
+    private static final String ARCHIVE_BY_ID="SELECT * FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?";
+    private static final int MAX_EXACT_PATTERNS=127;
+    private final JdbcTemplate jdbc;
+    private final ObjectMapper json;
+    private final MetadataSqlDialect dialect;
+    private final Clock clock;
+    private final TransactionTemplate transaction;
+    private final TransactionTemplate queryTransaction;
+    private final JdbcTemplate queryJdbc;
+    @Autowired
+    public FullArchiveRepository(DataSource source,ObjectMapper json,MetadataSqlDialect dialect) {
+        this(source,json,dialect,Clock.systemDefaultZone());
+    }
+    FullArchiveRepository(DataSource source,ObjectMapper json,MetadataSqlDialect dialect,Clock clock) {
+        this.jdbc=new JdbcTemplate(source);jdbc.setQueryTimeout(30);
+        this.json=json.copy();
+        this.json.getFactory().setStreamReadConstraints(com.fasterxml.jackson.core.StreamReadConstraints.builder().maxStringLength(Integer.MAX_VALUE).build());
+        this.dialect=dialect;this.clock=clock;
+        transaction=new TransactionTemplate(new DataSourceTransactionManager(source));
+        transaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        transaction.setReadOnly(true);transaction.setTimeout(30);
+        queryJdbc=new JdbcTemplate(source);queryJdbc.setQueryTimeout(3);
+        queryTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
+        queryTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        queryTransaction.setReadOnly(true);queryTransaction.setTimeout(3);
+    }
+    private String cutoff() {return FullArchiveCleanup.cutoff(clock);}
+    public PageResult<DailyResultSummary> list(int page,int size,Long configurationId,String date) {
+        return transaction.execute(status->{
+            var where=new StringBuilder(" WHERE PUBLISHED_AT>=? AND DETAILS_EXPIRED='0'");
+            var args=new ArrayList<Object>();args.add(cutoff());
+            if(configurationId!=null){where.append(" AND BCOMP_INDEX=?");args.add(configurationId);}
+            if(date!=null){where.append(" AND RESULT_DATE=?");args.add(date);}
+            long count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW"+where,Long.class,args.toArray());
+            var pageSql=dialect.page("SELECT * FROM TSS_BCOMP_FULL_ARCHIVE_NEW"+where+" ORDER BY PUBLISHED_AT DESC,RUN_ID DESC",(long)page*size,size);
+            args.addAll(pageSql.parameters());
+            return new PageResult<>(jdbc.query(pageSql.sql(),DailyResultRepository.MAPPER,args.toArray()),page,size,count);
+        });
+    }
+    boolean exists(String runId) {
+        return jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",Long.class,runId)>0;
+    }
+    public DailyResultSummary exact(String runId) {return transaction.execute(status->find(runId));}
+    private DailyResultSummary find(String runId) {
+        var rows=jdbc.query(ARCHIVE_BY_ID,DailyResultRepository.MAPPER,runId);
+        if(rows.isEmpty())throw missing();
+        return requireUnexpired(rows.get(0));
+    }
+    private DailyResultSummary requireUnexpired(DailyResultSummary row) {
+        if("1".equals(row.detailsExpired())||row.publishedAt().compareTo(cutoff())<0)
+            throw new ApiException(HttpStatus.GONE,"ARCHIVE_EXPIRED","全量差异存档已超过七天保留期");
+        return row;
+    }
+    private static ApiException missing() {
+        return ApiException.notFound("ARCHIVE_NOT_FOUND","全量差异存档不存在或已清理");
+    }
+    private void requireFilter(String runId,String filterId) {
+        if(filterId==null)return;
+        Long count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND ARCHIVE_RUN_ID=? AND STATE='COMPLETE'",Long.class,filterId,runId);
+        if(count==0)throw ApiException.notFound("FILTER_NOT_FOUND","此存档的过滤版本不存在");
+    }
+    public DailyResultRepository.Samples samples(String runId,String type,String filterId,String view,String patternId,long page,int size) {
+        return transaction.execute(status->{
+            var summary=find(runId);requireFilter(runId,filterId);
+            boolean remaining=filterId!=null&&"remaining".equals(view);
+            boolean projectRemainingFields=remaining&&"4".equals(type);
+            var sql=new StringBuilder(" FROM TSS_BCOMP_FULL_RECORD_NEW r");
+            var args=new ArrayList<Object>();
+            if(filterId!=null){sql.append(" JOIN TSS_BCOMP_FILTER_DETAIL_NEW f ON f.DIFF_NO=r.DIFF_NO AND f.FILTER_ID=?");args.add(filterId);}
+            sql.append(" WHERE r.RUN_ID=? AND r.LINE_RESULT=?");args.add(runId);args.add(type);
+            if(filterId!=null&&!"all".equals(view)){sql.append(" AND f.EXCLUDED_FLAG=?");args.add("excluded".equals(view)?"1":"0");}
+            if(patternId!=null){sql.append(remaining?" AND f.REMAINING_PATTERN_ID=?":" AND r.PATTERN_ID=?");args.add(patternId);}
+            long total=jdbc.queryForObject("SELECT COUNT(*)"+sql,Long.class,args.toArray());
+            var pageSql=dialect.page("SELECT r.COMP_INDEX_STR,r.DETAIL_JSON,r.DIFF_NO"+(projectRemainingFields?",f.REMAINING_FIELDS_JSON":"")+sql+" ORDER BY r.DIFF_NO",Math.multiplyExact(page,size),size);
+            args.addAll(pageSql.parameters());
+            List<DailyResultRepository.Sample> rows=jdbc.query(pageSql.sql(),(rs,n)->{
+                JsonNode detail=read(rs.getString(2));
+                if(projectRemainingFields)detail=project(detail,fields(rs.getString(4)));
+                return new DailyResultRepository.Sample(rs.getString(1),detail,rs.getLong(3));
+            },args.toArray());
+            return new DailyResultRepository.Samples(summary,rows,page,size,total);
+        });
+    }
+    private JsonNode project(JsonNode original,List<String> remaining) {
+        if(!(original instanceof ObjectNode))throw corrupt();
+        ObjectNode detail=original.deepCopy();
+        var output=json.createArrayNode();
+        for(var field:original.path("fields"))if(remaining.contains(field.path("name").asText()))output.add(field);
+        detail.set("fields",output);
+        // Complete remaining names are retained even if the bounded field projection was truncated.
+        detail.set("queryFields",json.valueToTree(remaining));detail.put("queryFieldsAvailable",true);
+        return detail;
+    }
+    public List<DailyResultRepository.FieldPatternResult> patterns(String runId,String filterId,String view) {
+        return transaction.execute(status->{find(runId);requireFilter(runId,filterId);return patternsInside(runId,filterId,view);});
+    }
+    private List<DailyResultRepository.FieldPatternResult> patternsInside(String runId,String filterId,String view) {
+        List<DailyResultRepository.FieldPatternResult> patterns;
+        if(filterId!=null&&"remaining".equals(view)) {
+            patterns=jdbc.query("SELECT PATTERN_ID,FIELDS_JSON,DIFFERENT_COUNT FROM TSS_BCOMP_FILTER_PATTERN_NEW WHERE FILTER_ID=? ORDER BY DIFFERENT_COUNT DESC,PATTERN_ID",(rs,n)->new DailyResultRepository.FieldPatternResult(rs.getString(1),fields(rs.getString(2)),rs.getLong(3),rs.getLong(3),1),filterId);
+        } else {
+            String from=" FROM TSS_BCOMP_FULL_RECORD_NEW r"+(filterId==null?"":" JOIN TSS_BCOMP_FILTER_DETAIL_NEW f ON f.DIFF_NO=r.DIFF_NO AND f.FILTER_ID=?")+" WHERE r.RUN_ID=? AND r.LINE_RESULT='4'"+(filterId!=null&&"excluded".equals(view)?" AND f.EXCLUDED_FLAG='1'":"");
+            var args=new ArrayList<Object>();if(filterId!=null)args.add(filterId);args.add(runId);
+            patterns=jdbc.query("SELECT r.PATTERN_ID,COUNT(*)"+from+" GROUP BY r.PATTERN_ID ORDER BY COUNT(*) DESC,r.PATTERN_ID",(rs,n)->{
+                var one=dialect.limit("SELECT FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND PATTERN_ID=?",1);
+                var values=new ArrayList<Object>();values.add(runId);values.add(rs.getString(1));values.addAll(one.parameters());
+                String names=jdbc.queryForObject(one.sql(),String.class,values.toArray());
+                return new DailyResultRepository.FieldPatternResult(rs.getString(1),fields(names),rs.getLong(2),rs.getLong(2),1);
+            },args.toArray());
+        }
+        if(patterns.size()<=MAX_EXACT_PATTERNS)return patterns;
+        var result=new ArrayList<>(patterns.subList(0,MAX_EXACT_PATTERNS));long count=0;
+        for(int i=MAX_EXACT_PATTERNS;i<patterns.size();i++)count=Math.addExact(count,patterns.get(i).differentCount());
+        result.add(new DailyResultRepository.FieldPatternResult("__OTHER__",List.of(),count,count,patterns.size()-MAX_EXACT_PATTERNS));return List.copyOf(result);
+    }
+    DailyResultRepository.QueryRun queryRun(String runId) {
+        return queryTransaction.execute(status->queryRunInside(runId));
+    }
+    private DailyResultRepository.QueryRun queryRunInside(String runId) {
+        var rows=queryJdbc.query(ARCHIVE_BY_ID,(rs,n)->{
+            var summary=requireUnexpired(DailyResultRepository.MAPPER.mapRow(rs,n));
+            return new DailyResultRepository.QueryRun(summary,RecordQuerySnapshot.parse(json,rs.getString("QUERY_CONTEXT_JSON")));
+        },runId);
+        if(rows.isEmpty())throw missing();
+        return rows.get(0);
+    }
+    DailyResultRepository.QueryData recordQueryData(String runId,String type,long number) {
+        return queryTransaction.execute(status->{
+            var run=queryRunInside(runId);var context=run.context();
+            if(context==null)throw ApiException.unprocessable("KEY_LOOKUP_UNAVAILABLE",RecordQuerySnapshot.unavailableReason(),null);
+            var rows=queryJdbc.query("SELECT ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND LINE_RESULT=? AND DIFF_NO=?",(rs,n)->new String[]{rs.getString(1),rs.getString(2),rs.getString(3)},runId,type,number);
+            if(rows.isEmpty())throw ApiException.notFound("SAMPLE_NOT_FOUND","此差异记录不存在或已过期");
+            var row=rows.get(0);JsonNode a=row[0]==null?null:read(row[0]),b=row[1]==null?null:read(row[1]);
+            if(a!=null&&(!a.isArray()||a.size()!=context.fields().size())||b!=null&&(!b.isArray()||b.size()!=context.fields().size()))throw corrupt();
+            if((a==null)!= "2".equals(type)||(b==null)!= "3".equals(type))throw corrupt();
+            var keys=new ArrayList<RecordQuerySnapshot.Key>();
+            int keyBytes=0;
+            for(int i=0;i<context.fields().size();i++){
+                var f=context.fields().get(i);if(f.key()){
+                    String av=rawValue(a,i),bv=rawValue(b,i);keyBytes+=RecordQuerySnapshot.utf8Bytes(av)+RecordQuerySnapshot.utf8Bytes(bv);
+                    if(keyBytes>16384)throw ApiException.unprocessable("KEY_LOOKUP_UNAVAILABLE","此记录业务键过长，无法回查",null);
+                    keys.add(new RecordQuerySnapshot.Key(f,av,bv));
+                }
+            }
+            var names=new HashSet<>(fields(row[2]));
+            if(!"4".equals(type))context.fields().forEach(f->names.add(f.name()));
+            var targets=new ArrayList<DailyResultRepository.QueryTarget>();var s=run.summary();
+            if(!"2".equals(type))targets.add(DailyResultRepository.queryTarget(queryJdbc,true,s.originDatabaseId(),s.originDatabaseName()));
+            if(!"3".equals(type))targets.add(DailyResultRepository.queryTarget(queryJdbc,false,s.destinationDatabaseId(),s.destinationDatabaseName()));
+            return new DailyResultRepository.QueryData(context,new RecordQuerySnapshot.Sample(List.copyOf(keys),Set.copyOf(names)),List.copyOf(targets));
+        });
+    }
+    private String rawValue(JsonNode array,int pos) {
+        if(array==null||array.get(pos).isNull())return null;
+        if(!array.get(pos).isTextual())throw corrupt();return array.get(pos).textValue();
+    }
+    record ExportSnapshot(DailyResultSummary summary,String filterId,JsonNode filter,Map<String,Long> fields,List<Map<String,Object>> hits) {
+        String versionLabel() {return filterId==null?"raw":filterId;}
+    }
+    ExportSnapshot export(String runId,String filterId) {
+        return transaction.execute(status->{
+            var summary=find(runId);requireFilter(runId,filterId);
+            var counts=new TreeMap<String,Long>();var hits=new ArrayList<Map<String,Object>>();JsonNode filter=null;
+            if(filterId==null){
+                jdbc.query("SELECT FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID=? AND LINE_RESULT='4'",(RowCallbackHandler)rs->fields(rs.getString(1)).forEach(f->counts.merge(f,1L,Math::addExact)),runId);
+            } else {
+                var data=jdbc.queryForMap("SELECT * FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",filterId);
+                var node=json.createObjectNode();
+                for(String key:List.of("ORIGINAL_ONLY_ORIGIN_COUNT","ORIGINAL_ONLY_DESTINATION_COUNT","ORIGINAL_DIFFERENT_COUNT","REMAINING_ONLY_ORIGIN_COUNT","REMAINING_ONLY_DESTINATION_COUNT","REMAINING_DIFFERENT_COUNT","HIT_ROW_COUNT","EXCLUDED_ROW_COUNT"))node.put(key,((Number)data.get(key)).longValue());
+                var fieldCounts=read(jdbc.queryForObject("SELECT FIELD_COUNTS_JSON FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",String.class,filterId));
+                fieldCounts.fields().forEachRemaining(e->{if(!e.getValue().canConvertToLong())throw corrupt();counts.put(e.getKey(),e.getValue().longValue());});
+                var rules=read(jdbc.queryForObject("SELECT RULES_JSON FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",String.class,filterId));
+                var byRule=new HashMap<String,Long>();jdbc.query("SELECT RULE_ID,COUNT(*) FROM TSS_BCOMP_FILTER_HIT_NEW WHERE FILTER_ID=? GROUP BY RULE_ID",(RowCallbackHandler)rs->byRule.put(rs.getString(1),rs.getLong(2)),filterId);
+                for(var rule:rules)hits.add(Map.of("name",rule.path("name").asText(),"conditionSql",rule.path("conditionSql").asText(),"action",rule.path("action").asText(),"version",rule.path("version").asLong(),"count",byRule.getOrDefault(rule.path("ruleId").asText(),0L)));
+                filter=node;
+            }
+            return new ExportSnapshot(summary,filterId,filter,Map.copyOf(counts),List.copyOf(hits));
+        });
+    }
+    private JsonNode read(String value) {
+        try{return RecordQuerySnapshot.read(json,value);}catch(java.io.IOException|IllegalArgumentException error){throw corrupt();}
+    }
+    private List<String> fields(String value) {
+        JsonNode node=read(value);if(!node.isArray())throw corrupt();var result=new ArrayList<String>();
+        for(var name:node){if(!name.isTextual())throw corrupt();result.add(name.textValue());}return List.copyOf(result);
+    }
+    private static ApiException corrupt(){return ApiException.unprocessable("ARCHIVE_ROW_INVALID","存档记录格式不完整，请重新比对",null);}
+}

@@ -60,7 +60,12 @@ final class RecordQueryService implements AutoCloseable {
     record Context(boolean available,String unavailableReason,List<Key> keys,String originSql,String destinationSql) {}
 
     Context context(long index,String date,String version) {
-        var run=repository.queryRun(index,date,version);
+        return context(repository.queryRun(index,date,version));
+    }
+
+    Context archiveContext(String runId) { return context(repository.archives().queryRun(runId)); }
+
+    private Context context(DailyResultRepository.QueryRun run) {
         var context=run.context();
         if (context==null) return new Context(false,RecordQuerySnapshot.unavailableReason(),List.of(),null,null);
         var keys=context.keys().stream().map(field -> new Key(field.name(),field.label())).toList();
@@ -69,12 +74,22 @@ final class RecordQueryService implements AutoCloseable {
     }
 
     RecordQueryResponse query(long index,String date,Request request) {
+        return query(request,()->repository.recordQueryData(index,date,request.version(),request.type(),request.sampleNo()),
+            ()->{repository.requireCurrentQueryRun(index,date,request.version());return null;});
+    }
+
+    RecordQueryResponse archiveQuery(String runId,Request request) {
+        return query(request,()->repository.archives().recordQueryData(runId,request.type(),request.sampleNo()),
+            ()->{repository.archives().exact(runId);return null;});
+    }
+
+    private RecordQueryResponse query(Request request,Callable<DailyResultRepository.QueryData> load,Callable<Void> check) {
         long deadline=System.nanoTime()+totalTimeoutNanos;
         int pending="4".equals(request.type())?2:1;
         if (!slots.tryAcquire(pending)) throw busy();
         var jobs=new ArrayList<Job>(2);
         try {
-            var data=readMetadata(deadline,()->repository.recordQueryData(index,date,request.version(),request.type(),request.sampleNo()));
+            var data=readMetadata(deadline,load);
             for (var target:data.targets()) {
                 var source=target.origin()?data.context().origin():data.context().destination();
                 if (!matches(target.database(),source.fingerprint()))
@@ -96,10 +111,7 @@ final class RecordQueryService implements AutoCloseable {
             }
             var sides=new ArrayList<RecordQueryResponse.Side>(jobs.size());
             for (var job:jobs) sides.add(await(job,queryDeadline));
-            readMetadata(deadline,()->{
-                repository.requireCurrentQueryRun(index,date,request.version());
-                return null;
-            });
+            readMetadata(deadline,check);
             return new RecordQueryResponse(queriedAt,request.allFields(),List.copyOf(sides));
         } catch (RejectedExecutionException error) {
             throw busy();

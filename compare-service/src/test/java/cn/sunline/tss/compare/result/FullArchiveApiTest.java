@@ -1,0 +1,210 @@
+package cn.sunline.tss.compare.result;
+
+import cn.sunline.tss.compare.api.ApiExceptionHandler;
+import cn.sunline.tss.compare.metadata.*;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.*;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.AbstractDataSource;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
+import java.time.*;
+import java.util.ArrayList;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicBoolean;
+import static org.assertj.core.api.Assertions.*;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+class FullArchiveApiTest {
+    DriverManagerDataSource source; JdbcTemplate jdbc; FullArchiveRepository archives; MockMvc mvc;
+    static final Clock CLOCK=Clock.fixed(Instant.parse("2026-12-01T04:00:00Z"),ZoneId.of("Asia/Shanghai"));
+    @BeforeEach void setup() {
+        source=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=500","sa","");
+        new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
+        jdbc=new JdbcTemplate(source);
+        archives=new FullArchiveRepository(source,new ObjectMapper(),MetadataSqlDialect.forType(MetadataDbType.GAUSSDB),CLOCK);
+        mvc=MockMvcBuilders.standaloneSetup(new FullArchiveController(archives,null,new ObjectMapper()))
+            .setControllerAdvice(new ApiExceptionHandler()).build();
+        header("run1","20261201110000"); header("run2","20261201120000");
+        record("run1",2147483650L,"[\"amount\",\"name\"]"); record("run2",1,"[\"amount\",\"name\"]");
+    }
+    void header(String run,String published) {
+        jdbc.update("INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,FULL_ARCHIVE_VERSION) VALUES(34,'20261117',?,'20261201','b','D','table',1,1,0,0,0,1,-1,0,0,1,?,1)",run,published);
+    }
+    void record(String run,long no,String fields) {
+        jdbc.update("INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,FIELDS_JSON,DETAIL_JSON,PATTERN_ID) VALUES(?,?,'4','key',?,?,?)",run,no,fields,
+            "{\"fields\":[{\"name\":\"amount\",\"originValue\":\"1\",\"destinationValue\":\"1.1\"},{\"name\":\"name\",\"originValue\":\"a\",\"destinationValue\":\"b\"}],\"queryFieldsAvailable\":true,\"queryFields\":[\"id\",\"amount\",\"name\"]}","a".repeat(64));
+    }
+    @Test void ordinarySampleRetentionCannotShortenIndependentSevenDayFullArchives() {
+        jdbc.update("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,FULL_ARCHIVE_VERSION) SELECT BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,FULL_ARCHIVE_VERSION FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='run2'");
+        var repository=new DailyResultRepository(jdbc.getDataSource(),new ObjectMapper());
+        assertThat(repository.expire("20261202120000")).isZero();
+        assertThat(repository.exact(34,"20261117").detailsExpired()).isEqualTo("0");
+        assertThat(archives.exact("run2").differentSamples()).isEqualTo(1);
+    }
+
+    @Test void listsAllSameDayVersionsWithoutCurrentConfigurationOrDailyRows() throws Exception {
+        mvc.perform(get("/api/full-archives").param("configurationId","34").param("date","20261117").param("size","1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2))
+            .andExpect(jsonPath("$.items[0].runId").value("run2"));
+        mvc.perform(get("/api/full-archives/run1/differences").param("type","4"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(2147483650L));
+    }
+    @Test void expiredArchiveIsHiddenAndDirectReadIsGoneEvenBeforeCleanup() throws Exception {
+        header("expired","20261124115959");header("boundary","20261124120000");
+        mvc.perform(get("/api/full-archives")).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(3));
+        mvc.perform(get("/api/full-archives/expired")).andExpect(status().isGone()).andExpect(jsonPath("$.code").value("ARCHIVE_EXPIRED"));
+        mvc.perform(get("/api/full-archives/boundary")).andExpect(status().isOk());
+    }
+
+    @Test void archiveGetsReadWhileFilterVersionPublicationHoldsTheArchiveRowLock() throws Exception {
+        filter();
+        try(var connection=source.getConnection();var statement=connection.createStatement()) {
+            connection.setAutoCommit(false);
+            statement.executeUpdate("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET LAST_FILTER_ID='f1' WHERE RUN_ID='run1'");
+            try {
+                mvc.perform(get("/api/full-archives/run1/differences").param("type","4").param("filterId","f1"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(2147483650L));
+                mvc.perform(get("/api/full-archives/run1/field-patterns").param("filterId","f1"))
+                    .andExpect(status().isOk()).andExpect(jsonPath("$[0].fields[0]").value("name"));
+                mvc.perform(get("/api/full-archives/run1/filter-export").param("filterId","f1")).andExpect(status().isOk());
+            } finally {
+                connection.rollback();
+            }
+        }
+    }
+
+    @Test void listCountAndPageSeeTheSameSnapshotDuringPublication() {
+        var observed=afterSelect("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW",
+            ()->header("published-between-reads","20261201115900"));
+        var page=observed.list(0,20,null,null);
+        assertThat(page.total()).isEqualTo(2);
+        assertThat(page.items()).extracting(DailyResultSummary::runId).containsExactly("run2","run1");
+        assertThat(archives.list(0,20,null,null).total()).isEqualTo(3);
+    }
+
+    @Test void queryContextCanReadTheArchiveSnapshotWhileCleanupRemovesTheOriginal() {
+        var observed=afterSelect("SELECT * FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",
+            ()->jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='run1'"));
+        assertThat(observed.queryRun("run1").summary().runId()).isEqualTo("run1");
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='run1'",Long.class)).isZero();
+    }
+
+    private FullArchiveRepository afterSelect(String prefix,Runnable write) {
+        var written=new AtomicBoolean();
+        var observed=new AbstractDataSource() {
+            @Override public Connection getConnection() throws SQLException {
+                var connection=source.getConnection();
+                return (Connection)Proxy.newProxyInstance(Connection.class.getClassLoader(),new Class<?>[]{Connection.class},(proxy,method,args)->{
+                    Object result=invoke(connection,method,args);
+                    if(!(result instanceof PreparedStatement statement) || !((String)args[0]).startsWith(prefix)) return result;
+                    return Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(),new Class<?>[]{PreparedStatement.class},(p,m,params)->{
+                        Object selected=invoke(statement,m,params);
+                        if(m.getName().equals("executeQuery")&&written.compareAndSet(false,true)) write.run();
+                        return selected;
+                    });
+                });
+            }
+            @Override public Connection getConnection(String username,String password) throws SQLException {return getConnection();}
+        };
+        return new FullArchiveRepository(observed,new ObjectMapper(),MetadataSqlDialect.forType(MetadataDbType.GAUSSDB),CLOCK);
+    }
+
+    private static Object invoke(Object target,Method method,Object[] args) throws Throwable {
+        try {return method.invoke(target,args);}
+        catch(InvocationTargetException error) {throw error.getCause();}
+    }
+    void filter() {
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_RUN_NEW(FILTER_ID,ARCHIVE_RUN_ID,REQUEST_ID,REQUEST_HASH,STATE,CREATED_AT,RULES_JSON,FIELD_COUNTS_JSON) VALUES('f1','run1','request','hash','COMPLETE','20261201120100','[]','{\"name\":1}')");
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_DETAIL_NEW VALUES('f1',2147483650,'4','0','[\"name\"]',?)","b".repeat(64));
+        jdbc.update("INSERT INTO TSS_BCOMP_FILTER_PATTERN_NEW VALUES('f1',?,'[\"name\"]',1)","b".repeat(64));
+    }
+    @Test void fieldExemptionChangesDerivedProjectionButPreservesOriginalAndArchiveBoundary() throws Exception {
+        filter();
+        mvc.perform(get("/api/full-archives/run1/differences").param("type","4").param("filterId","f1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+            .andExpect(jsonPath("$.items[0].detail.fields.length()").value(1))
+            .andExpect(jsonPath("$.items[0].detail.fields[0].name").value("name"));
+        mvc.perform(get("/api/full-archives/run1/differences").param("type","4"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].detail.fields.length()").value(2));
+        mvc.perform(get("/api/full-archives/run2/differences").param("type","4").param("filterId","f1"))
+            .andExpect(status().isNotFound());
+        mvc.perform(get("/api/full-archives/run1/field-patterns").param("filterId","f1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$[0].fields[0]").value("name"));
+    }
+    @Test void excludedViewShowsOriginalFieldsAndRemainingViewOmitsRecord() throws Exception {
+        filter();jdbc.update("UPDATE TSS_BCOMP_FILTER_DETAIL_NEW SET EXCLUDED_FLAG='1',REMAINING_FIELDS_JSON='[]'");
+        mvc.perform(get("/api/full-archives/run1/differences").param("type","4").param("filterId","f1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(0));
+        mvc.perform(get("/api/full-archives/run1/differences").param("type","4").param("filterId","f1").param("view","excluded"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+            .andExpect(jsonPath("$.items[0].detail.fields.length()").value(2));
+    }
+
+    @Test void allViewUsesOriginalPatternAndOriginalFieldsOnPartiallyExemptRows() throws Exception {
+        filter();
+        mvc.perform(get("/api/full-archives/run1/field-patterns").param("filterId","f1").param("view","all"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$[0].patternId").value("a".repeat(64)))
+            .andExpect(jsonPath("$[0].fields[0]").value("amount"))
+            .andExpect(jsonPath("$[0].fields[1]").value("name"));
+        mvc.perform(get("/api/full-archives/run1/differences").param("type","4").param("filterId","f1")
+                .param("view","all").param("patternId","a".repeat(64)))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
+            .andExpect(jsonPath("$.items[0].detail.fields[0].name").value("amount"))
+            .andExpect(jsonPath("$.items[0].detail.fields[1].name").value("name"));
+    }
+
+    @Test void the128thCombinationIsRepresentedByOther() throws Exception {
+        var rows=new ArrayList<Object[]>();
+        for(int i=0;i<127;i++) rows.add(new Object[]{i+2L,"[\"f"+i+"\"]",String.format(java.util.Locale.ROOT,"%064x",i)});
+        jdbc.batchUpdate("""
+            INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,FIELDS_JSON,DETAIL_JSON,PATTERN_ID)
+            VALUES('run2',?,'4',?,'{}',?)
+            """,rows);
+        mvc.perform(get("/api/full-archives/run2/field-patterns"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.length()").value(128))
+            .andExpect(jsonPath("$[127].patternId").value("__OTHER__"))
+            .andExpect(jsonPath("$[127].differentCount").value(1))
+            .andExpect(jsonPath("$[127].collapsedPatternCount").value(1));
+    }
+    @Test void filtersExportsPreserveExactLongCountsAndFrozenRules() throws Exception {
+        filter();
+        byte[] bytes=mvc.perform(get("/api/full-archives/run1/filter-export").param("filterId","f1"))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        try(var book=new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bytes))) {
+            assertThat(book.getSheet("统计")).isNotNull();assertThat(book.getSheet("字段统计")).isNotNull();assertThat(book.getSheet("规则命中")).isNotNull();
+            assertThat(book.getSheet("字段统计").getRow(1).getCell(0).getStringCellValue()).isEqualTo("name");
+        }
+    }
+
+    @Test void exportIdentifiesTheRunAndSelectedVersionInFilenameAndWorkbook() throws Exception {
+        filter();
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_FILTER_RUN_NEW(FILTER_ID,ARCHIVE_RUN_ID,REQUEST_ID,REQUEST_HASH,STATE,CREATED_AT,RULES_JSON,FIELD_COUNTS_JSON)
+            VALUES('f2','run1','request-2','hash-2','COMPLETE','20261201120200','[]','{}')
+            """);
+        for(String version:new String[]{"f1","f2","raw"}) {
+            var request=get("/api/full-archives/run1/filter-export");
+            if(!"raw".equals(version)) request.param("filterId",version);
+            var bytes=mvc.perform(request).andExpect(status().isOk())
+                .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers.header()
+                    .string("Content-Disposition","attachment; filename=\"full-archive-run1-"+version+".xlsx\""))
+                .andReturn().getResponse().getContentAsByteArray();
+            try(var book=new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bytes))) {
+                var labels=new java.util.HashMap<String,String>();
+                for(var row:book.getSheet("统计")) labels.put(row.getCell(0).getStringCellValue(),row.getCell(1).toString());
+                assertThat(labels).containsEntry("运行版本","run1").containsEntry("过滤版本",version);
+            }
+        }
+    }
+}

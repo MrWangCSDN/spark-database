@@ -2,11 +2,13 @@ package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import cn.sunline.tss.compare.result.FullArchiveCleanup;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.core.RowMapper;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Repository;
@@ -19,13 +21,21 @@ import java.util.ArrayList;
 import java.util.Locale;
 import java.io.Reader;
 import java.time.Clock;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.Objects;
 
 @Repository
 public class ConfigurationRepository {
     private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String BASIC_COLUMNS="BCOMP_INDEX,BCOMP_NAME,BCOMP_MODULE,BCOMP_MEMO,BCOMP_RANGE,BCOMP_TIME_NODE,"
+        +"BCOMP_STATE,BCOMP_PARTITION_NUM,BCOMP_DATE_MODE,BCOMP_MAX_PARTITION_NUM,SOURCE_TABLE_NAME,CONFIGURATION_NAME,"
+        +"CONFIGURATION_SCOPE,BCOMP_SAMPLE_LIMIT";
+    private static final RowMapper<BasicConfiguration> BASIC_MAPPER=(rs,n)->{
+        int sampleLimit=rs.getInt(14);
+        Integer storedLimit=rs.wasNull()?null:sampleLimit;
+        return new BasicConfiguration(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),
+            rs.getString(6),rs.getString(7),(Integer)rs.getObject(8),rs.getString(9),MaxPartitionNum.fromMetadata(rs.getObject(10)),
+            rs.getString(11),rs.getString(12),rs.getString(13),storedLimit);
+    };
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final MetadataSqlDialect dialect;
@@ -44,8 +54,8 @@ public class ConfigurationRepository {
     }
 
     ConfigurationDetail find(long index){
-        List<BasicConfiguration> basics=jdbc.query("SELECT BCOMP_INDEX,BCOMP_NAME,BCOMP_MODULE,BCOMP_MEMO,BCOMP_RANGE,BCOMP_TIME_NODE,BCOMP_STATE,BCOMP_PARTITION_NUM,BCOMP_DATE_MODE,BCOMP_MAX_PARTITION_NUM,SOURCE_TABLE_NAME,CONFIGURATION_NAME,CONFIGURATION_SCOPE FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",
-            (rs,n)->new BasicConfiguration(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),rs.getString(7),(Integer)rs.getObject(8),rs.getString(9),MaxPartitionNum.fromMetadata(rs.getObject(10)),rs.getString(11),rs.getString(12),rs.getString(13)),index);
+        List<BasicConfiguration> basics=jdbc.query("SELECT "+BASIC_COLUMNS+" FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",
+            BASIC_MAPPER,index);
         if(basics.isEmpty())return null;
         TableSqlConfiguration sql=jdbc.queryForObject("SELECT ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL,RECORD_QUERY_CONFIG FROM TSS_BCOMP_TABLE_SQL_NEW WHERE BCOMP_INDEX=?",
             (rs,n)->new TableSqlConfiguration(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4),readMapping(rs.getString(5))),index);
@@ -64,15 +74,17 @@ public class ConfigurationRepository {
             parameters.add(filter);parameters.add(filter);parameters.add(filter);
         }
         Long total=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_CONF_NEW"+where,Long.class,parameters.toArray());
-        var pageSql=dialect.page("SELECT BCOMP_INDEX,BCOMP_NAME,BCOMP_MODULE,BCOMP_MEMO,BCOMP_RANGE,BCOMP_TIME_NODE,BCOMP_STATE,BCOMP_PARTITION_NUM,BCOMP_DATE_MODE,BCOMP_MAX_PARTITION_NUM,SOURCE_TABLE_NAME,CONFIGURATION_NAME,CONFIGURATION_SCOPE FROM TSS_BCOMP_CONF_NEW"+where+" ORDER BY BCOMP_INDEX",(long)page*size,size);
+        var pageSql=dialect.page("SELECT "+BASIC_COLUMNS+" FROM TSS_BCOMP_CONF_NEW"+where+" ORDER BY BCOMP_INDEX",(long)page*size,size);
         parameters.addAll(pageSql.parameters());
-        List<BasicConfiguration> items=jdbc.query(pageSql.sql(),
-            (rs,n)->new BasicConfiguration(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),rs.getString(7),(Integer)rs.getObject(8),rs.getString(9),MaxPartitionNum.fromMetadata(rs.getObject(10)),rs.getString(11),rs.getString(12),rs.getString(13)),parameters.toArray());
+        List<BasicConfiguration> items=jdbc.query(pageSql.sql(),BASIC_MAPPER,parameters.toArray());
         return new PageResult<>(items,page,size,total==null?0:total);
     }
 
     boolean inUse(long index){Integer count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW WHERE BCOMP_INDEX=? AND TASK_STATE IN ('1','2')",Integer.class,index);return count!=null&&count>0;}
     boolean databasesExist(long oldId,long newId){Integer count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID IN (?,?)",Integer.class,oldId,newId);return count!=null&&count==(oldId==newId?1:2);}
+    void updateSampleLimit(long index,Integer limit) {
+        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=? WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",limit,index);
+    }
 
     record ImportOutcome(AxonConfigScriptParser.ParseResult counts,ResultCleanupSummary cleanup) {}
 
@@ -86,8 +98,13 @@ public class ConfigurationRepository {
                 jdbc.query("SELECT BCOMP_INDEX,SOURCE_TABLE_NAME,CONFIGURATION_NAME,CONFIGURATION_SCOPE FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_TYPE='2'",
                     (org.springframework.jdbc.core.RowCallbackHandler)rs->metadata.put(rs.getLong(1),new String[]{rs.getString(2),rs.getString(3),rs.getString(4)}));
                 var limits=new HashMap<Long,Integer>();
-                jdbc.query("SELECT BCOMP_INDEX,BCOMP_MAX_PARTITION_NUM FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_TYPE='2'",
-                    (org.springframework.jdbc.core.RowCallbackHandler)rs->limits.put(rs.getLong(1),MaxPartitionNum.fromMetadata(rs.getObject(2))));
+                var sampleLimits=new HashMap<Long,Integer>();
+                jdbc.query("SELECT BCOMP_INDEX,BCOMP_MAX_PARTITION_NUM,BCOMP_SAMPLE_LIMIT FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_TYPE='2'",rs->{
+                    long index=rs.getLong(1);
+                    limits.put(index,MaxPartitionNum.fromMetadata(rs.getObject(2)));
+                    int sampleLimit=rs.getInt(3);
+                    if(!rs.wasNull()) sampleLimits.put(index,sampleLimit);
+                });
                 var parsed=parser.parse(reader,command->{
                     if(command.kind()==AxonConfigScriptParser.Kind.CLEAR)jdbc.update("DELETE FROM "+command.value());
                     else jdbc.update(command.value(),command.parameters().toArray());
@@ -109,11 +126,14 @@ public class ConfigurationRepository {
                     .filter(entry->!parsed.explicitMaxPartitionIndexes().contains(entry.getKey()))
                     .map(entry->new Object[]{entry.getValue(),entry.getKey()}).toList();
                 if(!legacyLimits.isEmpty()) jdbc.batchUpdate("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_MAX_PARTITION_NUM=? WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",legacyLimits);
+                // Explicit script values are validated as non-null integers. NULL identifies an omitted limit.
+                if(!sampleLimits.isEmpty()) {
+                    var savedLimits=sampleLimits.entrySet().stream().map(entry->new Object[]{entry.getValue(),entry.getKey()}).toList();
+                    jdbc.batchUpdate("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=? WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2' AND BCOMP_SAMPLE_LIMIT IS NULL",savedLimits);
+                }
                 for(var entry:metadata.entrySet()) jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET SOURCE_TABLE_NAME=COALESCE(SOURCE_TABLE_NAME,?),CONFIGURATION_NAME=COALESCE(CONFIGURATION_NAME,?),CONFIGURATION_SCOPE=COALESCE(CONFIGURATION_SCOPE,?) WHERE BCOMP_INDEX=?",entry.getValue()[0],entry.getValue()[1],entry.getValue()[2],entry.getKey());
                 jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET SOURCE_TABLE_NAME=COALESCE(SOURCE_TABLE_NAME,BCOMP_NAME),CONFIGURATION_NAME=COALESCE(CONFIGURATION_NAME,BCOMP_NAME)");
-                String cutoff=LocalDateTime.now(clock).minusDays(ResultHistoryCleanup.RETENTION_DAYS)
-                    .format(DateTimeFormatter.ofPattern("yyyyMMddHHmmss"));
-                return new ImportOutcome(parsed,ResultHistoryCleanup.clean(jdbc,cutoff));
+                return new ImportOutcome(parsed,ResultHistoryCleanup.clean(jdbc,FullArchiveCleanup.cutoff(clock)));
             });
         } catch(cn.sunline.tss.compare.api.ApiException exception){throw exception;}
         catch(DataAccessException exception){throw cn.sunline.tss.compare.api.ApiException.unprocessable("CONFIG_SCRIPT_EXECUTION_FAILED","配置导入或历史结果清理失败，均未提交，请检查数据库表结构、约束或执行日志",exception);}

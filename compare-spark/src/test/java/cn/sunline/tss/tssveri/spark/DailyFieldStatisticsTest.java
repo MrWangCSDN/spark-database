@@ -52,7 +52,8 @@ class DailyFieldStatisticsTest {
     @Test void upgradesBothMetadataDialectsWithoutRepeatingExistingConfigurationReviserMigration() throws Exception {
         for(String dialect:List.of("new","gdb")) {
             String mode=dialect.equals("new")?"PostgreSQL":"MySQL";
-            try(var c=DriverManager.getConnection("jdbc:h2:mem:"+UUID.randomUUID()+";MODE="+mode,"sa","");var statement=c.createStatement()) {
+            String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE="+mode;
+            try(var c=DriverManager.getConnection(url,"sa","");var statement=c.createStatement()) {
                 String old=Files.readString(Path.of("../sql/create_bcomp_"+dialect+".sql")).split("-- 批次历史",2)[0];
                 String textType=dialect.equals("new")?"TEXT":"LONGTEXT";
                 // The GDB schema has the same batch boundary but its comment can differ.
@@ -70,24 +71,49 @@ class DailyFieldStatisticsTest {
                 }
                 statement.execute("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,REVISER_NAME) VALUES(1,'preserved','原负责人')");
                 statement.execute("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT) VALUES(1,'20261118','old','20261118','old','A',1,1,1,0,0,0,0,0,0,0,'20261118000000')");
-                for(String migration:List.of("field_counts","result_reviser","full_details","configuration_identity","record_query_context")) {
+                for(String migration:List.of("field_counts","result_reviser","full_details","configuration_identity","record_query_context","full_archive_filters")) {
                     String sql=Files.readString(Path.of("../sql/add_bcomp_"+migration+"_"+dialect+".sql"));
                     // H2's MySQL mode accepts BEGIN for the vendor START TRANSACTION wrapper.
                     RunScript.execute(c,new java.io.StringReader(sql.replace("START TRANSACTION;","BEGIN;")));
                 }
-                try(var rows=statement.executeQuery("SELECT FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,REVISER_NAME,QUERY_CONTEXT_JSON FROM TSS_BCOMP_RESULT_NEW")) {
-                    rows.next();assertEquals(0,rows.getInt(1));assertEquals(0,rows.getInt(2));assertNull(rows.getString(3));assertNull(rows.getString(4));
+                try(var rows=statement.executeQuery("SELECT FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,REVISER_NAME,QUERY_CONTEXT_JSON,FULL_ARCHIVE_VERSION FROM TSS_BCOMP_RESULT_NEW")) {
+                    rows.next();assertEquals(0,rows.getInt(1));assertEquals(0,rows.getInt(2));assertNull(rows.getString(3));assertNull(rows.getString(4));assertEquals(0,rows.getInt(5));
                 }
                 try(var rows=statement.executeQuery("SELECT BCOMP_NAME,REVISER_NAME FROM TSS_BCOMP_CONF_NEW")) {
                     rows.next();assertEquals("preserved",rows.getString(1));assertEquals("原负责人",rows.getString(2));
+                }
+                try(var rows=statement.executeQuery("SELECT RUN_ID FROM TSS_BCOMP_FULL_ARCHIVE_NEW")) {
+                    assertFalse(rows.next());
                 }
                 insertTask(statement,"new");
                 String[] args=new String[21];args[6]="1";args[7]="20261118";args[8]="new";args[9]="A";args[20]="20261118";
                 var result=new ResultAggregate(0);
                 result.difference("4","key",List.of("value"),()->{throw new AssertionError();});
                 DailyResultPublisher.publish(c,args,new DailyResultPublisher.Context("table","dept",null,null,null,null),result);
-                try(var rows=statement.executeQuery("SELECT FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE FROM TSS_BCOMP_RESULT_NEW")) {
-                    rows.next();assertEquals(1,rows.getInt(1));assertEquals(1,rows.getInt(2));
+                try(var rows=statement.executeQuery("SELECT FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,FULL_ARCHIVE_VERSION FROM TSS_BCOMP_RESULT_NEW")) {
+                    rows.next();assertEquals(1,rows.getInt(1));assertEquals(1,rows.getInt(2));assertEquals(0,rows.getInt(3));
+                }
+                String run=UUID.randomUUID().toString();
+                args[8]="full";
+                insertTask(statement,"full");
+                FullDifferenceStage.start(c,run,args);
+                var winner=new FullDifferenceStage.PartitionManifest(0,1);
+                winner.totals.countDifference("4",List.of("value"),1);
+                try(var attempt=DriverManager.getConnection(url,"sa","");var writer=new FullDifferenceStage.Writer(attempt,run,0,1)) {
+                    var row=SampleRow.of("[\"key\"]","4",List.of("value"),new String[]{"a"},new String[]{"b"},List.of("value"));
+                    writer.append(row,new FieldPattern(List.of("value")),1,new String[]{"a"},new String[]{"b"});
+                    writer.flush();
+                }
+                DailyResultPublisher.publishFull(c,args,new DailyResultPublisher.Context("table","dept",null,null,null,null),run,List.of(winner),1);
+                FullDifferenceStage.remove(c,run);
+                try(var rows=statement.executeQuery("""
+                    SELECT a.TASK_BATCH,r.ORIGIN_ROW_JSON,r.DESTINATION_ROW_JSON,a.FULL_ARCHIVE_VERSION
+                    FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FULL_RECORD_NEW r ON a.RUN_ID=r.RUN_ID
+                    """)) {
+                    assertTrue(rows.next());assertEquals("full",rows.getString(1));
+                    assertEquals("[\"a\"]",rows.getString(2));assertEquals("[\"b\"]",rows.getString(3));
+                    assertEquals(1,rows.getInt(4));
+                    assertFalse(rows.next());
                 }
             }
         }

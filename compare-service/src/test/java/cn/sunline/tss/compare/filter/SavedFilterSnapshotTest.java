@@ -1,0 +1,97 @@
+package cn.sunline.tss.compare.filter;
+
+import cn.sunline.tss.compare.api.ApiException;
+import cn.sunline.tss.compare.metadata.MetadataDbType;
+import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.jdbc.datasource.AbstractDataSource;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+import static org.assertj.core.api.Assertions.*;
+
+class SavedFilterSnapshotTest {
+    final RuleApiTest fixture=new RuleApiTest();
+    final Clock clock=Clock.fixed(Instant.parse("2026-12-01T04:00:00Z"),ZoneId.of("Asia/Shanghai"));
+    String rule, filter, request;
+    @BeforeEach void setup() throws Exception {
+        fixture.setup(MetadataDbType.GAUSSDB);
+        rule=fixture.create("all","1=1","ROW",List.of());
+        request=RuleApiTest.id();
+        filter=fixture.apply(request,List.of(rule),201).required("filterId").asText();
+    }
+
+    interface Change { void run() throws Exception; }
+
+    /** Use a separate H2 connection to commit between reads, after any earlier ResultSet has been consumed. */
+    SavedFilters beforeQuery(String sqlFragment,Change change) {
+        var once=new AtomicBoolean();
+        var source=new AbstractDataSource(){
+            @Override public Connection getConnection() throws SQLException {
+                var delegate=fixture.jdbc.getDataSource().getConnection();
+                return (Connection)Proxy.newProxyInstance(Connection.class.getClassLoader(),new Class<?>[]{Connection.class},(proxy,method,args)->{
+                    if(method.getName().equals("prepareStatement") && args[0].toString().contains(sqlFragment) && once.compareAndSet(false,true)){
+                        var writer=Executors.newSingleThreadExecutor();
+                        try {
+                            writer.submit(()->{change.run();return null;}).get(5,TimeUnit.SECONDS);
+                        } catch(java.util.concurrent.ExecutionException e) { throw e.getCause(); }
+                        finally {writer.shutdownNow();}
+                    }
+                    try{return method.invoke(delegate,args);}
+                    catch(InvocationTargetException e){throw e.getCause();}
+                });
+            }
+            @Override public Connection getConnection(String user,String password) throws SQLException {return getConnection();}
+        };
+        FilterStore store=new FilterStore(source,MetadataSqlDialect.forType(MetadataDbType.GAUSSDB),clock);
+        return new SavedFilters(store,new DifferenceRules(store));
+    }
+
+    void cleanup(){assertThat(fixture.jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",fixture.runId)).isOne();}
+
+    @Test void detailKeepsHitsFromSameSnapshotWhenCleanupCommitsAfterSummaryRead(){
+        var reader=beforeQuery("FROM TSS_BCOMP_FILTER_HIT_NEW",this::cleanup);
+        var old=reader.get(filter);
+        assertThat(old.hitRowCount()).isEqualTo(4);
+        assertThat(old.ruleHits().get(0).matchedRows()).isEqualTo(4);
+        assertThatThrownBy(()->reader.get(filter)).isInstanceOfSatisfying(ApiException.class,e->assertThat(e.code()).isEqualTo("FILTER_NOT_FOUND"));
+    }
+
+    @Test void latestReadsPointerAndFrozenSummaryBeforeConcurrentCascade(){
+        var reader=beforeQuery("FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",this::cleanup);
+        assertThat(reader.latest(fixture.runId).filterId()).isEqualTo(filter);
+        assertThatThrownBy(()->reader.latest(fixture.runId)).isInstanceOfSatisfying(ApiException.class,e->assertThat(e.code()).isEqualTo("ARCHIVE_NOT_FOUND"));
+    }
+
+    @Test void listReadsCountAndPageBeforeConcurrentPublication(){
+        var reader=beforeQuery("SELECT FILTER_ID FROM TSS_BCOMP_FILTER_RUN_NEW WHERE ARCHIVE_RUN_ID",()->fixture.apply(RuleApiTest.id(),List.of(rule),201));
+        var old=reader.list(fixture.runId,0,20);
+        assertThat(old.total()).isOne();
+        assertThat(old.items()).extracting(FilterSummary::filterId).containsExactly(filter);
+        assertThat(reader.list(fixture.runId,0,20).total()).isEqualTo(2);
+    }
+
+    @Test void conflictRecoveryRechecksArchiveAfterRollbackBeforeReplaying(){
+        var reader=beforeQuery("FOR UPDATE",()->{
+            fixture.jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20260101000000' WHERE RUN_ID=?",fixture.runId);
+            // Supply the real H2 unique-key exception to take the post-rollback recovery path.
+            try(var c=fixture.jdbc.getDataSource().getConnection();var ps=c.prepareStatement(
+                "INSERT INTO TSS_BCOMP_FILTER_BIND_NEW(RULE_ID,BCOMP_INDEX) VALUES(?,1)")){
+                ps.setString(1,rule);ps.executeUpdate();
+            }
+        });
+        assertThatThrownBy(()->reader.apply(fixture.runId,new SavedFilters.Apply(request,List.of(rule))))
+            .isInstanceOfSatisfying(ApiException.class,e->assertThat(e.code()).isEqualTo("ARCHIVE_EXPIRED"));
+    }
+}

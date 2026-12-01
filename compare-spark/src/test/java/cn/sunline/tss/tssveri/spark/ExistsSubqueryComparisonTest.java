@@ -32,8 +32,8 @@ class ExistsSubqueryComparisonTest {
                 SparkHandlerTable.main(fixture.arguments(job));
                 assertPublication(fixture.metadata, job);
             }
-            assertEquals(details(fixture.metadata, fixture.jobs.get(0).index),
-                details(fixture.metadata, fixture.jobs.get(2).index), "EXISTS sample/full must publish the same complete small fixture");
+            assertEquals(details(fixture.metadata, fixture.jobs.get(0)),
+                details(fixture.metadata, fixture.jobs.get(2)), "EXISTS sample/full must publish the same complete small fixture");
             assertEquals(0, scalar(fixture.metadata, "SELECT COUNT(*) FROM TSS_BCOMP_FULL_STAGE_NEW"));
             assertEquals(0, scalar(fixture.metadata, "SELECT COUNT(*) FROM TSS_BCOMP_FULL_WIN_NEW"));
         }
@@ -91,7 +91,7 @@ class ExistsSubqueryComparisonTest {
             assertEquals(job.scope, rows.getString(12));
             assertFalse(rows.next());
         }
-        var actual = details(connection, job.index);
+        var actual = details(connection, job);
         assertEquals(Set.of("2:[\"T1\",\"" + (job.negative() ? "3" : "4") + "\"]",
             "3:[\"T1\",\"" + (job.negative() ? "4" : "3") + "\"]"),
             actual.keySet().stream().filter(key -> !key.startsWith("4:")).collect(java.util.stream.Collectors.toSet()));
@@ -129,10 +129,14 @@ class ExistsSubqueryComparisonTest {
         }
     }
 
-    private static Map<String, String> details(Connection connection, long index) throws SQLException {
+    private static Map<String, String> details(Connection connection, Job job) throws SQLException {
         var result = new TreeMap<String, String>();
-        try (var sql = connection.createStatement(); var rows = sql.executeQuery(
-            "SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=" + index)) {
+        String query = job.limit == -1 ? """
+            SELECT r.LINE_RESULT,r.COMP_INDEX_STR,r.DETAIL_JSON
+            FROM TSS_BCOMP_FULL_RECORD_NEW r JOIN TSS_BCOMP_FULL_ARCHIVE_NEW a ON a.RUN_ID=r.RUN_ID
+            WHERE a.BCOMP_INDEX=
+            """ : "SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=";
+        try (var sql = connection.createStatement(); var rows = sql.executeQuery(query + job.index)) {
             while (rows.next()) {
                 assertNull(result.put(rows.getString(1) + ":" + rows.getString(2), rows.getString(3)), "duplicate published business key");
             }

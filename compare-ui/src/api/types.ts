@@ -8,7 +8,7 @@ export interface TaskSummary {
 }
 export interface DifferenceSummary { businessKey: string; oldContent: string; newContent: string; lineResult: string; reason: string }
 export interface DashboardSummary { serviceStatus: string; runningCount: number; todayCompletedCount: number; todayDifferenceCount: number; updatedAt: string; recentTasks: TaskSummary[] }
-export interface BasicConfiguration { sourceTableName?: string | null; configurationName?: string | null; configurationScope?: string | null; bcompIndex: number; name: string; module: string; memo: string; range: string; timeNode: string; state: string; partitionNum: number | null; maxPartitionNum?: number | null; dateMode: string | null }
+export interface BasicConfiguration { sourceTableName?: string | null; configurationName?: string | null; configurationScope?: string | null; bcompIndex: number; name: string; module: string; memo: string; range: string; timeNode: string; state: string; partitionNum: number | null; maxPartitionNum?: number | null; sampleLimit?: number | null; dateMode: string | null }
 export type RecordQuerySide = 'origin' | 'destination'
 export interface RecordQueryLookup { table: string; keys: Record<string, string> }
 export type RecordQueryConfiguration = Partial<Record<RecordQuerySide, RecordQueryLookup>>
@@ -19,7 +19,7 @@ export interface TableSqlConfiguration {
 export interface FieldRule { name: string; type: string; memo: string; oldIndex: number; newIndex: number; indexFlag: string; enumFlag: string; enumIndex: number | null; partitionFlag: string; ignoreValue: string | null; ignoreFlag: string }
 export interface ConfigurationDetail { basic: BasicConfiguration; tableSql: TableSqlConfiguration; fields: FieldRule[] }
 export interface ConfigurationSaveResult { configuration: ConfigurationDetail; saved: boolean; cacheRefreshed: boolean; warning?: string | null }
-export interface ResultCleanupSummary { retentionDays: number; cutoff: string; deletedResults: number; deletedDetails: number; deletedFieldPatterns: number; deletedFieldCounts: number; deletedLegacyDetails: number }
+export interface ResultCleanupSummary { retentionDays: number; cutoff: string; deletedResults: number; deletedDetails: number; deletedFieldPatterns: number; deletedFieldCounts: number; deletedLegacyDetails: number; deletedFullArchives?: number; deletedFullRecords?: number }
 export interface ConfigScriptImportResult { saved: boolean; cacheRefreshed: boolean; configurationCount: number; fieldCount: number; tableSqlCount: number; warning?: string | null; cleanup?: ResultCleanupSummary }
 export interface ConfigurationOptions { fieldMatchByName?: boolean; states: string[]; enums: Array<{ index: number; oldValue: string; newValue: string }>; ignoreValues: Array<{ id: number; value: string }> }
 export interface DatabaseSummary { databaseId: number; databaseName: string | null; url: string; user: string; driver: string; encryption: string; passwordConfigured: boolean }
@@ -104,4 +104,44 @@ export interface RecordQueryResult {
 }
 export interface FieldPattern {
   patternId: string; fields: string[]; differentCount: number; sampleCount: number; collapsedPatternCount: number
+}
+
+export type DifferenceRuleAction = 'FIELD' | 'ROW'
+export interface DifferenceRuleCommand {
+  name: string
+  conditionSql: string
+  action: DifferenceRuleAction
+  fields: string[]
+  enabled: boolean
+  configurationIds: number[]
+}
+export interface DifferenceRule extends DifferenceRuleCommand {
+  ruleId: string
+  version: number
+  createdAt: string
+  updatedAt: string
+}
+export interface FilterSummary {
+  filterId: string
+  archiveRunId: string
+  state: 'COMPLETE'
+  createdAt: string
+  completedAt: string
+  originalOnlyOriginCount: number
+  originalOnlyDestinationCount: number
+  originalDifferentCount: number
+  remainingOnlyOriginCount: number
+  remainingOnlyDestinationCount: number
+  remainingDifferentCount: number
+  hitRowCount: number
+  excludedRowCount: number
+  fieldCounts: Record<string, number>
+  rules: DifferenceRule[]
+  ruleHits: Array<{ ruleId: string; name: string; matchedRows: number }>
+}
+export interface FilterBatchResult {
+  items: Array<{ runId: string; status: 'COMPLETE' | 'SKIPPED' | 'FAILED'; filterId?: string; errorCode?: string; message?: string }>
+  completedCount: number
+  skippedCount: number
+  failedCount: number
 }

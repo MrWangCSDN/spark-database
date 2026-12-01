@@ -86,7 +86,8 @@ class TaskDatabaseSnapshotTest {
             }
 
             var samples=new HashMap<String,JsonNode>();
-            try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("SELECT COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW")) {
+            String detailTable=limit==-1?"TSS_BCOMP_FULL_RECORD_NEW":"TSS_BCOMP_DTL_NEW";
+            try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("SELECT COMP_INDEX_STR,DETAIL_JSON FROM "+detailTable)) {
                 while(rows.next())samples.put(rows.getString(1),JSON.readTree(rows.getString(2)));
             }
             assertEquals(Set.of("[\"7\",\"tenant-A\"]","[null,\"origin-only\"]","[null,\"destination-only\"]","[\"9\",\"wide\"]"),samples.keySet());
@@ -112,6 +113,65 @@ class TaskDatabaseSnapshotTest {
                 [{"name":"SEQ","label":"序号","value":"9","originRawValue":null,"destinationRawValue":null},
                  {"name":"SKU","label":"商品","value":"wide","originRawValue":null,"destinationRawValue":null}]
                 """),wide.path("keys"));
+            if(limit==-1) {
+                try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("""
+                    SELECT ORIGIN_ROW_JSON,DESTINATION_ROW_JSON
+                    FROM TSS_BCOMP_FULL_RECORD_NEW WHERE COMP_INDEX_STR='["7","tenant-A"]'
+                    """)) {
+                    assertTrue(rows.next());
+                    assertEquals(JSON.readTree("[\"7.0000\",\"old\",\" tenant-A \"]"),JSON.readTree(rows.getString(1)));
+                    assertEquals(JSON.readTree("[\" 7.0 \",\"new\",\"tenant-A\"]"),JSON.readTree(rows.getString(2)));
+                }
+            }
+        }
+    }
+
+    @Test void fullArchiveKeepsUntrimmedLongIgnoredEqualAndNullValuesInFieldOrder() throws Exception {
+        String longOrigin=" "+"长".repeat(2500)+"\n\"origin\" ";
+        String longDestination=" "+"长".repeat(2500)+"\n\"destination\" ";
+        try(var f=new Fixture(-1)) {
+            try(var sql=f.metadata.createStatement()) {
+                sql.execute("""
+                    INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_IGNORE_FLAG)
+                    VALUES (7,'IGNORED','1',3,3,'0','1'), (7,'SAME','1',4,4,'0','0'), (7,'NULLABLE','1',5,5,'0','0')
+                    """);
+            }
+            for(var source:List.of(f.origin,f.destination)) {
+                try(var sql=source.createStatement()) {
+                    sql.execute("ALTER TABLE A ALTER COLUMN AMOUNT VARCHAR(30000)");
+                    sql.execute("ALTER TABLE A ADD IGNORED VARCHAR(20)");
+                    sql.execute("ALTER TABLE A ADD SAME VARCHAR(20)");
+                    sql.execute("ALTER TABLE A ADD NULLABLE VARCHAR(20)");
+                }
+                try(var update=source.prepareStatement("UPDATE A SET AMOUNT=?,IGNORED=?,SAME=? WHERE ID='2'")) {
+                    boolean origin=source==f.origin;
+                    update.setString(1,origin?longOrigin:longDestination);
+                    update.setString(2,origin?"ignore original":"ignore changed");
+                    update.setString(3,origin?" same ":"same");
+                    update.executeUpdate();
+                }
+            }
+            run(f.arguments());
+            try(var sql=f.metadata.createStatement();var rows=sql.executeQuery("""
+                SELECT a.QUERY_CONTEXT_JSON,r.ORIGIN_ROW_JSON,r.DESTINATION_ROW_JSON,r.FIELDS_JSON,r.DETAIL_JSON
+                FROM TSS_BCOMP_FULL_ARCHIVE_NEW a JOIN TSS_BCOMP_FULL_RECORD_NEW r ON a.RUN_ID=r.RUN_ID
+                WHERE r.LINE_RESULT='4'
+                """)) {
+                assertTrue(rows.next());
+                var fields=JSON.readTree(rows.getString(1)).path("fields");
+                var names=new ArrayList<String>();
+                fields.forEach(field->names.add(field.path("name").asText()));
+                assertEquals(List.of("ID","AMOUNT","IGNORED","SAME","NULLABLE"),names);
+                var origin=JSON.readTree(rows.getString(2));
+                var destination=JSON.readTree(rows.getString(3));
+                assertEquals(JSON.createArrayNode().add("2").add(longOrigin).add("ignore original").add(" same ").addNull(),origin);
+                assertEquals(JSON.createArrayNode().add("2").add(longDestination).add("ignore changed").add("same").addNull(),destination);
+                assertEquals(JSON.readTree("[\"AMOUNT\"]"),JSON.readTree(rows.getString(4)));
+                var detail=JSON.readTree(rows.getString(5));
+                assertTrue(detail.path("truncated").asBoolean());
+                assertEquals(1024,detail.path("fields").get(0).path("originValue").asText().length());
+                assertFalse(rows.next());
+            }
         }
     }
 

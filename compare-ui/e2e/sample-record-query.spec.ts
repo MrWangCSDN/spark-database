@@ -39,6 +39,9 @@ const recordSide = (side: 'origin' | 'destination', allFields: boolean) => ({
 async function mockResult(page: Page, options: { legacy?: boolean; expired?: boolean; partialFailure?: boolean; replace?: boolean; rawKeysMissing?: boolean; replaceAfterQuery?: boolean } = {}) {
   const bodies: unknown[] = []
   let version = 'v1'
+  await page.route('**/api/full-archives/**', route => route.fulfill({
+    status: 404, json: { code: 'ARCHIVE_NOT_FOUND', message: '该旧版全量结果没有独立归档' }
+  }))
   await page.route('**/api/results/**', async route => {
     const url = new URL(route.request().url())
     if (url.pathname === resultPath) return route.fulfill({ json: { ...summary, runId: version, detailsExpired: options.expired ? '1' : '0' } })
@@ -87,6 +90,7 @@ test('pairs frozen key names with their values and sends the selected sample num
   const bodies = await mockResult(page)
   const grid = page.getByRole('region', { name: '差异明细宽表' })
   await expect(grid.getByRole('button', { name: 'DB 查询', exact: true })).toHaveCount(2)
+  await expect(page.getByRole('link', { name: '查看该次全量存档' })).toHaveCount(0)
   const row = grid.getByRole('row', { name: /C002/ })
   await expect(row.getByRole('cell').filter({ hasText: /客户号.*ID.*C002/ })).toHaveCount(1)
   await expect(row.getByRole('cell').filter({ hasText: /分行.*BRANCH.*NULL/ })).toHaveCount(1)

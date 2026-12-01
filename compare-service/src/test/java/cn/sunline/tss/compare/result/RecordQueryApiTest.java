@@ -110,8 +110,36 @@ class RecordQueryApiTest {
     private void startService(Duration queryTimeout) {
         if (service!=null) service.close();
         service=new RecordQueryService(repository,new ReadOnlyRecordQuery(),queryTimeout,Duration.ofSeconds(15));
-        mvc=MockMvcBuilders.standaloneSetup(new DailyResultController(repository),new RecordQueryController(service,json))
+        mvc=MockMvcBuilders.standaloneSetup(new DailyResultController(repository),new RecordQueryController(service,json),
+            new FullArchiveController(repository.archives(),service,json))
             .setControllerAdvice(new ApiExceptionHandler()).build();
+    }
+
+    private void publishArchive() {
+        String columns="BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,QUERY_CONTEXT_JSON";
+        metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAIL_LIMIT=-1,PUBLISHED_AT=?",java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")));
+        metadata.update("INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW("+columns+") SELECT "+columns+" FROM TSS_BCOMP_RESULT_NEW");
+        for(int type=2;type<=4;type++)metadata.update("INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON) VALUES('v1',?,?,?, ?,?,'[\"AMOUNT\"]','{}')",
+            type+10,String.valueOf(type),"business-key",type==2?null:"[\" old \",\"001.230\",\"11\"]",type==3?null:"[\"old\",\"1.230\",\"22\"]");
+    }
+
+    @Test void archiveQueriesFrozenRunAfterDailyReplacementUsingCompleteSavedValues() throws Exception {
+        publishArchive();metadata.update("DELETE FROM TSS_BCOMP_DTL_NEW");
+        metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET RUN_ID='replacement'");
+        mvc.perform(get("/api/full-archives/v1/query-context").param("version","v1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.keys[0].name").value("CODE"));
+        mvc.perform(post("/api/full-archives/v1/record-query").contentType(APPLICATION_JSON)
+            .content("{\"version\":\"v1\",\"type\":\"3\",\"sampleNo\":13}"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.sides.length()").value(1))
+            .andExpect(jsonPath("$.sides[0].parameters[0].value").value(" old "))
+            .andExpect(jsonPath("$.sides[0].rows[0][2]").value("11"));
+    }
+
+    @Test void dailyFullApiRoutesNewArchiveRecordsWithoutDtlRows() throws Exception {
+        publishArchive();metadata.update("DELETE FROM TSS_BCOMP_DTL_NEW");
+        query("4",14,false).andExpect(status().isOk()).andExpect(jsonPath("$.sides.length()").value(2));
+        mvc.perform(get(RESULT+"/differences").param("type","4").param("version","v1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(14));
     }
 
     @Test void frozenContextAndVersionedSampleIdentityReachTheHttpApi() throws Exception {

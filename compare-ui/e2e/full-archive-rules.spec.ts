@@ -1,0 +1,452 @@
+import { expect, test, type Page } from '@playwright/test'
+
+const runId = '6652fd80-95b9-4720-959a-7f7ff438be00'
+const earlierRunId = '6652fd80-95b9-4720-959a-7f7ff438be01'
+const expiredRunId = '6652fd80-95b9-4720-959a-7f7ff438be02'
+const filterId = '6652fd80-95b9-4720-959a-7f7ff438be10'
+const laterFilterId = '6652fd80-95b9-4720-959a-7f7ff438be11'
+const fieldRuleId = '6652fd80-95b9-4720-959a-7f7ff438be20'
+const rowRuleId = '6652fd80-95b9-4720-959a-7f7ff438be21'
+const unselectedRunId = '6652fd80-95b9-4720-959a-7f7ff438be03'
+const statusPattern = 'a'.repeat(64)
+const originalPattern = 'b'.repeat(64)
+const archive = {
+  bcompIndex: 34, resultDate: '20261130', runId, taskBusiDate: '20261201', taskBatch: 'batch-A', timeNode: 'D',
+  configurationName: 'balances', configurationDisplayName: '账户余额', sourceTableName: 'acct_balances',
+  originDatabaseId: 1, originDatabaseName: 'SIT', destinationDatabaseId: 2, destinationDatabaseName: 'UAT',
+  originCount: 8, destinationCount: 7, matchedCount: 3, onlyOriginCount: 2, onlyDestinationCount: 1,
+  differentCount: 3, detailLimit: -1, originSamples: 2, destinationSamples: 1, differentSamples: 3,
+  publishedAt: '20261201131000', detailsExpired: '0'
+}
+const fieldRule = { ruleId: fieldRuleId, name: '金额容差', conditionSql: 'ABS(a.amount-b.amount)<=0.1', action: 'FIELD',
+  fields: ['amount'], enabled: true, configurationIds: [34], version: 1, createdAt: '20261201131500', updatedAt: '20261201131500' }
+const rowRule = { ...fieldRule, ruleId: rowRuleId, name: '测试记录', action: 'ROW', fields: [], conditionSql: "origin_exists AND difference_type IN (3, 4) AND a.status = 'TEST'" }
+const summary = {
+  filterId, archiveRunId: runId, state: 'COMPLETE', createdAt: '20261201132000', completedAt: '20261201132001',
+  originalOnlyOriginCount: 2, originalOnlyDestinationCount: 1, originalDifferentCount: 3,
+  remainingOnlyOriginCount: 1, remainingOnlyDestinationCount: 1, remainingDifferentCount: 1,
+  hitRowCount: 4, excludedRowCount: 3, fieldCounts: { status: 1 }, rules: [fieldRule, rowRule],
+  ruleHits: [{ ruleId: fieldRuleId, name: fieldRule.name, matchedRows: 3 }, { ruleId: rowRuleId, name: rowRule.name, matchedRows: 2 }]
+}
+const field = (name: string, originValue: string | null, destinationValue: string | null) => ({ name, originValue, destinationValue })
+const ledgerRow = (sampleNo: number, value: string, columns: ReturnType<typeof field>[]) => ({
+  businessKey: JSON.stringify([value]), sampleNo, detail: { keys: [{ name: 'id', value, originRawValue: value, destinationRawValue: value }], rawKeysAvailable: true, fields: columns, truncated: false }
+})
+const config = { basic: { bcompIndex: 34, name: 'balances', configurationName: '账户余额', sourceTableName: 'acct_balances', state: '1', range: '', timeNode: 'D', partitionNum: 1, maxPartitionNum: 64, dateMode: '1', memo: '', module: '', sampleLimit: -1 },
+  tableSql: { origDatabaseId: 1, destDatabaseId: 2, origSql: 'SELECT id, amount, status FROM account', destSql: 'SELECT id, amount, status FROM account_copy' },
+  fields: ['id', 'amount', 'status'].map((name, index) => ({ name, type: index === 1 ? '2' : '1', memo: '', oldIndex: index + 1, newIndex: index + 1, indexFlag: index === 0 ? '1' : '0', enumFlag: '0', enumIndex: null, partitionFlag: '0', ignoreValue: null, ignoreFlag: '0' }))
+}
+const archivePath = `/api/full-archives/${runId}`
+const pagination = <T,>(items: T[], page = 0, size = 20, total = items.length) => ({ items, page, size, total })
+
+async function mockArchive(page: Page) {
+  const records: unknown[] = []
+  const differences: URLSearchParams[] = []
+  const applied: Array<{ requestId: string; ruleIds: string[] }> = []
+  let latest = summary
+  await page.route('**/api/difference-rules?*', route => route.fulfill({ json: pagination([fieldRule, rowRule]) }))
+  await page.route('**/api/difference-filter-runs/*', route => {
+    const id = new URL(route.request().url()).pathname.split('/').at(-1)
+    if (id === filterId || id === laterFilterId) return route.fulfill({ json: { ...summary, filterId: id } })
+    if (id === unselectedRunId) return route.fulfill({ json: { ...summary, archiveRunId: earlierRunId, filterId: id } })
+    return route.fulfill({ status: 404, json: { code: 'FILTER_NOT_FOUND', message: '该过滤版本不存在' } })
+  })
+  await page.route('**/api/full-archives/**', route => {
+    const url = new URL(route.request().url())
+    if (url.pathname === `/api/full-archives/${expiredRunId}`) return route.fulfill({ status: 410, json: { code: 'ARCHIVE_EXPIRED', message: '归档已超过 7 天保留期限' } })
+    if (url.pathname === archivePath) return route.fulfill({ json: archive })
+    if (url.pathname === `${archivePath}/filters/latest`) return route.fulfill({ json: latest })
+    if (url.pathname === `${archivePath}/filters`) {
+      if (route.request().method() === 'POST') {
+        applied.push(route.request().postDataJSON())
+        latest = { ...summary, filterId: laterFilterId }
+        if (applied.length === 1) return route.abort('failed')
+        return route.fulfill({ status: 201, json: latest })
+      }
+      return route.fulfill({ json: pagination([{ ...summary, filterId: laterFilterId }, summary]) })
+    }
+    if (url.pathname === `${archivePath}/differences`) {
+      differences.push(url.searchParams)
+      const filtered = url.searchParams.has('filterId')
+      const excluded = url.searchParams.get('view') === 'excluded'
+      const items = url.searchParams.get('type') === '4'
+        ? excluded ? [ledgerRow(16, 'excluded-row', [field('amount', '2.0', '2.1')])]
+          : [ledgerRow(17, 'account-17', [...(filtered ? [] : [field('amount', '1.0', '1.1')]), field('status', null, 'OPEN')])]
+        : [ledgerRow(18, 'origin-only', [field('amount', '2.0', null)])]
+      return route.fulfill({ json: { ...pagination(items, 0, 100), summary: archive } })
+    }
+    if (url.pathname === `${archivePath}/field-patterns`) {
+      const fields = url.searchParams.has('filterId') ? ['status'] : ['amount', 'status']
+      return route.fulfill({ json: [{ patternId: fields.length === 1 ? statusPattern : originalPattern, fields, differentCount: 1, sampleCount: 1, collapsedPatternCount: 0 }] })
+    }
+    if (url.pathname === `${archivePath}/query-context`) {
+      expect(url.searchParams.get('version')).toBe(runId)
+      return route.fulfill({ json: { available: true, keys: [{ name: 'id' }], originSql: config.tableSql.origSql, destinationSql: config.tableSql.destSql } })
+    }
+    if (url.pathname === `${archivePath}/record-query`) {
+      records.push(route.request().postDataJSON())
+      return route.fulfill({ json: { queriedAt: '2026-12-01T05:30:00Z', allFields: false, sides: [{
+        side: 'origin', databaseId: 1, databaseName: 'SIT', sql: 'SELECT id FROM account WHERE id = ?',
+        parameters: [{ type: 'VARCHAR', value: 'account-17' }], columns: [{ name: 'id', type: 'VARCHAR' }], rows: [['account-17']],
+        hasMore: false, truncated: false
+      }] } })
+    }
+    if (url.pathname === `${archivePath}/filter-export`) {
+      expect(url.searchParams.get('filterId')).toBe(filterId)
+      return route.fulfill({ body: 'mock workbook', headers: {
+        'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'content-disposition': 'attachment; filename="statistics.xlsx"'
+      } })
+    }
+    return route.fulfill({ status: 404, json: { code: 'ARCHIVE_NOT_FOUND', message: '找不到归档' } })
+  })
+  return { records, differences, applied }
+}
+
+test('archive uses the latest pointer, preserves partial fields and can view the raw and excluded rows', async ({ page }, testInfo) => {
+  const mock = await mockArchive(page)
+  await page.goto(`/full-archives/${runId}`)
+  await expect(page.getByRole('heading', { name: '账户余额' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '仅 UAT 存在 1' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 1' })).toBeVisible()
+  const grid = page.getByRole('region', { name: '差异明细宽表' })
+  await expect(grid.getByRole('columnheader', { name: 'status' })).toBeVisible()
+  await expect(grid.getByRole('columnheader', { name: 'amount' })).toHaveCount(0)
+  await expect(grid.getByText('NULL', { exact: false })).toBeVisible()
+  await expect(page.getByText('每条规则独立统计，命中行可重叠。')).toBeVisible()
+  await expect(page.getByRole('row').filter({ hasText: '金额容差' }).getByRole('cell', { name: '3', exact: true })).toBeVisible()
+  await expect(page.getByRole('row').filter({ hasText: '测试记录' }).getByRole('cell', { name: '2', exact: true })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('archive-filtered.png'), fullPage: true, animations: 'disabled' })
+  await page.getByRole('button', { name: /\[status\]/ }).click()
+  await expect.poll(() => mock.differences.at(-1)?.get('patternId')).toBe(statusPattern)
+  const [file] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '导出过滤统计' }).click()])
+  expect(file.suggestedFilename()).toBe('statistics.xlsx')
+  await grid.getByRole('button', { name: 'DB 查询' }).click()
+  await expect(page.getByRole('dialog').getByRole('cell', { name: 'account-17' })).toBeVisible()
+  expect(mock.records).toEqual([{ version: runId, type: '4', sampleNo: 17, allFields: false }])
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
+  await page.getByRole('button', { name: '已排除', exact: true }).click()
+  await expect(grid.getByText('excluded-row')).toBeVisible()
+  await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '仅 UAT 存在 0' })).toBeVisible()
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 2' })).toBeVisible()
+  await expect.poll(() => mock.differences.at(-1)?.get('view')).toBe('excluded')
+  await page.getByLabel('查看版本').selectOption('original')
+  await expect(grid.getByRole('columnheader', { name: 'amount' })).toBeVisible()
+  await expect.poll(() => mock.differences.at(-1)?.has('filterId')).toBe(false)
+  await page.getByLabel('查看版本').selectOption(laterFilterId)
+  await expect(grid.getByRole('columnheader', { name: 'amount' })).toHaveCount(0)
+  await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(laterFilterId)
+})
+
+test('single apply reuses a lost-response request ID after reload and retires it after success', async ({ page }) => {
+  const mock = await mockArchive(page)
+  await page.goto(`/full-archives/${runId}`)
+  const open = () => page.getByRole('button', { name: '应用规则' }).click()
+  const dialog = page.getByRole('dialog', { name: '应用差异规则' })
+  const execute = dialog.getByRole('button', { name: '生成过滤版本' })
+  const amount = dialog.getByRole('checkbox', { name: /金额容差/ })
+  const row = dialog.getByRole('checkbox', { name: /测试记录/ })
+  await open()
+  await expect(execute).toBeDisabled()
+  await amount.check()
+  await row.check()
+  await execute.click()
+  await expect(dialog.getByRole('alert')).toBeVisible()
+  await page.reload()
+  await open()
+  await row.check()
+  await amount.check()
+  await execute.click()
+  await expect(dialog).toHaveCount(0)
+  expect(mock.applied).toEqual([
+    { requestId: expect.stringMatching(/^[\da-f-]{36}$/), ruleIds: [fieldRuleId, rowRuleId] },
+    mock.applied[0]
+  ])
+  await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(laterFilterId)
+
+  await open()
+  await amount.check()
+  await row.check()
+  await execute.click()
+  await expect(dialog).toHaveCount(0)
+  expect(mock.applied[2].requestId).not.toBe(mock.applied[0].requestId)
+})
+
+test('ambiguous gateway responses keep the request ID until a definitive rule rejection', async ({ page }) => {
+  await mockArchive(page)
+  const requests: string[] = []
+  await page.route(`**${archivePath}/filters`, route => {
+    if (route.request().method() !== 'POST') return route.fallback()
+    requests.push(route.request().postDataJSON().requestId)
+    if (requests.length === 1) return route.fulfill({ status: 502, body: 'Gateway error' })
+    if (requests.length === 2) return route.fulfill({
+      status: 422, json: { code: 'FILTER_RULE_DISABLED', message: '所选规则已停用' }
+    })
+    return route.fulfill({ status: 201, json: summary })
+  })
+  await page.goto(`/full-archives/${runId}`)
+  await page.getByRole('button', { name: '应用规则' }).click()
+  const dialog = page.getByRole('dialog', { name: '应用差异规则' })
+  await dialog.getByRole('checkbox', { name: /金额容差/ }).check()
+  const execute = dialog.getByRole('button', { name: '生成过滤版本' })
+  await execute.click()
+  await expect(dialog.getByRole('alert')).toContainText('应用结果未确认')
+  await execute.click()
+  await expect(dialog.getByRole('alert')).toContainText('所选规则已停用')
+  await execute.click()
+  await expect(dialog).toHaveCount(0)
+  expect(requests).toHaveLength(3)
+  expect(requests[1]).toBe(requests[0])
+  expect(requests[2]).not.toBe(requests[1])
+})
+
+test('expired or unavailable versions show an explicit error', async ({ page }) => {
+  await mockArchive(page)
+  await page.goto(`/full-archives/${expiredRunId}`)
+  await expect(page.getByRole('alert')).toContainText('归档已过期')
+  await expect(page.getByRole('button', { name: '应用规则' })).toHaveCount(0)
+  await page.goto(`/full-archives/${runId}?filterId=6652fd80-95b9-4720-959a-7f7ff438beff`)
+  await expect(page.getByRole('alert')).toContainText('该过滤版本不存在')
+  await page.goto(`/full-archives/${runId}?filterId=${unselectedRunId}`)
+  await expect(page.getByRole('alert')).toContainText('该过滤版本不属于当前归档')
+  await page.getByLabel('查看版本').selectOption('original')
+  await expect(page.getByRole('region', { name: '差异明细宽表' }).getByRole('columnheader', { name: 'amount' })).toBeVisible()
+})
+
+test('batch reuses a lost-response request ID after reopening and reports partial outcomes', async ({ page }) => {
+  const bodies: unknown[] = []
+  await page.route('**/api/full-archives?*', route => route.fulfill({ json: pagination([
+    archive, { ...archive, runId: earlierRunId, taskBatch: 'batch-B' }, { ...archive, runId: expiredRunId, taskBatch: 'batch-C' },
+    { ...archive, runId: unselectedRunId, taskBatch: 'batch-D' }
+  ]) }))
+  await page.route('**/api/difference-rules?*', route => route.fulfill({ json: pagination([fieldRule, rowRule]) }))
+  await page.route('**/api/difference-filter-runs/batch', route => {
+    bodies.push(route.request().postDataJSON())
+    if (bodies.length === 1) return route.abort('failed')
+    return route.fulfill({ json: {
+      completedCount: 1, skippedCount: 1, failedCount: 1,
+      items: [{ runId, status: 'COMPLETE', filterId }, { runId: earlierRunId, status: 'SKIPPED', message: '没有适用规则' },
+        { runId: expiredRunId, status: 'FAILED', errorCode: 'ARCHIVE_EXPIRED', message: '归档已超过 7 天保留期限' }]
+    } })
+  })
+  await page.goto('/full-archives')
+  await expect(page.getByRole('heading', { name: '全量存档' })).toBeVisible()
+  const batch = page.getByRole('button', { name: '批量应用规则' })
+  await expect(batch).toBeDisabled()
+  for (const batchId of ['batch-A', 'batch-B', 'batch-C']) await page.getByRole('row', { name: new RegExp(batchId) }).getByRole('checkbox').check()
+  await batch.click()
+  const dialog = page.getByRole('dialog', { name: '批量应用差异规则' })
+  await dialog.getByRole('checkbox', { name: /金额容差/ }).check()
+  const execute = dialog.getByRole('button', { name: '批量生成过滤版本' })
+  await execute.click()
+  await expect(dialog.getByRole('alert')).toBeVisible()
+  await dialog.getByRole('button', { name: '关闭' }).click()
+  await expect(dialog).toHaveCount(0)
+  await batch.click()
+  await dialog.getByRole('checkbox', { name: /金额容差/ }).check()
+  await execute.click()
+  const outcome = page.getByRole('region', { name: '批量应用结果' })
+  await expect(outcome.getByText('成功 1 项 · 跳过 1 项 · 失败 1 项')).toBeVisible()
+  await expect(outcome.getByText('没有适用规则')).toBeVisible()
+  await expect(outcome.getByText('归档已超过 7 天保留期限')).toBeVisible()
+  await expect(outcome.getByRole('link', { name: '查看版本' })).toHaveAttribute('href', `/full-archives/${runId}?filterId=${filterId}`)
+  expect(bodies).toEqual([
+    { requestId: expect.stringMatching(/^[\da-f-]{36}$/), runIds: [runId, earlierRunId, expiredRunId], ruleIds: [fieldRuleId] },
+    bodies[0]
+  ])
+})
+
+test('rule form searches configurations across pages and validates SQL and FIELD or ROW shapes', async ({ page }, testInfo) => {
+  const validations: unknown[] = []
+  let created: unknown
+  const payload = { name: '金额容差', conditionSql: 'ABS(a.amount-b.amount)<=0.1', action: 'FIELD', fields: ['amount'], enabled: true, configurationIds: [34, 367] }
+  await page.route('**/api/configurations?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    const next = Number(params.get('page'))
+    if (params.get('keyword') === '余额') return route.fulfill({ json: pagination([config.basic], 0, 20) })
+    const matching = next === 0 ? [config.basic] : [{ ...config.basic, bcompIndex: 367, name: 'balances_history', configurationName: '余额历史' }]
+    return route.fulfill({ json: pagination(matching, next, 20, 21) })
+  })
+  await page.route('**/api/configurations/34', route => route.fulfill({ json: config }))
+  await page.route(/\/api\/difference-rules(?:\?|\/|$)/, route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/validate')) {
+      const request = route.request().postDataJSON()
+      validations.push(request)
+      return request.conditionSql.startsWith('SELECT') ? route.fulfill({ status: 400, json: { code: 'INVALID_FILTER_RULE', message: '请输入布尔表达式' } })
+        : route.fulfill({ json: { valid: true, referencedFields: ['amount'] } })
+    }
+    if (route.request().method() === 'POST') {
+      created = route.request().postDataJSON()
+      return route.fulfill({ status: 201, json: { ...fieldRule, ...(created as object) } })
+    }
+    return route.fulfill({ json: pagination(created ? [fieldRule] : []) })
+  })
+  await page.goto('/difference-rules/new')
+  await expect(page.getByRole('heading', { name: '新建差异规则' })).toBeVisible()
+  await page.getByLabel('规则名称').fill('金额容差')
+  await expect(page.getByLabel('处理动作')).toHaveValue('FIELD')
+  const bindings = page.getByRole('region', { name: '绑定核对配置' })
+  await bindings.getByRole('checkbox', { name: /账户余额/ }).check()
+  await bindings.getByRole('button', { name: '下一页' }).click()
+  await bindings.getByRole('checkbox', { name: /余额历史/ }).check()
+  await bindings.getByLabel('搜索配置').fill('余额')
+  await bindings.getByRole('button', { name: '搜索', exact: true }).click()
+  await expect(bindings.getByRole('checkbox', { name: /账户余额/ })).toBeChecked()
+  await expect(bindings.getByText('已绑定 2 项')).toBeVisible()
+  await page.getByRole('checkbox', { name: 'amount', exact: true }).check()
+  await page.getByLabel('SQL 条件').fill('SELECT amount FROM acct_balances')
+  await page.getByRole('button', { name: '校验规则' }).click()
+  await expect(page.getByRole('alert')).toContainText('请输入布尔表达式')
+  await page.getByLabel('SQL 条件').fill(payload.conditionSql)
+  await page.getByRole('button', { name: '校验规则' }).click()
+  await expect(page.getByRole('status').filter({ hasText: '规则校验通过' })).toBeVisible()
+  expect(validations.at(-1)).toEqual(payload)
+  await page.evaluate(() => window.scrollTo(0, 0))
+  await page.screenshot({ path: testInfo.outputPath('archive-rule-form.png'), fullPage: true, animations: 'disabled' })
+  await page.getByLabel('处理动作').selectOption('ROW')
+  await expect(page.getByRole('checkbox', { name: 'amount', exact: true })).toHaveCount(0)
+  await page.getByRole('button', { name: '保存规则' }).click()
+  await expect(page.getByRole('heading', { name: '差异规则' })).toBeVisible()
+  expect(created).toEqual({ ...payload, action: 'ROW', fields: [] })
+})
+
+test('configuration selects full retention, an explicit sample size, or the service default', async ({ page }) => {
+  const saved: unknown[] = []
+  let sampleLimit: number | null = -1
+  const current = () => ({ ...config, basic: { ...config.basic, sampleLimit } })
+  await page.route('**/api/configurations/34', route => {
+    if (route.request().method() === 'PUT') expect(route.request().postDataJSON().basic).not.toHaveProperty('sampleLimit')
+    return route.fulfill({ json: route.request().method() === 'PUT'
+      ? { saved: true, cacheRefreshed: true, configuration: current() } : current() })
+  })
+  await page.route('**/api/configurations/34/sample-limit', route => {
+    expect(route.request().method()).toBe('PUT')
+    const body = route.request().postDataJSON()
+    saved.push(body)
+    sampleLimit = body.sampleLimit
+    return route.fulfill({ json: { saved: true, cacheRefreshed: true, configuration: current() } })
+  })
+  await page.route('**/api/configuration-options', route => route.fulfill({ json: { states: ['1'], enums: [], ignoreValues: [] } }))
+  await page.route('**/api/databases?*', route => route.fulfill({ json: pagination([{ databaseId: 1, databaseName: 'SIT' }, { databaseId: 2, databaseName: 'UAT' }]) }))
+  await page.goto('/configurations/34')
+  const mode = page.getByLabel('差异明细保存方式')
+  await expect(mode).toHaveValue('full')
+  await mode.selectOption('sample')
+  const limit = page.getByLabel('每组样本上限')
+  await limit.fill('10001')
+  await page.getByRole('button', { name: '保存配置' }).click()
+  await expect(page.getByRole('alert')).toContainText('0～10000')
+  expect(saved).toHaveLength(0)
+  await limit.fill('0')
+  await page.getByRole('button', { name: '保存配置' }).click()
+  await expect.poll(() => saved).toEqual([{ sampleLimit: 0 }])
+  await mode.selectOption('full')
+  await page.getByRole('button', { name: '保存配置' }).click()
+  await expect.poll(() => saved).toEqual([{ sampleLimit: 0 }, { sampleLimit: -1 }])
+  await mode.selectOption('inherit')
+  await page.getByRole('button', { name: '保存配置' }).click()
+  await expect.poll(() => saved).toEqual([{ sampleLimit: 0 }, { sampleLimit: -1 }, { sampleLimit: null }])
+})
+
+test('daily full results link to the independently published run and retain original statistics', async ({ page }) => {
+  await mockArchive(page)
+  await page.route('**/api/results/**', route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/query-context')) return route.fulfill({ json: { available: true, keys: [] } })
+    if (url.pathname.endsWith('/differences')) return route.fulfill({ json: { ...pagination([], 0, 100), summary: archive } })
+    return route.fulfill({ json: archive })
+  })
+  await page.goto('/results/34/20261130')
+  const link = page.getByRole('link', { name: '查看该次全量存档' })
+  await expect(link).toHaveAttribute('href', `/full-archives/${runId}`)
+  await expect(page.getByText('此页显示原始核对统计。')).toBeVisible()
+  await expect(page.getByRole('tab', { name: '仅 SIT 存在 2' })).toBeVisible()
+  await link.click()
+  await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
+})
+
+test('rule update and confirmed deletion carry the optimistic version', async ({ page }) => {
+  const writes: unknown[] = []
+  let stored = { ...fieldRule, version: 3 }
+  await page.route(/\/api\/difference-rules(?:\?|\/|$)/, route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (request.method() === 'PUT') {
+      expect(url.pathname).toBe(`/api/difference-rules/${fieldRuleId}`)
+      const body = request.postDataJSON()
+      writes.push(body)
+      expect(body).toMatchObject({ version: 3, enabled: false })
+      stored = { ...stored, ...body, version: 4 }
+      return route.fulfill({ json: stored })
+    }
+    if (request.method() === 'DELETE') {
+      expect(url.pathname).toBe(`/api/difference-rules/${fieldRuleId}`)
+      expect(url.searchParams.get('version')).toBe('4')
+      return route.fulfill({ status: 204 })
+    }
+    return route.fulfill({ json: url.pathname.endsWith(fieldRuleId) ? stored : pagination([stored]) })
+  })
+  await page.route('**/api/configurations?*', route => route.fulfill({ json: pagination([config.basic]) }))
+  await page.route('**/api/configurations/34', route => route.fulfill({ json: config }))
+  await page.goto(`/difference-rules/${fieldRuleId}`)
+  await page.getByRole('checkbox', { name: '启用规则' }).uncheck()
+  await page.getByRole('button', { name: '保存规则' }).click()
+  await expect(page.getByRole('heading', { name: '差异规则' })).toBeVisible()
+  expect(writes).toHaveLength(1)
+  await page.getByRole('link', { name: '编辑' }).click()
+  await expect(page.getByText('当前规则版本 4')).toBeVisible()
+  await page.getByRole('button', { name: '删除规则' }).click()
+  await page.getByRole('button', { name: '确认删除' }).click()
+  await expect(page.getByRole('heading', { name: '差异规则' })).toBeVisible()
+})
+
+test('an archive without a filter falls back to the original and fits a narrow viewport', async ({ page }) => {
+  const mock = await mockArchive(page)
+  await page.route(`**${archivePath}/filters/latest`, route => route.fulfill({
+    status: 404, json: { code: 'FILTER_NOT_FOUND', message: '过滤版本不存在' }
+  }))
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto(`/full-archives/${runId}`)
+  await expect(page.getByText('暂无过滤版本，当前展示原始归档。')).toBeVisible()
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 3' })).toBeVisible()
+  await expect(page.getByRole('region', { name: '差异明细宽表' }).getByRole('columnheader', { name: 'amount' })).toBeVisible()
+  expect(mock.differences.at(-1)?.has('filterId')).toBe(false)
+  const viewport = await page.evaluate(() => ({
+    width: document.documentElement.scrollWidth,
+    overflow: [...document.querySelectorAll('.archive-detail *')].flatMap(element => {
+      const { right } = element.getBoundingClientRect()
+      return right > window.innerWidth ? [`${element.tagName}.${element.getAttribute('class')}: ${Math.round(right)}`] : []
+    })
+  }))
+  expect(viewport.width, viewport.overflow.join('; ')).toBe(390)
+})
+
+test('a fresh revision opens with values and version from the same rule snapshot', async ({ page }) => {
+  let stored = { ...fieldRule, version: 3 }
+  const submissions: unknown[] = []
+  await page.route(/\/api\/difference-rules(?:\?|\/|$)/, route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    if (request.method() === 'PUT') {
+      const body = request.postDataJSON()
+      submissions.push(body)
+      return route.fulfill({ json: { ...stored, ...body, version: 5 } })
+    }
+    return route.fulfill({ json: url.pathname.endsWith(fieldRuleId) ? stored : pagination([stored]) })
+  })
+  await page.route('**/api/configurations?*', route => route.fulfill({ json: pagination([config.basic]) }))
+  await page.route('**/api/configurations/34', route => route.fulfill({ json: config }))
+  await page.clock.install()
+  await page.goto(`/difference-rules/${fieldRuleId}`)
+  await expect(page.getByText('当前规则版本 3')).toBeVisible()
+  await page.getByRole('link', { name: /返回差异规则/ }).click()
+  stored = { ...stored, version: 4, name: '其他人更新的规则' }
+  await page.clock.fastForward(3500)
+  await page.getByRole('link', { name: '编辑' }).click()
+  await expect(page.getByText('当前规则版本 4')).toBeVisible()
+  await page.getByRole('button', { name: '保存规则' }).click()
+  await expect(page.getByRole('heading', { name: '差异规则' })).toBeVisible()
+  expect(submissions).toEqual([expect.objectContaining({ version: 4, name: stored.name })])
+})

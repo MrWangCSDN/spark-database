@@ -1,5 +1,7 @@
 package cn.sunline.tss.tssveri.spark;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
+
 import java.io.Serializable;
 import java.sql.*;
 import java.time.LocalDateTime;
@@ -43,6 +45,8 @@ final class FullDifferenceStage {
     }
 
     static final class Writer implements AutoCloseable {
+        private static final ObjectMapper JSON = new ObjectMapper();
+
         private final Connection connection;
         private final PreparedStatement insert;
         private long localNo;
@@ -51,19 +55,30 @@ final class FullDifferenceStage {
         Writer(Connection connection,String run,int partition,long attempt) throws SQLException {
             this.connection=connection;
             connection.setAutoCommit(false);
-            insert=connection.prepareStatement("INSERT INTO TSS_BCOMP_FULL_STAGE_NEW(RUN_ID,PART_ID,ATTEMPT_ID,LOCAL_NO,LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON,PATTERN_ID,FIELDS_JSON) VALUES(?,?,?,?,?,?,?,?,?)");
+            insert=connection.prepareStatement("""
+                INSERT INTO TSS_BCOMP_FULL_STAGE_NEW(RUN_ID,PART_ID,ATTEMPT_ID,LOCAL_NO,LINE_RESULT,COMP_INDEX_STR,
+                    DETAIL_JSON,PATTERN_ID,FIELDS_JSON,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """);
             insert.setString(1,run);
             insert.setInt(2,partition);
             insert.setLong(3,attempt);
         }
 
         void append(SampleRow row,FieldPattern pattern,long occurrences) throws Exception {
+            append(row,pattern,occurrences,null,null);
+        }
+
+        void append(SampleRow row,FieldPattern pattern,long occurrences,String[] origin,String[] destination) throws Exception {
             String json=row.json();
             insert.setString(5,row.type);
             insert.setString(6,row.key);
             insert.setString(7,json);
             insert.setString(8,pattern==null?null:pattern.id);
             insert.setString(9,pattern==null?null:pattern.json);
+            // A missing side is SQL NULL. A present row can contain JSON nulls at individual positions.
+            insert.setString(10,origin==null?null:JSON.writeValueAsString(origin));
+            insert.setString(11,destination==null?null:JSON.writeValueAsString(destination));
             for(long n=0;n<occurrences;n++) {
                 localNo=Math.incrementExact(localNo);
                 insert.setLong(4,localNo);
@@ -91,7 +106,7 @@ final class FullDifferenceStage {
     private static final String WINNERS = " FROM TSS_BCOMP_FULL_STAGE_NEW s JOIN TSS_BCOMP_FULL_WIN_NEW w"
         +" ON w.RUN_ID=s.RUN_ID AND w.PART_ID=s.PART_ID AND w.ATTEMPT_ID=s.ATTEMPT_ID WHERE s.RUN_ID=?";
 
-    static void copyWinners(Connection c,String run,List<PartitionManifest> winners,String[] args,String date) throws SQLException {
+    static void copyWinners(Connection c,String run,List<PartitionManifest> winners) throws SQLException {
         long offset=0;
         try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_FULL_WIN_NEW(RUN_ID,PART_ID,ATTEMPT_ID,ROW_OFFSET) VALUES(?,?,?,?)")) {
             for(var winner:winners) {
@@ -119,10 +134,14 @@ final class FullDifferenceStage {
             if(stored[0]!=winner.totals.onlyDestination || stored[1]!=winner.totals.onlyOrigin || stored[2]!=winner.totals.different)
                 throw new SQLException("全量差异暂存数量与获胜分区不一致");
         }
-        String sql="INSERT INTO TSS_BCOMP_DTL_NEW(BCOMP_INDEX,TASK_DATE,TASK_BATCH,COMP_INDEX_STR,LINE_RESULT,RESULT_DATE,SAMPLE_NO,DETAIL_JSON,PATTERN_ID)"
-            +" SELECT ?,?,?,s.COMP_INDEX_STR,s.LINE_RESULT,?,w.ROW_OFFSET+s.LOCAL_NO,s.DETAIL_JSON,s.PATTERN_ID"+WINNERS;
+        String sql="""
+            INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,
+                DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON,PATTERN_ID)
+            SELECT s.RUN_ID,w.ROW_OFFSET+s.LOCAL_NO,s.LINE_RESULT,s.COMP_INDEX_STR,s.ORIGIN_ROW_JSON,
+                s.DESTINATION_ROW_JSON,COALESCE(s.FIELDS_JSON,'[]'),s.DETAIL_JSON,s.PATTERN_ID
+            """+WINNERS;
         try(var ps=c.prepareStatement(sql)) {
-            ps.setLong(1,Long.parseLong(args[6]));ps.setString(2,args[7]);ps.setString(3,args[8]);ps.setString(4,date);ps.setString(5,run);
+            ps.setString(1,run);
             // The affected-row count may exceed the 32-bit JDBC executeUpdate return type.
             ps.execute();
         }

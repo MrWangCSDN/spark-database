@@ -690,7 +690,7 @@ class ConfigurationApiTest {
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_CONF_NEW",Integer.class)).isEqualTo(1);
     }
 
-    @Test void importsSampleLimitsAndKeepsLegacyFallbackNullable() throws Exception {
+    @Test void importsExplicitSampleLimitsAndPreservesOmittedLimitsForMatchingConfigurations() throws Exception {
         for (int limit : new int[]{-1,0,37,1000,10000}) {
             mvc(() -> {}).perform(multipart("/api/configurations/import").file(scriptFile(sampleScript(""+limit))))
                 .andExpect(status().isOk());
@@ -698,8 +698,10 @@ class ConfigurationApiTest {
         }
         for (String legacy : new String[]{axonScript("HASH_TABLE"),hashScript("16","'HASH'")}) {
             mvc(() -> {}).perform(multipart("/api/configurations/import").file(scriptFile(legacy))).andExpect(status().isOk());
-            assertThat(jdbc.queryForObject("select BCOMP_SAMPLE_LIMIT from TSS_BCOMP_CONF_NEW where BCOMP_INDEX=1",Integer.class)).isNull();
+            assertThat(jdbc.queryForObject("select BCOMP_SAMPLE_LIMIT from TSS_BCOMP_CONF_NEW where BCOMP_INDEX=1",Integer.class)).isEqualTo(10000);
         }
+        mvc(() -> {}).perform(multipart("/api/configurations/import").file(scriptFile(axonScript("NEW_SAMPLE_LIMIT")))).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("select BCOMP_SAMPLE_LIMIT from TSS_BCOMP_CONF_NEW where BCOMP_NAME='NEW_SAMPLE_LIMIT'",Integer.class)).isNull();
     }
 
     @Test void invalidSampleLimitsRollBackReplacementAndDoNotRefresh() throws Exception {

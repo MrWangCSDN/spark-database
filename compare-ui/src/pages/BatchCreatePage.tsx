@@ -1,7 +1,7 @@
 import { FormEvent, useRef, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router-dom'
-import { api, RequestError } from '../api/client'
+import { api, RequestError, requestIdentity } from '../api/client'
 import type { BatchPreview, BatchRequest, BatchScope, BatchSummary, DatabaseSummary, PageResult } from '../api/types'
 import { ContentState } from '../components/ContentState'
 import { DatabaseConnectionSelect, type DatabaseOption } from '../components/DatabaseConnectionSelect'
@@ -9,13 +9,6 @@ import { PageHeader } from '../components/PageHeader'
 import { databaseConnectionDirection } from '../database/labels'
 
 function today() { const date = new Date(); return `${date.getFullYear()}${String(date.getMonth() + 1).padStart(2, '0')}${String(date.getDate()).padStart(2, '0')}` }
-// getRandomValues also works on internal HTTP pages where randomUUID is unavailable.
-function requestIdentity() {
-  const bytes = crypto.getRandomValues(new Uint8Array(16)); bytes[6] = (bytes[6] & 15) | 64; bytes[8] = (bytes[8] & 63) | 128
-  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('')
-  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
-}
-
 function isSafeDatabaseId(id: unknown): id is number {
   // The API returns numeric IDs, which native JSON parsing may round outside this range.
   return typeof id === 'number' && Number.isSafeInteger(id) && id > 0

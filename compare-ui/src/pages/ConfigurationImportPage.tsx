@@ -24,7 +24,7 @@ export function ConfigurationImportPage() {
     },
     onSuccess: result => {
       setCacheReady(result.saved && result.cacheRefreshed)
-      if (result.saved) for (const prefix of ['configurations', 'daily-results', 'daily-result', 'daily-field-patterns', 'daily-samples', 'differences']) void client.invalidateQueries({ queryKey: [prefix] })
+      if (result.saved) for (const prefix of ['configurations', 'daily-results', 'daily-result', 'daily-field-patterns', 'daily-samples', 'differences', 'full-archives', 'full-archive', 'archive-filters', 'archive-query-context', 'archive-patterns', 'archive-differences']) void client.invalidateQueries({ queryKey: [prefix] })
     },
     onError: (error: Error) => setValidation(error.message)
   })
@@ -57,11 +57,15 @@ export function ConfigurationImportPage() {
     <Link className="back-link" to="/configurations">← 返回核对配置</Link>
     <div className="page-heading"><div><span className="eyebrow">AXON CONFIG IMPORT</span><h1>导入 Axon 配置</h1><p>执行 Axon-Link 已生成的三表 SQL，导入并刷新缓存后，可直接发起整批比对。</p></div><button className="button primary" disabled={mutation.isPending}>{mutation.isPending ? '导入中…' : '执行导入'}</button></div>
 
-    <div className="notice warning" role="note"><div><strong>该操作会整体替换核对配置并清理历史结果</strong><p>脚本会清空并重建 TSS_BCOMP_CONF_NEW、TSS_BCOMP_FIELD_NEW、TSS_BCOMP_TABLE_SQL_NEW，并按发布时间清理超过 7 天的历史结果与样本。任务和批次历史保留。存在等待或运行任务时后端会拒绝执行。</p></div></div>
+    <div className="notice warning" role="note"><div><strong>该操作会整体替换核对配置并清理历史结果</strong><p>脚本会清空并重建 TSS_BCOMP_CONF_NEW、TSS_BCOMP_FIELD_NEW、TSS_BCOMP_TABLE_SQL_NEW，并按发布时间清理超过 7 天的历史结果与样本。独立全量存档及其过滤版本同样按存档发布时间保留 7 天。任务和批次历史保留。差异规则与绑定保留。存在等待或运行任务时后端会拒绝执行。</p></div></div>
     <SaveWarning message={result && !result.cacheRefreshed ? result.warning || '配置已导入，但缓存刷新失败，请重试。' : null} savedTitle="配置已导入" successMessage="新配置已加载到当前服务实例。" onRefreshed={() => setCacheReady(true)} />
     {validation && <div className="notice error" role="alert">{validation}</div>}
     {result && <section className="import-result" aria-label="导入结果"><div><span>配置</span><strong>已导入 {result.configurationCount} 个配置</strong></div><div><span>字段</span><strong>{result.fieldCount} 个字段</strong></div><div><span>两侧 SQL</span><strong>{result.tableSqlCount} 条</strong></div></section>}
-    {cleanup && <section className="section-block" aria-label="历史结果清理"><div className="section-heading"><div><h2>历史结果清理完成</h2><p>每日结果按发布时间保留最近 {cleanup.retentionDays} 天，截止时间 {formatTime(cleanup.cutoff)}；截止时刻及之后保留。</p></div></div><p>已清理 {cleanup.deletedResults.toLocaleString()} 条每日结果、{cleanup.deletedDetails.toLocaleString()} 条差异明细（其中旧版明细 {cleanup.deletedLegacyDetails.toLocaleString()} 条）。</p><p>字段组合统计 {cleanup.deletedFieldPatterns.toLocaleString()} 条，字段差异计数 {cleanup.deletedFieldCounts.toLocaleString()} 条。任务和批次历史保留，无法确认时间的遗留明细保留。</p></section>}
+    {cleanup && <section className="section-block" aria-label="历史结果清理"><div className="section-heading"><div><h2>历史结果清理完成</h2><p>每日结果按发布时间保留最近 {cleanup.retentionDays} 天，截止时间 {formatTime(cleanup.cutoff)}；截止时刻及之后保留。</p></div></div><p>已清理 {cleanup.deletedResults.toLocaleString()} 条每日结果、{cleanup.deletedDetails.toLocaleString()} 条差异明细（其中旧版明细 {cleanup.deletedLegacyDetails.toLocaleString()} 条）。</p><p>字段组合统计 {cleanup.deletedFieldPatterns.toLocaleString()} 条，字段差异计数 {cleanup.deletedFieldCounts.toLocaleString()} 条。任务和批次历史保留，无法确认时间的遗留明细保留。</p>
+      {cleanup.deletedFullArchives !== undefined && cleanup.deletedFullRecords !== undefined && <p>
+        已清理全量存档 {cleanup.deletedFullArchives.toLocaleString()} 次运行，归档差异明细 {cleanup.deletedFullRecords.toLocaleString()} 条。对应过滤版本随存档清理，差异规则与绑定保留。
+      </p>}
+    </section>}
 
     {result?.saved && cacheReady && <div className="import-next-actions"><span>配置已导入，缓存已刷新。</span><Link className="button primary" to="/batches/new">发起全部比对</Link><Link className="button ghost" to="/configurations">查看配置</Link></div>}
 

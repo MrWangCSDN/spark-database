@@ -5,8 +5,8 @@ import { ThemeSwitcher } from './ThemeSwitcher'
 type NavigationIcon = 'overview' | 'tasks' | 'config' | 'database'
 
 const navigation: Array<{ label: string; items: Array<{ to: string; label: string; icon: NavigationIcon }> }> = [
-  { label: '管理视图', items: [{ to: '/', label: '核对工作台', icon: 'overview' }, { to: '/batches', label: '核对批次', icon: 'tasks' }, { to: '/results', label: '每日结果', icon: 'tasks' }] },
-  { label: '基础配置', items: [{ to: '/configurations', label: '核对配置', icon: 'config' }, { to: '/databases', label: '数据库连接', icon: 'database' }] }
+  { label: '管理视图', items: [{ to: '/', label: '核对工作台', icon: 'overview' }, { to: '/batches', label: '核对批次', icon: 'tasks' }, { to: '/results', label: '每日结果', icon: 'tasks' }, { to: '/full-archives', label: '全量存档', icon: 'tasks' }] },
+  { label: '基础配置', items: [{ to: '/configurations', label: '核对配置', icon: 'config' }, { to: '/difference-rules', label: '差异规则', icon: 'config' }, { to: '/databases', label: '数据库连接', icon: 'database' }] }
 ]
 
 const paths: Record<NavigationIcon, string> = {

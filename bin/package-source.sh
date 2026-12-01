@@ -38,6 +38,9 @@ required=(
   docs/migration/intranet-build.md
   sql/add_bcomp_max_partition_num_new.sql
   sql/add_bcomp_max_partition_num_gdb.sql
+  sql/add_bcomp_full_archive_filters_new.sql
+  sql/add_bcomp_full_archive_filters_gdb.sql
+  docs/migration/full-archive-rules.md
 )
 for file in "${required[@]}"; do
   test -f "$staging_dir/$root_name/$file" || {
@@ -45,6 +48,34 @@ for file in "${required[@]}"; do
     exit 1
   }
 done
+
+# Curated parser supplement only; never copy an entire Maven cache or settings.
+parser_repo="${SOURCE_JSQLPARSER_REPO:-$HOME/.m2/repository/com/github/jsqlparser/jsqlparser/4.9}"
+offline_dir="$staging_dir/$root_name/offline-maven"
+mkdir -p "$offline_dir/com/github/jsqlparser/jsqlparser/4.9"
+for extension in jar pom; do
+  parser_file="jsqlparser-4.9.$extension"
+  test -s "$parser_repo/$parser_file" || {
+    printf '缺少离线解析库：%s\n' "$parser_repo/$parser_file" >&2
+    exit 1
+  }
+  cp "$parser_repo/$parser_file" "$offline_dir/com/github/jsqlparser/jsqlparser/4.9/"
+done
+cat > "$offline_dir/README.md" <<'OFFLINE'
+# JSQLParser 4.9 离线补充
+
+仅包含官方 `com.github.jsqlparser:jsqlparser:4.9` 的 JAR 和 POM，无运行时传递依赖。
+若企业 Maven 仓库已有此坐标，可直接使用。否则在解压源码根目录执行：
+
+```bash
+mvn install:install-file \
+  -Dfile=offline-maven/com/github/jsqlparser/jsqlparser/4.9/jsqlparser-4.9.jar \
+  -DpomFile=offline-maven/com/github/jsqlparser/jsqlparser/4.9/jsqlparser-4.9.pom
+```
+
+安装插件及项目其余依赖仍需企业镜像/预置；这不是完整离线 Maven 仓库。
+OFFLINE
+(cd "$offline_dir" && shasum -a 256 com/github/jsqlparser/jsqlparser/4.9/* > SHA256SUMS)
 
 archive="$output_dir/${root_name}.zip"
 rm -f "$archive" "$archive.sha256"

@@ -59,6 +59,21 @@ public class ConfigurationService {
         if(command.basic().sourceTableName()!=null && current.basic().sourceTableName()!=null && !java.util.Objects.equals(current.basic().sourceTableName(),command.basic().sourceTableName()))throw ApiException.conflict("CONFIGURATION_SOURCE_IMMUTABLE","真实来源表不可修改，请创建新配置");
         repository.update(command);return finish(index);
     }
+
+    public ConfigurationSaveResult updateSampleLimit(long index,Integer limit) {
+        if(limit!=null && (limit< -1 || limit>10000)) throw invalidSampleLimit();
+        return cn.sunline.tss.compare.ControlPlaneLock.call(()->{
+            find(index);
+            if(repository.inUse(index))throw ApiException.conflict("CONFIGURATION_IN_USE","核对配置正被等待或运行任务引用");
+            repository.updateSampleLimit(index,limit);
+            return finish(index);
+        });
+    }
+
+    static ApiException invalidSampleLimit() {
+        return ApiException.badRequest("INVALID_SAMPLE_LIMIT","差异明细限制必须为 null、-1 或 0～10000 的整数");
+    }
+
     public ConfigurationSaveResult copy(long index,CopyConfigurationRequest request){
         return cn.sunline.tss.compare.ControlPlaneLock.call(() -> copyLocked(index, request));
     }

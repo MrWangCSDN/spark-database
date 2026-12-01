@@ -163,7 +163,10 @@ class NullableUniqueKeyTest {
             }
             var mapper=new com.fasterxml.jackson.databind.ObjectMapper();
             int originSamples=0,destinationSamples=0,repeatedSamples=0;
-            try(var detail=statement.executeQuery("SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW WHERE LINE_RESULT IN ('2','3')")) {
+            String detailQuery=limit==-1
+                ?"SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON FROM TSS_BCOMP_FULL_RECORD_NEW"
+                :"SELECT LINE_RESULT,COMP_INDEX_STR,DETAIL_JSON FROM TSS_BCOMP_DTL_NEW";
+            try(var detail=statement.executeQuery(detailQuery+" WHERE LINE_RESULT IN ('2','3')")) {
                 while(detail.next()) {
                     assertEquals("[null]",detail.getString("COMP_INDEX_STR"));
                     var json=mapper.readTree(detail.getString("DETAIL_JSON"));
@@ -172,6 +175,14 @@ class NullableUniqueKeyTest {
                     for(var field:json.get("fields")) {
                         assertTrue(field.get(originOnly?"destinationValue":"originValue").isNull());
                         if(originOnly&&"VAL".equals(field.get("name").asText())&&"same".equals(field.get("originValue").asText())) repeatedSamples++;
+                    }
+                    if(limit==-1) {
+                        assertNull(detail.getString(originOnly?"DESTINATION_ROW_JSON":"ORIGIN_ROW_JSON"));
+                        var raw=mapper.readTree(detail.getString(originOnly?"ORIGIN_ROW_JSON":"DESTINATION_ROW_JSON"));
+                        assertEquals(2,raw.size());
+                        assertTrue(raw.get(0).isNull());
+                        assertEquals(json.path("fields").get(1).path(originOnly?"originValue":"destinationValue"),raw.get(1));
+                        assertEquals(mapper.readTree("[]"),mapper.readTree(detail.getString("FIELDS_JSON")));
                     }
                 }
             }

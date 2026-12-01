@@ -5,8 +5,17 @@ import java.time.*;
 import java.time.format.DateTimeFormatter;
 import java.util.*;
 
-/** Publish summary, bounded samples and task completion in one metadata transaction. */
+/** Publish the daily summary, samples or full archive, and task completion in one metadata transaction. */
 final class DailyResultPublisher {
+    private static final String RESULT_COLUMNS = """
+        BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,CONFIGURATION_MODULE,
+        SOURCE_TABLE_NAME,CONFIGURATION_DISPLAY_NAME,CONFIGURATION_SCOPE,REVISER_NAME,REVISER_USERNAME,
+        ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,
+        ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,
+        DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,DETAILS_EXPIRED,
+        FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,QUERY_CONTEXT_JSON,FULL_ARCHIVE_VERSION
+        """;
+
     static final class TaskDatabaseContextException extends SQLException {
         TaskDatabaseContextException(String reason) {super("TASK_DATABASE_CONTEXT_INVALID: "+reason);}
     }
@@ -99,9 +108,19 @@ final class DailyResultPublisher {
         }
         publish(c,args,context,totals,run,-1,totals.onlyOrigin,totals.onlyDestination,totals.different,
             (conn,index,date,version)->{
-                FullDifferenceStage.copyWinners(conn,version,winners,args,date);
+                archiveCurrentResult(conn,index,date,version);
+                FullDifferenceStage.copyWinners(conn,version,winners);
                 FullDifferenceStage.publishPatterns(conn,version,index,date,totals.different);
             });
+    }
+
+    private static void archiveCurrentResult(Connection c,long index,String date,String run) throws SQLException {
+        String sql="INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW("+RESULT_COLUMNS+") SELECT "+RESULT_COLUMNS
+            +" FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND RUN_ID=?";
+        try(var ps=c.prepareStatement(sql)) {
+            ps.setLong(1,index);ps.setString(2,date);ps.setString(3,run);
+            if(ps.executeUpdate()!=1) throw new SQLException("全量差异归档摘要不完整");
+        }
     }
 
     private static void publish(Connection c,String[] args,Context context,ResultAggregate result,String runId,int detailLimit,
@@ -125,14 +144,15 @@ final class DailyResultPublisher {
             for(String table:new String[]{"TSS_BCOMP_DTL_NEW","TSS_BCOMP_FIELD_DIFF_NEW","TSS_BCOMP_FIELD_COUNT_NEW","TSS_BCOMP_RESULT_NEW"}) {
                 try(var ps=c.prepareStatement("DELETE FROM "+table+" WHERE BCOMP_INDEX=? AND RESULT_DATE=?")) { ps.setLong(1,index);ps.setString(2,date);ps.execute(); }
             }
-            try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,CONFIGURATION_MODULE,SOURCE_TABLE_NAME,CONFIGURATION_DISPLAY_NAME,CONFIGURATION_SCOPE,REVISER_NAME,REVISER_USERNAME,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,DETAILS_EXPIRED,FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,QUERY_CONTEXT_JSON) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'0',1,?,?)")) {
+            try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_RESULT_NEW("+RESULT_COLUMNS
+                    +") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'0',1,?,?,?)")) {
                 int i=1;ps.setLong(i++,index);ps.setString(i++,date);ps.setString(i++,runId);ps.setString(i++,args[7]);ps.setString(i++,args[8]);ps.setString(i++,args[9]);ps.setString(i++,context.code());ps.setString(i++,context.module());
                 ps.setString(i++,context.sourceTableName());ps.setString(i++,context.configurationDisplayName());ps.setString(i++,context.configurationScope());
                 ps.setString(i++,context.reviserName());ps.setString(i++,context.reviserUsername());
                 ps.setObject(i++,context.originId());ps.setString(i++,context.originName());ps.setObject(i++,context.destinationId());ps.setString(i++,context.destinationName());
                 ps.setLong(i++,result.originCount());ps.setLong(i++,result.destinationCount());ps.setLong(i++,result.matched);ps.setLong(i++,result.onlyOrigin);ps.setLong(i++,result.onlyDestination);ps.setLong(i++,result.different);
                 ps.setInt(i++,detailLimit);ps.setLong(i++,originSaved);ps.setLong(i++,destinationSaved);ps.setLong(i++,differentSaved);ps.setString(i++,now);ps.setInt(i++,fieldCounts.size());
-                ps.setString(i,context.queryContextJson());ps.executeUpdate();
+                ps.setString(i++,context.queryContextJson());ps.setInt(i,detailLimit==-1?1:0);ps.executeUpdate();
             }
             try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_FIELD_COUNT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,FIELD_NAME,DIFFERENT_COUNT) VALUES(?,?,?,?,?)")) {
                 for(var field:fieldCounts.entrySet()) {
