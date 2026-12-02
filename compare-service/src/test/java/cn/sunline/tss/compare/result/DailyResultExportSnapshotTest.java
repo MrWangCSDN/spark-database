@@ -19,7 +19,8 @@ class DailyResultExportSnapshotTest {
     @BeforeEach void setup() {
         source=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=5000","sa","");
         new ResourceDatabasePopulator(new FileSystemResource("../sql/create_bcomp_new.sql")).execute(source);
-        jdbc=new JdbcTemplate(source);repository=new DailyResultRepository(source,new ObjectMapper());
+        jdbc=new JdbcTemplate(source);repository=new DailyResultRepository(source,new ObjectMapper(),cn.sunline.tss.compare.metadata.MetadataSqlDialect.forType(cn.sunline.tss.compare.metadata.MetadataDbType.GAUSSDB),
+            java.time.Clock.fixed(java.time.Instant.parse("2026-09-29T04:00:00Z"),java.time.ZoneId.of("Asia/Shanghai")));
     }
     @Test void capturesAllTablesWithoutPaginationOrSampleDependence() {
         insert(1,260,1);count(1,"A",260);count(1,"B",180);
@@ -150,7 +151,9 @@ class DailyResultExportSnapshotTest {
         assertThatThrownBy(()->new ResultRetention(repository,1).clean()).isInstanceOf(org.springframework.dao.DataAccessException.class);
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FULL_RUN_NEW",Long.class)).isZero();
         assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW",Long.class)).isEqualTo(1);
-        assertThat(repository.exact(1,"20260928").differentSamples()).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT DIFFERENT_SAMPLES FROM TSS_BCOMP_RESULT_NEW",Long.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT DETAILS_EXPIRED FROM TSS_BCOMP_RESULT_NEW",String.class)).isEqualTo("0");
+        assertThat(repository.exact(1,"20260928").differentSamples()).isZero();
     }
 
     @Test void reportsUnavailableTablesWithBoundedMessage() {

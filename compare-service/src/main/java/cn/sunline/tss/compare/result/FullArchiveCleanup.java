@@ -7,7 +7,6 @@ import org.springframework.jdbc.core.PreparedStatementCallback;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 
 import java.time.Clock;
-import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -17,7 +16,7 @@ import java.util.Locale;
 
 /** Removes expired archive versions in the caller's metadata transaction. */
 public final class FullArchiveCleanup {
-    public static final int RETENTION_DAYS=7;
+    public static final int RETENTION_DAYS=DifferenceRetention.DAYS;
     private static final int BATCH_SIZE=100;
     private static final DateTimeFormatter TIME=DateTimeFormatter.ofPattern("uuuuMMddHHmmss",Locale.ROOT)
         .withResolverStyle(ResolverStyle.STRICT);
@@ -29,7 +28,7 @@ public final class FullArchiveCleanup {
     private FullArchiveCleanup() {}
 
     public static String cutoff(Clock clock) {
-        return LocalDate.now(clock).minusDays(RETENTION_DAYS-1L).atStartOfDay().format(TIME);
+        return DifferenceRetention.cutoff(clock);
     }
 
     public static Summary clean(JdbcTemplate jdbc,String cutoff) {

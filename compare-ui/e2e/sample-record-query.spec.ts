@@ -254,6 +254,135 @@ test('invalidates an open query when the summary refresh observes a different ve
   expect(bodies).toEqual([{ version: 'v1', type: '3', sampleNo: 19, allFields: false }])
 })
 
+for (const pending of [false, true]) {
+  test(`ordinary samples close ${pending ? 'an in-flight' : 'a completed'} lookup at expiry and keep statistics and frozen SQL`, async ({ page }, testInfo) => {
+    let expired = false
+    const requests: string[] = []
+    const bodies: unknown[] = []
+    let lookupAborted = false
+    page.on('requestfailed', request => {
+      if (request.url().endsWith('/record-query')) lookupAborted = true
+    })
+    let releaseLookup = () => {}
+    const lookupGate = new Promise<void>(resolve => { releaseLookup = resolve })
+    const ordinary = { ...summary, detailLimit: 1000 }
+    await page.route('**/api/results/**', async route => {
+      const url = new URL(route.request().url())
+      const header = expired ? { ...ordinary, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 } : ordinary
+      if (url.pathname === resultPath) return route.fulfill({ json: header })
+      if (url.pathname.endsWith('/query-context')) return route.fulfill({ json: { available: !expired, keys, originSql, destinationSql } })
+      if (url.pathname.endsWith('/field-patterns')) {
+        requests.push('patterns')
+        return route.fulfill({ json: [{ patternId: 'a'.repeat(64), fields: ['BALANCE'], differentCount: 2, sampleCount: expired ? 0 : 2, collapsedPatternCount: 1 }] })
+      }
+      if (url.pathname.endsWith('/differences')) {
+        requests.push('samples')
+        return route.fulfill({ json: { summary: header, items: expired ? [] : [record(19, 'CACHED-CUSTOMER')], page: 0, size: 100, total: expired ? 0 : 2 } })
+      }
+      if (url.pathname.endsWith('/record-query')) {
+        bodies.push(route.request().postDataJSON())
+        if (pending) await lookupGate
+        return route.fulfill({ json: { queriedAt: '2026-12-01T05:30:00Z', allFields: false, sides: [recordSide('origin', false), recordSide('destination', false)] } }).catch(() => {})
+      }
+      return route.fulfill({ status: 404, json: { code: 'NOT_FOUND', message: 'not found' } })
+    })
+    await page.clock.install()
+    await page.goto('/results/8/20261129')
+    await page.getByRole('tab', { name: '主键相同、字段不同 2' }).click()
+    await expect(page.getByRole('cell').filter({ hasText: 'CACHED-CUSTOMER' })).toBeVisible()
+    await page.getByRole('button', { name: 'DB 查询' }).click()
+    const dialog = page.getByRole('dialog', { name: 'DB 查询' })
+    await expect(dialog).toBeVisible()
+    if (!pending) await expect(dialog.getByRole('cell', { name: '100', exact: true })).toBeVisible()
+    else await expect(dialog.getByText('正在查询数据库')).toBeVisible()
+
+    expired = true
+    await page.clock.fastForward(16000)
+    await expect(page.getByText('样本已按保留期限清理，全量汇总仍保留。')).toBeVisible()
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByRole('region', { name: '差异样本宽表' })).toHaveCount(0)
+    await expect(page.getByLabel('分页')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /\[BALANCE\].*2 行.*0 条/ })).toBeDisabled()
+    await expect(page.getByRole('tab', { name: '主键相同、字段不同 2' })).toBeVisible()
+    const callsAtExpiry = requests.length
+    releaseLookup()
+    if (pending) await expect.poll(() => lookupAborted).toBe(true)
+    await page.getByRole('tab', { name: '仅 UAT 存在 2' }).click()
+    await page.getByRole('tab', { name: '主键相同、字段不同 2' }).click()
+    await page.clock.fastForward(16000)
+    expect(requests.length).toBe(callsAtExpiry)
+    expect(bodies).toHaveLength(1)
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(page.getByRole('button', { name: 'DB 查询' })).toHaveCount(0)
+    await page.getByRole('button', { name: '展开核对 SQL' }).first().click()
+    await expect(page.getByText(originSql, { exact: true })).toBeVisible()
+    await page.screenshot({ path: testInfo.outputPath(`ordinary-expired-${pending ? 'pending' : 'completed'}.png`), fullPage: true, animations: 'disabled' })
+  })
+}
+
+test('a record expiry response immediately blocks ordinary cached rows and survives remount before the next summary', async ({ page }, testInfo) => {
+  const ordinary = { ...summary, detailLimit: 1000 }
+  let delayHeader = false
+  let releaseHeader = () => {}
+  const headerGate = new Promise<void>(resolve => { releaseHeader = resolve })
+  await page.route('**/api/batches/runtime', route => route.fulfill({ json: { tasksEnabled: true, concurrency: 1, maxBatchSize: 5000 } }))
+  await page.route('**/api/batches?*', route => route.fulfill({ json: { items: [], page: 0, size: 5, total: 0 } }))
+  await page.route('**/api/results/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === resultPath) {
+      if (delayHeader) await headerGate
+      return route.fulfill({ json: delayHeader ? { ...ordinary, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 } : ordinary })
+    }
+    if (path.endsWith('/query-context')) return route.fulfill({ json: { available: true, keys, originSql } })
+    if (path.endsWith('/differences')) return route.fulfill({ json: { summary: ordinary, items: [record(19, 'EXPIRED-LOOKUP-ROW')], page: 0, size: 100, total: 2 } })
+    if (path.endsWith('/record-query')) return route.fulfill({ status: 409, json: { code: 'RESULT_EXPIRED', message: '此结果的差异样本已过期' } })
+    return route.fulfill({ json: [] })
+  })
+  await page.goto('/results/8/20261129')
+  await page.getByRole('button', { name: 'DB 查询' }).click()
+  await expect(page.getByText('样本已按保留期限清理，全量汇总仍保留。')).toBeVisible()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await expect(page.getByRole('region', { name: '差异样本宽表' })).toHaveCount(0)
+  await expect(page.getByLabel('分页')).toHaveCount(0)
+  await expect(page.getByRole('tab', { name: '主键相同、字段不同 2' })).toBeVisible()
+  await page.getByRole('link', { name: '核对工作台', exact: true }).click()
+  delayHeader = true
+  await page.goBack()
+  await expect(page.getByText('样本已按保留期限清理，全量汇总仍保留。')).toBeVisible()
+  await expect(page.getByRole('region', { name: '差异样本宽表' })).toHaveCount(0)
+  releaseHeader()
+  await page.screenshot({ path: testInfo.outputPath('ordinary-record-expired.png'), fullPage: true, animations: 'disabled' })
+})
+
+test('a late expiry response for an old run cannot expire the replacement run', async ({ page }) => {
+  let version = 'v1', release = () => {}
+  const responseGate = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/api/results/**', async route => {
+    const path = new URL(route.request().url()).pathname
+    const header = { ...summary, runId: version, detailLimit: 1000, originCount: version === 'v1' ? 5 : 9 }
+    if (path === resultPath) return route.fulfill({ json: header })
+    if (path.endsWith('/query-context')) return route.fulfill({ json: { available: true, keys, originSql } })
+    if (path.endsWith('/differences')) return route.fulfill({ json: { summary: header, items: [record(19, `CUSTOMER-${version}`)], page: 0, size: 100, total: 2 } })
+    if (path.endsWith('/record-query')) {
+      await responseGate
+      return route.fulfill({ status: 409, json: { code: 'RESULT_EXPIRED', message: '旧结果已过期' } }).catch(() => {})
+    }
+    return route.fulfill({ json: [] })
+  })
+  await page.clock.install()
+  await page.goto('/results/8/20261129')
+  await page.getByRole('button', { name: 'DB 查询' }).click()
+  await expect(page.getByRole('dialog')).toBeVisible()
+  version = 'v2'
+  await page.clock.fastForward(16000)
+  await expect(page.getByRole('cell').filter({ hasText: 'CUSTOMER-v2' })).toBeVisible()
+  await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
+  release()
+  await expect(page.getByText('样本已按保留期限清理，全量汇总仍保留。')).toHaveCount(0)
+  await expect(page.getByRole('region', { name: '差异样本宽表' })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'DB 查询' })).toBeEnabled()
+})
+
 test('saves a full key mapping for one side and leaves the other side on auto-detection', async ({ page }) => {
   const field = (name: string, position: number, indexFlag: string) => ({
     name, type: '1', memo: '', oldIndex: position, newIndex: position, indexFlag, enumFlag: '0',

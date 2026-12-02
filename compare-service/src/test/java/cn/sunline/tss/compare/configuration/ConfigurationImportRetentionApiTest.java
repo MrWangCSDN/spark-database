@@ -38,21 +38,21 @@ class ConfigurationImportRetentionApiTest {
     @Test void importCleansBothDialectsAtTheFixedPublishCutoffAndPreservesHistory() throws Exception {
         for(MetadataDbType type:MetadataDbType.values()) {
             var f=new Fixture(type);
-            f.result(22,"20240101","20261119095959",true);
+            f.result(22,"20240101","20261119235959",true);
             f.result(23,"20200101","20261126100000",false); // old business day, freshly rerun
-            f.result(24,"20240101","20261119100000",false); // exact cutoff remains
-            f.result(25,"20240101","20261119100001",false);
-            f.legacy(30,"old","3","20261119095959");
+            f.result(24,"20240101","20261120000000",false); // exact cutoff remains
+            f.result(25,"20240101","20261120000001",false);
+            f.legacy(30,"old","3","20261119235959");
             f.legacy(31,"recent","3","20261126100000");
             f.legacy(32,"orphan",null,null);
             f.legacy(33,"invalid","3","20260230010203");
             f.legacy(34,"missing-end","3",null);
-            f.legacy(35,"cancelled","5","20261119095959");
+            f.legacy(35,"cancelled","5","20261119235959");
             long tasks=f.count("TSS_BCOMP_TASK_NEW");
 
             f.importScript(f.source,f.script(),()->{}).andExpect(status().isOk())
                 .andExpect(jsonPath("$.cleanup.retentionDays").value(7))
-                .andExpect(jsonPath("$.cleanup.cutoff").value("20261119100000"))
+                .andExpect(jsonPath("$.cleanup.cutoff").value("20261120000000"))
                 .andExpect(jsonPath("$.cleanup.deletedResults").value(1))
                 .andExpect(jsonPath("$.cleanup.deletedDetails").value(3))
                 .andExpect(jsonPath("$.cleanup.deletedLegacyDetails").value(2))

@@ -62,7 +62,7 @@ class ArchiveRetentionTest {
         fixture.jdbc.update("INSERT INTO TSS_BCOMP_BATCH_NEW VALUES('batch','request','hash','20200101',NULL,NULL,'20200101000000',1)");
 
         fixture.importScript().andExpect(status().isOk())
-            .andExpect(jsonPath("$.cleanup.cutoff").value("20261119100000"))
+            .andExpect(jsonPath("$.cleanup.cutoff").value(BOUNDARY))
             .andExpect(jsonPath("$.cleanup.fullArchiveCutoff").value(BOUNDARY))
             .andExpect(jsonPath("$.cleanup.deletedFullArchives").value(2))
             .andExpect(jsonPath("$.cleanup.deletedFullRecords").value(3));

@@ -152,6 +152,14 @@ class TaskManagementApiTest {
             .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
             .andExpect(jsonPath("$.items[0].businessKey").value("[A]"));
     }
+    @Test void oldTaskRouteHidesReliablyExpiredLegacyDetailsWithoutDeletingTheTask() throws Exception {
+        jdbc.update("INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE,END_DATETIME) VALUES(22,'20990101','old','D','3','20000101000000')");
+        jdbc.update("INSERT INTO TSS_BCOMP_DTL_NEW(BCOMP_INDEX,TASK_DATE,TASK_BATCH,COMP_INDEX_STR,LINE_RESULT,LINE_CONTENT1) VALUES(22,'20990101','old','secret','4','old value')");
+        mvc.perform(get("/api/tasks/22/20990101/old/D/differences")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.total").value(0)).andExpect(jsonPath("$.items").isEmpty());
+        mvc.perform(get("/api/tasks/22/20990101/old/D")).andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW",Long.class)).isEqualTo(1);
+    }
 
     @Test
     void rejectsOversizedPageAndSortInjection() throws Exception {

@@ -21,8 +21,6 @@ import java.util.ArrayList;
 import java.util.Locale;
 import java.io.Reader;
 import java.time.Clock;
-import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.util.Objects;
 
 @Repository
@@ -159,9 +157,8 @@ public class ConfigurationRepository {
                 for(var entry:metadata.entrySet()) jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET SOURCE_TABLE_NAME=COALESCE(SOURCE_TABLE_NAME,?),CONFIGURATION_NAME=COALESCE(CONFIGURATION_NAME,?),CONFIGURATION_SCOPE=COALESCE(CONFIGURATION_SCOPE,?) WHERE BCOMP_INDEX=?",entry.getValue()[0],entry.getValue()[1],entry.getValue()[2],entry.getKey());
                 jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET SOURCE_TABLE_NAME=COALESCE(SOURCE_TABLE_NAME,BCOMP_NAME),CONFIGURATION_NAME=COALESCE(CONFIGURATION_NAME,BCOMP_NAME)");
                 Clock committedAt=Clock.fixed(clock.instant(),clock.getZone());
-                String historyCutoff=LocalDateTime.now(committedAt).minusDays(7)
-                    .format(DateTimeFormatter.ofPattern("uuuuMMddHHmmss",Locale.ROOT));
-                return new ImportOutcome(parsed,ResultHistoryCleanup.clean(jdbc,historyCutoff,FullArchiveCleanup.cutoff(committedAt)));
+                String cutoff=FullArchiveCleanup.cutoff(committedAt);
+                return new ImportOutcome(parsed,ResultHistoryCleanup.clean(jdbc,cutoff,cutoff));
             });
         } catch(cn.sunline.tss.compare.api.ApiException exception){throw exception;}
         catch(DataAccessException exception){throw cn.sunline.tss.compare.api.ApiException.unprocessable("CONFIG_SCRIPT_EXECUTION_FAILED","配置导入或历史结果清理失败，均未提交，请检查数据库表结构、约束或执行日志",exception);}

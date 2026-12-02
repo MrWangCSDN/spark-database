@@ -48,7 +48,8 @@ class DailyResultApiTest {
     @BeforeEach void setup() {
         var ds=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL;DB_CLOSE_DELAY=-1","sa","");
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(ds);
-        jdbc=new JdbcTemplate(ds);repository=new DailyResultRepository(ds,new ObjectMapper());
+        jdbc=new JdbcTemplate(ds);repository=new DailyResultRepository(ds,new ObjectMapper(),cn.sunline.tss.compare.metadata.MetadataSqlDialect.forType(cn.sunline.tss.compare.metadata.MetadataDbType.GAUSSDB),
+            java.time.Clock.fixed(java.time.Instant.parse("2026-09-22T04:00:00Z"),java.time.ZoneId.of("Asia/Shanghai")));
         var exportService=new DailyResultExportService(repository,new DailyResultWorkbookWriter());
         mvc=MockMvcBuilders.standaloneSetup(new DailyResultController(repository,exportService)).setControllerAdvice(new ApiExceptionHandler()).build();
         jdbc.update("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,CONFIGURATION_MODULE,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,DETAILS_EXPIRED) VALUES(1,'20260920','v1','20260921','b1','D','客户表','dept',1,'sit',2,'uat',1000005,2000005,3,1000000,2000000,2,1000,1,0,0,'20260922120000','0')");
@@ -273,6 +274,23 @@ class DailyResultApiTest {
         var summary=repository.exact(1,"20260920");assertThat(summary.onlyOriginCount()).isEqualTo(1000000);
         assertThat(summary.detailsExpired()).isEqualTo("1");assertThat(summary.originSamples()).isZero();
         assertThat(repository.expire("20260923000000")).isZero();
+    }
+    @Test void expiredPublicationIsHiddenBeforeTheCleanupRuns() throws Exception {
+        jdbc.update("UPDATE TSS_BCOMP_RESULT_NEW SET PUBLISHED_AT='20000101000000'");
+        jdbc.update("INSERT INTO TSS_BCOMP_FIELD_DIFF_NEW VALUES(1,'20260920','v1','pattern','[\"id\"]',2,1,1)");
+        mvc.perform(get("/api/results/1/20260920")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.detailsExpired").value("1")).andExpect(jsonPath("$.originSamples").value(0))
+            .andExpect(jsonPath("$.onlyOriginCount").value(1000000));
+        mvc.perform(get("/api/results").param("date","20260920")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.results.items[0].detailsExpired").value("1"));
+        mvc.perform(get("/api/results/1/20260920/differences").param("type","3").param("version","v1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items").isEmpty()).andExpect(jsonPath("$.total").value(0))
+            .andExpect(jsonPath("$.summary.detailsExpired").value("1"));
+        mvc.perform(get("/api/results/1/20260920/field-patterns").param("version","v1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$[0].differentCount").value(2))
+            .andExpect(jsonPath("$[0].sampleCount").value(0));
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW",Long.class)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT DETAILS_EXPIRED FROM TSS_BCOMP_RESULT_NEW",String.class)).isEqualTo("0");
     }
     @Test void listsExactFieldPatternsAndPagesOnlySelectedSamples() throws Exception {
         String first="a".repeat(64),second="b".repeat(64);

@@ -24,7 +24,7 @@ async function chooseBatchConnection(page: Page, side: '原侧' | '目标侧', k
 
 const importResult: ConfigScriptImportResult = {
   saved: true, cacheRefreshed: false, configurationCount: 2, fieldCount: 18, tableSqlCount: 2, warning: '配置已导入，但缓存刷新失败',
-  cleanup: { retentionDays: 7, cutoff: '20261119100000', deletedResults: 4, deletedDetails: 120, deletedFieldPatterns: 8, deletedFieldCounts: 12, deletedLegacyDetails: 20 }
+  cleanup: { retentionDays: 7, cutoff: '20261119000000', deletedResults: 4, deletedDetails: 120, deletedFieldPatterns: 8, deletedFieldCounts: 12, deletedLegacyDetails: 20 }
 }
 
 test('requires seven-day import confirmation while preserving task and batch history', async ({ page }) => {
@@ -39,13 +39,13 @@ test('requires seven-day import confirmation while preserving task and batch his
   })
   await page.goto('/configurations/new')
   await page.getByLabel('主题').selectOption('light')
-  await expect(page.getByRole('note')).toContainText('按发布时间清理超过 7 天的历史结果与样本')
+  await expect(page.getByRole('note')).toContainText('按服务时区的发布时间保留今天和前 6 个自然日')
   await expect(page.getByRole('note')).toContainText('任务和批次历史保留')
   const confirmation = page.getByRole('checkbox', { name: /确认执行后会整体替换/ })
-  await expect(confirmation).toHaveAccessibleName(/按发布时间清理超过 7 天的历史结果与样本，保留任务和批次历史/)
+  await expect(confirmation).toHaveAccessibleName(/今天和前 6 个自然日.*保留任务和批次历史/)
   await page.getByLabel('选择 SQL 文件').setInputFiles({ name: 'axon-config.sql', mimeType: 'application/sql', buffer: Buffer.from('START TRANSACTION; COMMIT;') })
   await page.getByRole('button', { name: '执行导入', exact: true }).click()
-  await expect(page.getByRole('alert')).toContainText('请确认脚本会整体替换三张配置表，并清理 7 天前的历史结果')
+  await expect(page.getByRole('alert')).toContainText('请确认脚本会整体替换三张配置表，并清理保留期外的历史结果')
   expect(imports).toBe(0)
   await confirmation.check()
   await page.getByRole('button', { name: '执行导入', exact: true }).click()
@@ -70,7 +70,8 @@ test('keeps committed cleanup counts visible when cache refresh fails and is ret
   await page.getByRole('button', { name: '执行导入', exact: true }).click()
   const cleanup = page.getByRole('region', { name: '历史结果清理' })
   await expect(cleanup.getByRole('heading', { name: '历史结果清理完成' })).toBeVisible()
-  await expect(cleanup).toContainText('2026-11-19 10:00:00')
+  await expect(cleanup).toContainText('2026-11-19 00:00:00')
+  await expect(cleanup).toContainText('今天和前 6 个自然日')
   await expect(cleanup).toContainText('已清理 4 条每日结果、120 条差异明细（其中旧版明细 20 条）')
   await expect(cleanup).toContainText('字段组合统计 8 条，字段差异计数 12 条')
   await expect(page.getByText('配置已导入，但缓存刷新失败', { exact: true })).toBeVisible()
@@ -442,4 +443,33 @@ test('daily results show full counts and bounded named field samples', async ({ 
   await expect(page.getByText('uat 冻结')).toBeVisible()
   await expect(page.getByRole('button', { name: '查看字段' })).toHaveCount(0)
   await page.screenshot({ path: '../output/playwright/daily-result-fields.png', fullPage: true, animations: 'disabled' })
+})
+
+test('old task differences revalidate on focus and polling and remove an expanded expired row', async ({ page }, testInfo) => {
+  let expired = false, businessKey = 'OLD-TASK-ROW'
+  await page.route(/\/api\/tasks\/8\/20260920\/1\/D(?:\/|\?|$)/, route => {
+    const path = new URL(route.request().url()).pathname
+    if (path.endsWith('/database-context')) return route.fulfill({ json: { originDatabaseName: 'SIT', destinationDatabaseName: 'UAT', contextSource: 'TASK_SNAPSHOT' } })
+    if (path.endsWith('/differences')) return route.fulfill({ json: {
+      items: expired ? [] : [{ businessKey, oldContent: 'PRIVATE-LEGACY-CONTENT', newContent: 'other value', lineResult: '4', reason: '字段值不一致' }],
+      page: 0, size: 20, total: expired ? 0 : 21
+    } })
+    return route.fulfill({ json: { ...task, taskState: '3', taskResult: '1', file1Count: 321, file2Count: 320, endedAt: '20260920123000' } })
+  })
+  await page.clock.install()
+  await page.goto('/tasks/8/20260920/1/D')
+  await expect(page.getByText('OLD-TASK-ROW', { exact: true })).toBeVisible()
+  businessKey = 'FOCUS-REVALIDATED'
+  await page.evaluate(() => window.dispatchEvent(new Event('visibilitychange')))
+  await expect(page.getByText('FOCUS-REVALIDATED', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '查看两侧内容' }).click()
+  await expect(page.getByText('PRIVATE-LEGACY-CONTENT', { exact: true })).toBeVisible()
+  expired = true
+  await page.clock.fastForward(16000)
+  await expect(page.getByText('PRIVATE-LEGACY-CONTENT', { exact: true })).toHaveCount(0)
+  await expect(page.getByText('FOCUS-REVALIDATED', { exact: true })).toHaveCount(0)
+  await expect(page.getByLabel('分页')).toHaveCount(0)
+  await expect(page.getByText(/今天和前 6 个自然日/)).toBeVisible()
+  await expect(page.getByText('321', { exact: true })).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('old-task-expired.png'), fullPage: true, animations: 'disabled' })
 })

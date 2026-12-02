@@ -34,6 +34,9 @@ import java.sql.SQLTimeoutException;
 import java.sql.Statement;
 import java.sql.Types;
 import java.time.Duration;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Properties;
@@ -63,12 +66,14 @@ class RecordQueryApiTest {
     private DailyResultRepository repository;
     private MockMvc mvc;
     private RecordQueryService service;
+    private MutableClock clock;
 
     @BeforeEach void setup() throws Exception {
         var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1","sa","");
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
         metadata = new JdbcTemplate(source);
-        repository = new DailyResultRepository(source,json);
+        clock=new MutableClock(Instant.parse("2026-12-01T04:00:00Z"));
+        repository = new DailyResultRepository(source,json,cn.sunline.tss.compare.metadata.MetadataSqlDialect.forType(cn.sunline.tss.compare.metadata.MetadataDbType.GAUSSDB),clock);
         startService(Duration.ofSeconds(10));
         String originUrl = external("origin"," old ", "11");
         String destinationUrl = external("dest","old", "22");
@@ -117,7 +122,7 @@ class RecordQueryApiTest {
 
     private void publishArchive() {
         String columns="BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,QUERY_CONTEXT_JSON";
-        metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAIL_LIMIT=-1,PUBLISHED_AT=?",java.time.LocalDateTime.now().format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")));
+        metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAIL_LIMIT=-1,PUBLISHED_AT=?",java.time.LocalDateTime.now(clock).format(java.time.format.DateTimeFormatter.ofPattern("yyyyMMddHHmmss")));
         metadata.update("INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW("+columns+") SELECT "+columns+" FROM TSS_BCOMP_RESULT_NEW");
         for(int type=2;type<=4;type++)metadata.update("INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON) VALUES('v1',?,?,?, ?,?,'[\"AMOUNT\"]','{}')",
             type+10,String.valueOf(type),"business-key",type==2?null:"[\" old \",\"001.230\",\"11\"]",type==3?null:"[\"old\",\"1.230\",\"22\"]");
@@ -249,6 +254,15 @@ class RecordQueryApiTest {
         metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAILS_EXPIRED='1'");
         query("3",13,false).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("RESULT_EXPIRED"));
     }
+    @Test void publicationExpiryDisablesLookupBeforeCleanupButKeepsFrozenSql() throws Exception {
+        metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET PUBLISHED_AT='20000101000000'");
+        mvc.perform(get(RESULT+"/query-context").param("version","v1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.available").value(false))
+            .andExpect(jsonPath("$.originSql").value("SELECT * FROM "+ORIGIN))
+            .andExpect(jsonPath("$.keys[0].name").value("CODE"));
+        metadata.update("UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_URL='jdbc:unreachable'");
+        query("3",13,false).andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("RESULT_EXPIRED"));
+    }
 
     @Test void changedEndpointCannotUseCurrentConnectionAndInputShapeIsStrict() throws Exception {
         metadata.update("UPDATE TSS_BCOMP_DATABASE_CONFIG_NEW SET DATABASE_USER='different' WHERE DATABASE_ID=10");
@@ -375,6 +389,31 @@ class RecordQueryApiTest {
             gate.release.countDown();
             callers.shutdownNow();
         }
+    }
+
+    @Test void midnightExpiryRejectsRowsBeforeReturningAnAlreadyRunningLookup() throws Exception {
+        metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET PUBLISHED_AT='20261125000000'");
+        clock.current=Instant.parse("2026-12-01T15:59:59Z");
+        var gate=pausedOrigin(1);
+        var caller=Executors.newSingleThreadExecutor();
+        try {
+            var request=caller.submit(()->query("3",13,false));
+            assertThat(gate.entered.await(5,TimeUnit.SECONDS)).isTrue();
+            clock.current=Instant.parse("2026-12-01T16:00:00Z");
+            gate.release.countDown();
+            request.get(5,TimeUnit.SECONDS).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("RESULT_EXPIRED")).andExpect(jsonPath("$.sides").doesNotExist());
+        } finally {
+            gate.release.countDown();caller.shutdownNow();
+        }
+    }
+
+    private static final class MutableClock extends Clock {
+        volatile Instant current;
+        MutableClock(Instant current){this.current=current;}
+        @Override public ZoneId getZone(){return ZoneId.of("Asia/Shanghai");}
+        @Override public Clock withZone(ZoneId zone){return Clock.fixed(current,zone);}
+        @Override public Instant instant(){return current;}
     }
 
     @Test void concurrentPublicationReplacesTheVersionBeforeReturningTheRows() throws Exception {

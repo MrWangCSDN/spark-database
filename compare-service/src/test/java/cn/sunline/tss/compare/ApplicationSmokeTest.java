@@ -3,6 +3,17 @@ package cn.sunline.tss.compare;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.boot.test.context.TestConfiguration;
+import org.springframework.context.annotation.Bean;
+import org.springframework.context.annotation.Primary;
+import org.springframework.context.annotation.Import;
+import javax.sql.DataSource;
+import cn.sunline.tss.compare.result.DailyResultRepository;
+import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
 import org.springframework.boot.test.web.client.TestRestTemplate;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.http.HttpStatus;
@@ -26,7 +37,15 @@ import static org.assertj.core.api.Assertions.*;
 @SpringBootTest(webEnvironment=SpringBootTest.WebEnvironment.RANDOM_PORT, properties={
     "tssveritask.executor.thread.enable=false", "spring.config.import="
 })
+@Import(ApplicationSmokeTest.FixedResultClock.class)
 class ApplicationSmokeTest {
+    @TestConfiguration(proxyBeanMethods=false)
+    static class FixedResultClock {
+        @Bean @Primary DailyResultRepository fixedDateResults(DataSource source,ObjectMapper json,MetadataSqlDialect dialect) {
+            return new DailyResultRepository(source,json,dialect,
+                Clock.fixed(Instant.parse("2026-09-23T04:00:00Z"),ZoneId.of("Asia/Shanghai")));
+        }
+    }
     static final String URL="jdbc:h2:mem:boot_"+UUID.randomUUID()+";DB_CLOSE_DELAY=-1";
     static {
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql"))

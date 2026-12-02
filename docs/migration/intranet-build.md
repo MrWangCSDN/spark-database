@@ -226,6 +226,8 @@ tar -tzf target/tss-compare-1.0.0-SNAPSHOT.tar.gz \
 
 尚未创建全量存档/规则基础表的环境，先执行对应 `add_bcomp_full_archive_filters_*` 增量，再同时替换服务、Spark和前端。已有这些基础表的环境不要重复执行，按实际列结构判断是否只需下述专表单列增量；完整执行顺序、七天保留语义及规则例子见 [全量存档与规则过滤升级](full-archive-rules.md)。无新增必填配置。
 
+已部署配置专表版后，本次普通样本与全量统一七自然日只需替换服务 JAR 及其中内嵌前端，现有 Spark 作业 JAR 沿用，无新增 DDL、依赖或必填配置。保留现场配置即可；旧 `BD_DIFF_RETENTION_DAYS` / `compare.result.retention-days` 不再生效，无需删除。具体截止边界、定时与导入的清理范围、到期读取和验收步骤见[统一七自然日保留升级](seven-natural-day-retention.md)。
+
 按配置自动创建专表的新版增量仅在已有全量归档头缺少RECORD_STORAGE_VERSION时执行 `add_bcomp_full_record_storage_*`。其余动态表由程序自动创建，不需逐表DDL，账号须具备相应建表权限；见[升级说明](full-archive-rules.md)。
 
 ## 全量专表实时统计升级

@@ -1,5 +1,6 @@
 import { http, HttpResponse } from 'msw'
-import { screen, within } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
+import { QueryClient } from '@tanstack/react-query'
 import userEvent from '@testing-library/user-event'
 import { renderPage } from '../test/render'
 import { server } from '../test/server'
@@ -94,6 +95,97 @@ test('marks replaced task results and expired samples without erasing counts', a
   expect(await screen.findByText(/原任务的明细已被/)).toBeVisible()
   expect(screen.getByText(/样本已按保留期限清理/)).toBeVisible()
   expect(screen.getByText(/实际差异 1,000,000 条 · 已保存明细 0 条/)).toBeVisible()
+})
+
+test('stops expired sample browsing while retaining execution totals, cached pattern statistics and frozen SQL', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const requests: string[] = []
+  mock()
+  server.use(
+    http.get('/api/results/1/20260920/query-context', () => HttpResponse.json({ available: true, keys: [], originSql: 'SELECT ID, BALANCE FROM retained_source' })),
+    http.get('/api/results/1/20260920/field-patterns', () => {
+      requests.push('patterns')
+      return HttpResponse.json([{ patternId: 'balance', fields: ['balance'], differentCount: 2, sampleCount: 2, collapsedPatternCount: 1 }])
+    }),
+    http.get('/api/results/1/20260920/differences', () => {
+      requests.push('samples')
+      return HttpResponse.json({ summary: daily, items: [{ businessKey: 'cached-key', sampleNo: 1, detail: { fields: [{ name: 'balance', originValue: 'cached-business-value', destinationValue: '200' }] } }], page: 0, size: 100, total: 1000 })
+    })
+  )
+  const user = userEvent.setup()
+  const view = renderPage(<DailyResultDetailPage />, '/results/1/20260920', client)
+  try {
+    await screen.findByText('cached-business-value')
+    await user.click(screen.getByRole('tab', { name: /主键相同、字段不同/ }))
+    await screen.findByRole('button', { name: /\[balance\].*2 行/ })
+    await waitFor(() => expect(requests).toEqual(['samples', 'patterns', 'samples']))
+    act(() => { client.setQueryData(['daily-result', '1/20260920'], { ...daily, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 }) })
+    await screen.findByText(/样本已按保留期限清理/)
+    expect(screen.queryByText('cached-business-value')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('分页')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /\[balance\].*2 行.*0 条/ })).toBeDisabled()
+    expect(screen.getByText('1,000,005')).toBeVisible()
+    expect(screen.getByRole('tab', { name: /主键相同、字段不同 2/ })).toBeVisible()
+    expect(screen.getByText('此结果的差异样本已过期')).toBeVisible()
+    await user.click(screen.getByRole('button', { name: '展开核对 SQL' }))
+    expect(screen.getByText('SELECT ID, BALANCE FROM retained_source')).toBeVisible()
+    await user.click(screen.getByRole('tab', { name: /仅 uat 存在/ }))
+    await user.click(screen.getByRole('tab', { name: /主键相同、字段不同/ }))
+    act(() => { client.setQueryData(['daily-result', '1/20260920'], daily) })
+    expect(screen.queryByText('cached-business-value')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('分页')).not.toBeInTheDocument()
+    expect(screen.getByText(/样本已按保留期限清理/)).toBeVisible()
+    expect(requests).toEqual(['samples', 'patterns', 'samples'])
+  } finally {
+    view.unmount()
+    client.clear()
+  }
+})
+
+test('aborts a pending sample request when the ordinary summary expires', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  let release = () => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  let aborted = false, started = false
+  mock()
+  server.use(http.get('/api/results/1/20260920/differences', async ({ request }) => {
+    started = true
+    request.signal.addEventListener('abort', () => { aborted = true })
+    await gate
+    return HttpResponse.json({ summary: daily, items: [{ businessKey: 'late-row', detail: { fields: [{ name: 'balance', originValue: 'late-business-value' }] } }], page: 0, size: 100, total: 1000 })
+  }))
+  const view = renderPage(<DailyResultDetailPage />, '/results/1/20260920', client)
+  try {
+    await waitFor(() => expect(started).toBe(true))
+    act(() => { client.setQueryData(['daily-result', '1/20260920'], { ...daily, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 }) })
+    await waitFor(() => expect(aborted).toBe(true))
+    await act(async () => { release(); await gate })
+    expect(screen.queryByText('late-business-value')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('分页')).not.toBeInTheDocument()
+    expect(screen.getByText('1,000,005')).toBeVisible()
+  } finally {
+    release()
+    view.unmount()
+    client.clear()
+  }
+})
+
+test('honours an expired sample response before the summary poll catches up', async () => {
+  const requests: string[] = []
+  mock()
+  server.use(http.get('/api/results/1/20260920/differences', () => {
+    requests.push('samples')
+    return HttpResponse.json({ summary: { ...daily, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 }, items: [], page: 0, size: 100, total: 0 })
+  }), http.get('/api/results/1/20260920/field-patterns', () => {
+    requests.push('patterns')
+    return HttpResponse.json([])
+  }))
+  const user = userEvent.setup()
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
+  await screen.findByText(/样本已按保留期限清理/)
+  expect(screen.queryByLabelText('分页')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: /主键相同、字段不同/ }))
+  expect(requests).toEqual(['samples'])
 })
 test('shows daily table totals with named connections', async () => {
   mock()

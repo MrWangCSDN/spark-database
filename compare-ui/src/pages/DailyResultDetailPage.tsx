@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, query, RequestError } from '../api/client'
 import type { DailyResult, DailySamples, FieldPattern, RecordQueryRequest, RecordQueryResult, SampleDifferenceType, SampleQueryContext } from '../api/types'
 import { databaseLabels } from '../database/labels'
@@ -17,11 +17,14 @@ const refreshableRecordErrors = new Set(['RESULT_REPLACED', 'RESULT_CHANGED', 'R
 const blockedRecordErrors = new Set([...refreshableRecordErrors, 'QUERY_CONTEXT_CHANGED', 'KEY_LOOKUP_UNAVAILABLE'])
 
 export function DailyResultDetailPage() {
+  const client = useQueryClient()
   const parts = useLocation().pathname.split('/'), identity = parts.slice(2, 4).map(p => encodeURIComponent(decodeURIComponent(p))).join('/')
   const [params, setParams] = useSearchParams(), [type, setType] = useState<SampleDifferenceType>('3'), [page, setPage] = useState(0)
   const [patternId, setPatternId] = useState<string | null>(null)
   const [activeRecord, setActiveRecord] = useState<{ identity: string; request: RecordQueryRequest } | null>(null)
   const [refreshingRecordData, setRefreshingRecordData] = useState(false)
+  const [expiredRun, setExpiredRun] = useState<string | null>(null)
+  const recordAbort = useRef<AbortController | null>(null)
   const result = useQuery({
     queryKey: ['daily-result', identity],
     queryFn: ({ signal }) => api<DailyResult>(`/api/results/${identity}`, { signal }),
@@ -29,6 +32,7 @@ export function DailyResultDetailPage() {
   })
   const version = result.data?.runId
   const fullDetails = result.data?.detailLimit === -1
+  const ordinaryExpired = !fullDetails && (result.data?.detailsExpired === '1' || !!version && expiredRun === `${identity}/${version}`)
   const originalMode = fullDetails && params.get('mode') === 'original'
   const archiveError = result.data?.current?.errorCode
   const archiveExpired = fullDetails && (result.data?.detailsExpired === '1' || archiveError === 'ARCHIVE_EXPIRED')
@@ -54,9 +58,14 @@ export function DailyResultDetailPage() {
     staleTime: Infinity
   })
   const record = useMutation({
-    mutationFn: (request: RecordQueryRequest) => api<RecordQueryResult>(`/api/results/${identity}/record-query`, {
-      method: 'POST', body: JSON.stringify(request)
-    }),
+    mutationFn: ({ identity: requestedIdentity, request }: { identity: string; request: RecordQueryRequest }) => {
+      recordAbort.current?.abort()
+      const controller = new AbortController()
+      recordAbort.current = controller
+      return api<RecordQueryResult>(`/api/results/${requestedIdentity}/record-query`, {
+        method: 'POST', body: JSON.stringify(request), signal: controller.signal
+      })
+    },
     gcTime: 0
   })
   const archive = useQuery({
@@ -67,13 +76,13 @@ export function DailyResultDetailPage() {
   const patterns = useQuery({
     queryKey: ['daily-field-patterns', identity, version, filterId],
     queryFn: ({ signal }) => api<FieldPattern[]>(query(`/api/results/${identity}/field-patterns`, { version, filterId }), { signal }),
-    enabled: !!version && canShowDifferences && type === '4', refetchInterval: fullDetails ? false : 15000
+    enabled: !!version && !ordinaryExpired && canShowDifferences && type === '4', refetchInterval: fullDetails ? false : 15000
   })
   const selectablePatterns = patterns.data?.filter(pattern => pattern.patternId !== '__OTHER__') ?? []
   const collapsedPattern = patterns.data?.find(pattern => pattern.patternId === '__OTHER__')
   const selectedPattern = type === '4' ? selectablePatterns.find(pattern => pattern.patternId === (patternId ?? (fullDetails ? undefined : selectablePatterns[0]?.patternId))) : undefined
   const legacyFields = !fullDetails && type === '4' && patterns.isSuccess && patterns.data.length === 0 && !!result.data?.differentCount
-  const showSamples = canShowDifferences && (fullDetails || type !== '4' || legacyFields || !!selectedPattern)
+  const showSamples = !ordinaryExpired && canShowDifferences && (fullDetails || type !== '4' || legacyFields || !!selectedPattern)
   const samples = useQuery({
     queryKey: ['daily-samples', identity, version, filterId, type, selectedPattern?.patternId, page],
     queryFn: ({ signal }) => api<DailySamples>(query(`/api/results/${identity}/differences`, { type, patternId: selectedPattern?.patternId, version, filterId, page, size: 100 }), { signal }),
@@ -83,12 +92,30 @@ export function DailyResultDetailPage() {
   useEffect(() => { setPage(0); setPatternId(null) }, [version, revision, originalMode, type])
   const resetRecord = record.reset
   useEffect(() => {
-    if (archiveUnavailable) {
+    const expiredLookup = record.error instanceof RequestError && record.error.code === 'RESULT_EXPIRED'
+      && record.variables?.identity === identity && record.variables.request.version === version
+    if (!fullDetails && version && (result.data?.detailsExpired === '1' || samples.data?.summary.runId === version && samples.data.summary.detailsExpired === '1' || expiredLookup)) {
+      setExpiredRun(`${identity}/${version}`)
+      if (result.data?.detailsExpired !== '1') {
+        void client.cancelQueries({ queryKey: ['daily-result', identity], exact: true }).then(() => {
+          client.setQueryData<DailyResult>(['daily-result', identity], cached => cached?.runId === version
+            ? { ...cached, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 } : cached)
+        })
+      }
+    }
+  }, [fullDetails, identity, version, result.data?.detailsExpired, samples.data?.summary, record.error, record.variables, client])
+  useEffect(() => {
+    if (archiveUnavailable || ordinaryExpired) {
+      recordAbort.current?.abort()
       setActiveRecord(null)
       resetRecord()
+      void client.cancelQueries({ queryKey: ['daily-samples', identity, version] })
+      void client.cancelQueries({ queryKey: ['daily-field-patterns', identity, version] })
     }
-  }, [archiveUnavailable, resetRecord])
-  const item = samples.data?.summary.runId === result.data?.runId && samples.data?.summary.detailsExpired === '1' ? samples.data.summary : result.data
+  }, [archiveUnavailable, ordinaryExpired, resetRecord, client, identity, version])
+  useEffect(() => () => { recordAbort.current?.abort() }, [identity, version])
+  const header = samples.data?.summary.runId === result.data?.runId && samples.data?.summary.detailsExpired === '1' ? samples.data.summary : result.data
+  const item = ordinaryExpired && header ? { ...header, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 } : header
   if (result.isLoading) return <div className="page daily-result-page"><ContentState state="loading" title="正在加载核对结果" /></div>
   if (!item || result.isError) return <div className="page daily-result-page"><Link to="/results">返回每日结果</Link><ContentState state="error" title="暂无可展示的每日结果" description={result.error?.message} /></div>
   const names = databaseLabels(item)
@@ -101,13 +128,15 @@ export function DailyResultDetailPage() {
   const detailDescription = fullDetails
     ? item.detailsExpired === '1' ? '明细已按保留期限清理，汇总保留。'
       : total === saved ? '已保存全部差异明细。' : '已保存明细与实际差异数量不一致，请核查执行结果。'
-    : total > saved ? '其余明细未保存，汇总已包含全部差异。' : '计数来自全量核对。'
+    : item.detailsExpired === '1' ? '完整差异数量仍保留。'
+      : total > saved ? '其余明细未保存，汇总已包含全部差异。' : '计数来自全量核对。'
   const emptyDescription = total === 0 ? '该类别没有差异。' : fullDetails
     ? '请核查明细是否已按保留期限清理。' : '请以全量差异数量为准；样本可能未启用或已清理。'
   const collapsedDetailDescription = fullDetails
     ? item.detailsExpired === '1' ? '；明细已按保留期限清理。' : '；请在“全部字段差异”中查看明细。'
     : '，未保存样本'
-  const contextReason = context.isLoading ? '正在读取核对 SQL 来源'
+  const contextReason = ordinaryExpired ? '此结果的差异样本已过期'
+    : context.isLoading ? '正在读取核对 SQL 来源'
     : context.error instanceof RequestError && context.error.status === 404 ? unavailableContext
     : context.isError ? context.error.message
     : !context.data?.available ? context.data?.unavailableReason || unavailableContext : undefined
@@ -125,10 +154,11 @@ export function DailyResultDetailPage() {
 
   function runRecord(request: RecordQueryRequest) {
     setActiveRecord({ identity, request })
-    record.mutate(request)
+    record.mutate({ identity, request })
   }
 
   function closeRecord() {
+    recordAbort.current?.abort()
     setActiveRecord(null)
     record.reset()
   }
@@ -203,7 +233,7 @@ export function DailyResultDetailPage() {
       {type === '4' && legacyFields && <div className="notice" role="status">此结果没有字段组合汇总，请重新执行核对以查看各组合的精确数量。下方仍可查看旧版差异样本。</div>}
       {type === '4' && (fullDetails || !!patterns.data?.length) && <div className="daily-pattern-picker" role="group" aria-label="差异字段组合">
         {fullDetails && <button type="button" className="pattern-switch" aria-pressed={!patternId} onClick={() => { setPatternId(null); setPage(0) }}><strong>全部字段差异</strong><span>{counts.different.toLocaleString()} 行</span>{!selectedFilter && <small>已存明细 <span>{item.differentSamples.toLocaleString()} 条</span></small>}</button>}
-        {selectablePatterns.map(pattern => <button key={pattern.patternId} type="button" className="pattern-switch" aria-pressed={selectedPattern?.patternId === pattern.patternId} onClick={() => { setPatternId(pattern.patternId); setPage(0) }}><strong>[{pattern.fields.join('、')}]</strong><span>{pattern.differentCount.toLocaleString()} 行</span><small>{fullDetails ? '已存明细' : '已存样本'} <span>{pattern.sampleCount.toLocaleString()} 条</span></small></button>)}
+        {selectablePatterns.map(pattern => <button key={pattern.patternId} type="button" className="pattern-switch" disabled={ordinaryExpired} aria-pressed={selectedPattern?.patternId === pattern.patternId} onClick={() => { setPatternId(pattern.patternId); setPage(0) }}><strong>[{pattern.fields.join('、')}]</strong><span>{pattern.differentCount.toLocaleString()} 行</span><small>{fullDetails ? '已存明细' : '已存样本'} <span>{(ordinaryExpired ? 0 : pattern.sampleCount).toLocaleString()} 条</span></small></button>)}
         {collapsedPattern && <div className="pattern-switch collapsed-pattern-summary" role="note">其余 {collapsedPattern.collapsedPatternCount.toLocaleString()} 种组合，共 {collapsedPattern.differentCount.toLocaleString()} 条差异{collapsedDetailDescription}</div>}
       </div>}
       {showSamples && samples.isLoading && <ContentState state="loading" title={fullDetails ? '正在读取明细' : '正在读取样本'} />}
@@ -211,9 +241,9 @@ export function DailyResultDetailPage() {
       {showSamples && samples.data && !samples.data.items.length && <ContentState state="empty" title={fullDetails ? '没有已保存的明细' : '没有已保存的样本'} description={emptyDescription} />}
       {showSamples && item.detailsExpired !== '1' && !!samples.data?.items.length && <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields}
         queryDisabledReason={queryDisabledReason} onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false, filterId })} />}
-      {showSamples && samples.data && <Pagination page={page} size={100} total={samples.data.total} onChange={setPage} />}
+      {showSamples && item.detailsExpired !== '1' && samples.data && <Pagination page={page} size={100} total={samples.data.total} onChange={setPage} />}
     </section></>}
-    {request && !archiveUnavailable && !viewLoading && <RecordQueryDialog request={request} names={names} data={blockedRequest ? undefined : record.data}
+    {request && item.detailsExpired !== '1' && !archiveUnavailable && !viewLoading && <RecordQueryDialog request={request} names={names} data={blockedRequest ? undefined : record.data}
       error={recordError} blocked={blockedRequest} isPending={!blockedRequest && record.isPending} onClose={closeRecord}
       onModeChange={allFields => runRecord({ ...request, allFields })}
       recovery={obsoleteRequest || expiredRequest || refreshableRecordErrors.has(errorCode)

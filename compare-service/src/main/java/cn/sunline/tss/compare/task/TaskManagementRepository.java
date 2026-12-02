@@ -3,6 +3,8 @@ package cn.sunline.tss.compare.task;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataDbType;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import cn.sunline.tss.compare.result.DifferenceRetention;
+import cn.sunline.tss.compare.result.LegacyDifferenceRetention;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -15,6 +17,7 @@ import javax.sql.DataSource;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
+import java.time.Clock;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -36,6 +39,7 @@ public class TaskManagementRepository {
     private final JdbcTemplate jdbc;
     private final TransactionTemplate transaction;
     private final MetadataSqlDialect dialect;
+    private final Clock clock;
 
     @Autowired
     public TaskManagementRepository(DataSource source,
@@ -46,10 +50,14 @@ public class TaskManagementRepository {
     public TaskManagementRepository(DataSource source,
                                     @Value("${compare.jdbc-query-timeout-seconds:30}") int queryTimeout,
                                     MetadataSqlDialect dialect) {
+        this(source,queryTimeout,dialect,Clock.systemDefaultZone());
+    }
+    public TaskManagementRepository(DataSource source,int queryTimeout,MetadataSqlDialect dialect,Clock clock) {
         this.jdbc = new JdbcTemplate(source);
         this.jdbc.setQueryTimeout(queryTimeout);
         this.transaction = new TransactionTemplate(new DataSourceTransactionManager(source));
         this.dialect = dialect;
+        this.clock=java.util.Objects.requireNonNull(clock);
     }
 
     ConfigurationStatus configurationStatus(long index) {
@@ -150,12 +158,19 @@ public class TaskManagementRepository {
 
     PageResult<DifferenceSummary> findDifferences(long index, String date, String batch,
                                                    String lineResult, String businessKey, int page, int size) {
-        var where = new StringBuilder(" WHERE BCOMP_INDEX=? AND TASK_DATE=? AND TASK_BATCH=?");
+        var where = new StringBuilder(" WHERE d.BCOMP_INDEX=? AND d.TASK_DATE=? AND d.TASK_BATCH=?");
         var params = new ArrayList<Object>(List.of(index, date, batch));
+        String cutoff=DifferenceRetention.cutoff(clock);
+        boolean expired=LegacyDifferenceRetention.expired(jdbc,index,date,batch,cutoff);
+        where.append(" AND (");
+        if(!expired)where.append("d.RESULT_DATE IS NULL OR ");
+        where.append("(d.RESULT_DATE IS NOT NULL AND EXISTS (SELECT 1 FROM TSS_BCOMP_RESULT_NEW r"
+            +" WHERE r.BCOMP_INDEX=d.BCOMP_INDEX AND r.RESULT_DATE=d.RESULT_DATE AND r.DETAILS_EXPIRED='0' AND r.PUBLISHED_AT>=?)))");
+        params.add(cutoff);
         add(where, params, "LINE_RESULT=?", blankToNull(lineResult));
         add(where, params, "COMP_INDEX_STR=?", blankToNull(businessKey));
-        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW" + where, Long.class, params.toArray());
-        var pageSql = dialect.page("SELECT COMP_INDEX_STR,LINE_CONTENT1,LINE_CONTENT2,LINE_RESULT,FDTL_REASON FROM TSS_BCOMP_DTL_NEW" + where + " ORDER BY COMP_INDEX_STR",
+        Long total = jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW d" + where, Long.class, params.toArray());
+        var pageSql = dialect.page("SELECT COMP_INDEX_STR,LINE_CONTENT1,LINE_CONTENT2,LINE_RESULT,FDTL_REASON FROM TSS_BCOMP_DTL_NEW d" + where + " ORDER BY COMP_INDEX_STR",
             (long) page * size, size);
         params.addAll(pageSql.parameters());
         List<DifferenceSummary> items = jdbc.query(pageSql.sql(),

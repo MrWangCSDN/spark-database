@@ -17,6 +17,7 @@ import org.springframework.transaction.TransactionDefinition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import javax.sql.DataSource;
+import java.time.Clock;
 import java.util.*;
 
 @Repository
@@ -30,6 +31,7 @@ public class DailyResultRepository {
     private final ObjectMapper json;
     private final MetadataSqlDialect dialect;
     private final FullArchiveRepository archives;
+    private final Clock clock;
     FullArchiveRepository archives(){return archives;}
     static final RowMapper<DailyResultSummary> MAPPER=(rs,n)->new DailyResultSummary(
         rs.getLong("BCOMP_INDEX"),rs.getString("RESULT_DATE"),rs.getString("RUN_ID"),rs.getString("TASK_BUSI_DATE"),
@@ -45,12 +47,19 @@ public class DailyResultRepository {
     public DailyResultRepository(DataSource source,ObjectMapper json, MetadataSqlDialect dialect) {
         this(source,json,dialect,new FullArchiveRepository(source,json,dialect));
     }
+    public DailyResultRepository(DataSource source,ObjectMapper json,MetadataSqlDialect dialect,Clock clock) {
+        this(source,json,dialect,new FullArchiveRepository(source,json,dialect,clock),clock);
+    }
     @Autowired
     public DailyResultRepository(DataSource source,ObjectMapper json,MetadataSqlDialect dialect,FullArchiveRepository archives) {
+        this(source,json,dialect,archives,Clock.systemDefaultZone());
+    }
+    private DailyResultRepository(DataSource source,ObjectMapper json,MetadataSqlDialect dialect,FullArchiveRepository archives,Clock clock) {
         jdbc=new JdbcTemplate(source);jdbc.setQueryTimeout(30);
         maintenance=new JdbcTemplate(source);
         transaction=new TransactionTemplate(new DataSourceTransactionManager(source));this.json=json;this.dialect=dialect;
         this.archives=archives;
+        this.clock=Objects.requireNonNull(clock);
         exportTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
         exportTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         exportTransaction.setTimeout(30);
@@ -94,6 +103,7 @@ public class DailyResultRepository {
     public DailyResultSummary exact(long index,String date) { return enrich(find(index,date,false)); }
 
     private DailyResultSummary enrich(DailyResultSummary header) {
+        header=effectiveSummary(header);
         if(header.detailLimit()!=-1)return header;
         String run=header.runId();
         if("1".equals(header.detailsExpired()))
@@ -105,6 +115,15 @@ public class DailyResultRepository {
         } catch(ApiException error) {
             return header.withCurrent(CurrentDifferenceView.failed(run,null,false,error));
         }
+    }
+
+    private DailyResultSummary effectiveSummary(DailyResultSummary header) {
+        if(header.archivePublished() || (header.detailLimit()==-1 && archives.exists(header.runId())))return header;
+        return samplesExpired(header)?header.expiredSamples():header;
+    }
+
+    private boolean samplesExpired(DailyResultSummary summary) {
+        return "1".equals(summary.detailsExpired()) || DifferenceRetention.expired(summary.publishedAt(),DifferenceRetention.cutoff(clock));
     }
 
     private String dailyFilter(long index,String date,String run,String requested) {
@@ -185,7 +204,7 @@ public class DailyResultRepository {
         var unavailable=new ArrayList<String>();
         int unavailableCount=0;
         for(var row:rows) {
-            var summary=row.summary();long index=summary.bcompIndex();
+            var summary=effectiveSummary(row.summary());long index=summary.bcompIndex();
             var current=revisions.get(summary.runId());
             if(current!=null) {
                 results.add(new DailyResultExportSnapshot.TableResult(summary.withCurrent(current),current.summary().fieldCounts()));
@@ -226,8 +245,9 @@ public class DailyResultRepository {
             var summary=find(index,date,true);
             requireVersion(summary,version);
             if(summary.archivePublished() || archives.exists(version))return archives.patterns(version,filter,"remaining");
+            boolean expired=samplesExpired(summary);
             return jdbc.query("SELECT PATTERN_ID,FIELDS_JSON,DIFFERENT_COUNT,SAMPLE_COUNT,COLLAPSED_PATTERN_COUNT FROM TSS_BCOMP_FIELD_DIFF_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND RUN_ID=? ORDER BY CASE WHEN PATTERN_ID='__OTHER__' THEN 1 ELSE 0 END,DIFFERENT_COUNT DESC,PATTERN_ID ASC",
-                (rs,n)->new FieldPatternResult(rs.getString(1),parseFields(rs.getString(2)),rs.getLong(3),rs.getLong(4),rs.getLong(5)),index,date,version);
+                (rs,n)->new FieldPatternResult(rs.getString(1),parseFields(rs.getString(2)),rs.getLong(3),expired?0:rs.getLong(4),rs.getLong(5)),index,date,version);
         });
     }
     private List<String> parseExportFields(String value) throws java.sql.SQLException {
@@ -259,6 +279,8 @@ public class DailyResultRepository {
             var summary=find(index,date,true);
             requireVersion(summary,version);
             if(summary.archivePublished() || archives.exists(version))return archives.samples(version,type,filter,"remaining",patternId,page,size);
+            summary=effectiveSummary(summary);
+            if("1".equals(summary.detailsExpired()))return new Samples(summary,List.of(),page,size,0);
             if(patternId!=null && !"4".equals(type)) throw ApiException.badRequest("INVALID_PATTERN","只有字段差异支持组合筛选");
             long total;
             if(patternId!=null) {
@@ -294,7 +316,7 @@ public class DailyResultRepository {
         var row=rows.get(0);
         requireVersion(row.summary(),version);
         if(row.summary().archivePublished() || archives.exists(version))return archives.queryRun(version);
-        return row;
+        return new QueryRun(effectiveSummary(row.summary()),row.context());
     }
 
     void requireCurrentQueryRun(long index,String date,String version) {
@@ -331,8 +353,8 @@ public class DailyResultRepository {
         });
     }
 
-    private static void requireUnexpired(DailyResultSummary summary) {
-        if ("1".equals(summary.detailsExpired())) throw ApiException.conflict("RESULT_EXPIRED","此结果的差异样本已过期");
+    private void requireUnexpired(DailyResultSummary summary) {
+        if (samplesExpired(summary)) throw ApiException.conflict("RESULT_EXPIRED","此结果的差异样本已过期");
     }
 
     static QueryTarget queryTarget(JdbcTemplate jdbc,boolean origin,Long databaseId,String databaseName) {
@@ -355,6 +377,10 @@ public class DailyResultRepository {
             maintenance.execute("DELETE FROM TSS_BCOMP_FULL_RUN_NEW WHERE RUN_ID=? AND"+terminal,
                 (PreparedStatementCallback<Void>)ps->{ ps.setString(1,run);ps.execute();return null; });
         }
+    }
+
+    public long expireLegacy(String cutoff) {
+        return transaction.execute(status->LegacyDifferenceRetention.clean(maintenance,cutoff));
     }
 
     /** Lock/recheck each bounded publication, sharing publisher lock order on the summary row. */

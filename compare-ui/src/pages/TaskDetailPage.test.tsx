@@ -23,6 +23,17 @@ test('separates differences from execution information', async () => {
   expect(screen.getByRole('tabpanel')).toHaveTextContent('开始时间')
 })
 
+test('explains the seven natural day policy on an empty old task without hiding execution statistics', async () => {
+  server.use(
+    http.get('/api/tasks/8/20260920/1/D', () => HttpResponse.json({ ...task, taskState: '3', taskResult: '1', endedAt: '20260920120000', file1Count: 321 })),
+    http.get('/api/tasks/8/20260920/1/D/differences', () => HttpResponse.json({ items: [], page: 0, size: 20, total: 0 }))
+  )
+  renderPage(<TaskDetailPage />, '/tasks/8/20260920/1/D')
+  expect(await screen.findByText(/今天和前 6 个自然日/)).toBeVisible()
+  expect(screen.getByText('321')).toBeVisible()
+  expect(screen.queryByRole('button', { name: '查看两侧内容' })).not.toBeInTheDocument()
+})
+
 test('shows a task request failure without requesting misleading content', async () => {
   server.use(http.get('/api/tasks/8/20260920/1/D', () => HttpResponse.json({}, { status: 500 })))
   renderPage(<TaskDetailPage />, '/tasks/8/20260920/1/D')

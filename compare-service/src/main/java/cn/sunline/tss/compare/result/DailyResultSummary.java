@@ -28,6 +28,13 @@ public record DailyResultSummary(long bcompIndex,String resultDate,String runId,
             detailLimit,originSamples,destinationSamples,differentSamples,publishedAt,
             detailsExpired,sourceTableName,configurationDisplayName,configurationScope,archivePublished,view);
     }
+    DailyResultSummary expiredSamples() {
+        return new DailyResultSummary(bcompIndex,resultDate,runId,taskBusiDate,taskBatch,timeNode,configurationName,
+            configurationModule,reviserName,reviserUsername,originDatabaseId,originDatabaseName,destinationDatabaseId,
+            destinationDatabaseName,originCount,destinationCount,matchedCount,onlyOriginCount,onlyDestinationCount,
+            differentCount,detailLimit,0,0,0,publishedAt,"1",sourceTableName,configurationDisplayName,configurationScope,
+            archivePublished,current);
+    }
     public DailyResultSummary(long bcompIndex,String resultDate,String runId,String taskBusiDate,String taskBatch,
             String timeNode,String configurationName,String configurationModule,String reviserName,String reviserUsername,Long originDatabaseId,String originDatabaseName,
             Long destinationDatabaseId,String destinationDatabaseName,long originCount,long destinationCount,long matchedCount,

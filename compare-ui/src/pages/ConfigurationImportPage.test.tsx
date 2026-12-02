@@ -16,7 +16,7 @@ test('requires a script and replacement confirmation before importing', async ()
 
   await user.type(screen.getByRole('textbox', { name: '粘贴 SQL' }), 'START TRANSACTION; COMMIT;')
   await user.click(screen.getByRole('button', { name: '执行导入' }))
-  expect(screen.getByRole('alert')).toHaveTextContent('请确认脚本会整体替换三张配置表，并清理 7 天前的历史结果')
+  expect(screen.getByRole('alert')).toHaveTextContent('请确认脚本会整体替换三张配置表，并清理保留期外的历史结果')
 })
 
 test('submits pasted SQL as multipart and shows imported row counts', async () => {
@@ -65,7 +65,7 @@ test('only offers direct batch creation after a failed cache refresh has been su
   expect(await screen.findByRole('link', { name: '发起全部比对' })).toHaveAttribute('href', '/batches/new')
 })
 
-const cleanup = { retentionDays: 7, cutoff: '20261119100000', deletedResults: 4, deletedDetails: 120, deletedFieldPatterns: 8, deletedFieldCounts: 12, deletedLegacyDetails: 20 }
+const cleanup = { retentionDays: 7, cutoff: '20261119000000', deletedResults: 4, deletedDetails: 120, deletedFieldPatterns: 8, deletedFieldCounts: 12, deletedLegacyDetails: 20 }
 const imported = { saved: true, cacheRefreshed: true, configurationCount: 2, fieldCount: 18, tableSqlCount: 2, warning: null }
 
 async function submitPastedImport() {
@@ -79,9 +79,9 @@ async function submitPastedImport() {
 test('explains seven-day publication retention and retained task history before confirmation', () => {
   renderPage(<ConfigurationImportPage />, '/configurations/new')
 
-  expect(screen.getByRole('note')).toHaveTextContent('按发布时间清理超过 7 天的历史结果与样本')
+  expect(screen.getByRole('note')).toHaveTextContent('按服务时区的发布时间保留今天和前 6 个自然日')
   expect(screen.getByRole('note')).toHaveTextContent('任务和批次历史保留')
-  expect(screen.getByRole('checkbox', { name: /确认执行后会整体替换/ })).toHaveAccessibleName(/按发布时间清理超过 7 天的历史结果与样本，保留任务和批次历史/)
+  expect(screen.getByRole('checkbox', { name: /确认执行后会整体替换/ })).toHaveAccessibleName(/今天和前 6 个自然日.*保留任务和批次历史/)
 })
 
 test.each([true, false])('shows committed cleanup counts and cutoff when cache refresh is %s', async cacheRefreshed => {
@@ -92,7 +92,8 @@ test.each([true, false])('shows committed cleanup counts and cutoff when cache r
   await screen.findByText('已导入 2 个配置')
   const result = screen.getByRole('region', { name: '历史结果清理' })
   expect(result).toHaveTextContent('历史结果清理完成')
-  expect(result).toHaveTextContent('2026-11-19 10:00:00')
+  expect(result).toHaveTextContent('2026-11-19 00:00:00')
+  expect(result).toHaveTextContent('今天和前 6 个自然日')
   expect(result).toHaveTextContent('已清理 4 条每日结果、120 条差异明细（其中旧版明细 20 条）')
   expect(result).toHaveTextContent('字段组合统计 8 条，字段差异计数 12 条')
   expect(result).toHaveTextContent('截止时刻及之后保留')
