@@ -68,3 +68,5 @@ ABS(CAST(a.amount AS DECIMAL(20, 4)) - CAST(b.amount AS DECIMAL(20, 4))) <= 0.1
 本地验证使用 H2 兼容模式、Spark 3.4 和浏览器测试。上线时仍需以现场数据库驱动和小配置核对验证迁移及实际作业 JAR。
 
 共享JDBC自动建表代码位于shared/src/main/java，构建插件直接编译进服务和独立Spark JAR；源码ZIP包含该目录，内网无需另外部署公共JAR。单独构建模块的原命令继续可用。
+
+直接打开存档/规则页404或日志提示归档头缺表时，按[入口与缺表排查](archive-access-recovery.md)分别核对页面路由和既有元库迁移。可先执行只读 `sql/diagnostics/check_bcomp_schema_upgrade.sql` 一次查看27张基础表及缺列，避免逐个错误补迁移。

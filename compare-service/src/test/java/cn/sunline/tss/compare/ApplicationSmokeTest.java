@@ -1,6 +1,8 @@
 package cn.sunline.tss.compare;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.test.context.TestConfiguration;
@@ -81,12 +83,45 @@ class ApplicationSmokeTest {
     }
 
     @Test void servesTheManagementConsoleWithoutCapturingApiRoutes() {
-        for (String path : new String[]{"/results", "/results/1/20260920", "/tasks", "/batches", "/batches/new", "/batches/202609220001"}) {
+        for (String path : new String[]{
+            "/", "/results", "/results/1/20260920", "/tasks", "/tasks/1/20260920/batch-1/D",
+            "/batches", "/batches/new", "/batches/202609220001",
+            "/configurations", "/configurations/new", "/configurations/17", "/databases"
+        }) {
             ResponseEntity<String> page=http.getForEntity(path,String.class);
             assertThat(page.getStatusCode()).isEqualTo(HttpStatus.OK);
             assertThat(page.getBody()).contains("<div id=\"root\">");
         }
         assertThat(http.getForEntity("/api/missing",String.class).getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
+    }
+
+    @ParameterizedTest(name="direct GET {0} serves the console")
+    @ValueSource(strings={
+        "/full-archives", "/full-archives?configurationId=17&page=2",
+        "/full-archives/archive-run-17", "/full-archives/archive-run-17?filterId=original",
+        "/full-archives/archive-run-17?filterId=filter-run-17",
+        "/difference-rules", "/difference-rules?configurationId=17",
+        "/difference-rules/new", "/difference-rules/new?configurationId=17",
+        "/difference-rules/42", "/difference-rules/42?configurationId=17"
+    })
+    void servesArchiveAndDifferenceRuleRoutesOnDirectAccess(String path) {
+        ResponseEntity<String> page=http.getForEntity(path,String.class);
+        assertThat(page.getStatusCode()).as(path).isEqualTo(HttpStatus.OK);
+        assertThat(page.getHeaders().getContentType()).as(path).isNotNull();
+        assertThat(page.getHeaders().getContentType().isCompatibleWith(MediaType.TEXT_HTML)).as(path).isTrue();
+        assertThat(page.getBody()).as(path).contains("<div id=\"root\">");
+    }
+
+    @ParameterizedTest(name="direct GET {0} remains not found")
+    @ValueSource(strings={
+        "/api/missing", "/api/full-archives/missing/resource", "/api/difference-rules/missing/resource",
+        "/assets/missing.js", "/full-archives/archive-run-17/missing", "/difference-rules/42/missing",
+        "/missing-page"
+    })
+    void keepsUnknownApiStaticAndPageRoutesNotFound(String path) {
+        ResponseEntity<String> response=http.getForEntity(path,String.class);
+        assertThat(response.getStatusCode()).as(path).isEqualTo(HttpStatus.NOT_FOUND);
+        assertThat(response.getBody()).as(path).doesNotContain("<div id=\"root\">");
     }
 
     @Test void wiresRestrictedConfigurationImportWithStableEmptyFileError() {

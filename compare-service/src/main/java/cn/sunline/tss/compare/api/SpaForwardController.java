@@ -7,6 +7,8 @@ import org.springframework.web.bind.annotation.GetMapping;
 public class SpaForwardController {
     @GetMapping({
         "/", "/results", "/results/{index}/{date}", "/tasks", "/tasks/{index}/{date}/{batch}/{timeNode}",
+        "/full-archives", "/full-archives/{runId}",
+        "/difference-rules", "/difference-rules/new", "/difference-rules/{ruleId}",
         "/batches", "/batches/{batchId}",
         "/configurations", "/configurations/{index}", "/databases"
     })
