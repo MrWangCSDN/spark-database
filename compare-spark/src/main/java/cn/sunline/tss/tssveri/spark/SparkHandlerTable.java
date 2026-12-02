@@ -211,7 +211,7 @@ public class SparkHandlerTable {
                 phase="COMPARE";
                 log.info("库表核对阶段 applicationId={}, phase={}",applicationId,phase);
                 JavaSparkContext jsc = new JavaSparkContext(sc.sparkContext());
-                Broadcast<List<Row>> bcField = jsc.broadcast(tssBcompFieldDataRows);
+                Broadcast<List<Row>> bcField = broadcastFields(jsc,tssBcompFieldDataRows);
 
                 //分别查询新老数据库表信息
                 //只触发一次比对行动；完整统计与有界样本一起归约。
@@ -267,6 +267,11 @@ public class SparkHandlerTable {
             log.error("库表核对失败 applicationId={}, phase={}, diagnostic={}",applicationId,phase,SparkFailureDiagnostics.summary(error));
             throw error;
         }
+    }
+
+    static Broadcast<List<Row>> broadcastFields(JavaSparkContext context,List<Row> fields) {
+        // Kryo reconstructs collections with add(), so executor broadcasts need a mutable list.
+        return context.broadcast(new ArrayList<>(fields));
     }
 
     private static Connection metadataConnection(String[] args) throws SQLException {

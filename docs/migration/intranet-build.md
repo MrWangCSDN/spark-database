@@ -129,6 +129,12 @@ findmnt -T "$spark_dir"
 
 Executor 的 `Driver commanded a shutdown`、`disconnected during shutdown` 和 `RECEIVED SIGNAL TERM` 记录退出阶段。定位时，先按 application ID 对齐服务端的主动终止原因，再查看 Driver 的首个异常和任务失败详情。Spark Launcher 通知 `FINISHED` 后，服务还会检查任务表的发布结果是否完整。
 
+### 字段配置广播的只读集合兼容修复
+
+若首次失败为 `SparkException -> IOException -> UnsupportedOperationException`，Executor 堆栈包含 `ImmutableCollections$AbstractImmutableCollection.add`、`CollectionSerializer.read` 和 `TorrentBroadcast`，则是字段配置的 Java 只读列表无法被 Kryo 恢复。字段解析返回的不可变列表在广播边界复制成 `ArrayList` 后再传给 Executor；字段名、映射位置和核对规则保留原值。先前 `local[2]` 测试可能直接使用 Driver 缓存，没有读取广播字节；回归测试会驱逐原对象缓存后读取真实广播分片。
+
+该修复只需重新构建并替换 `app_resource` 实际指向的 Spark 作业 JAR，无数据库迁移或新增配置项。暂停发起任务，等待全部在途 Spark 作业结束后停止 BD，备份实际作业 JAR，再替换为与集群版本匹配的构建产物。Spark 3.4.x 使用 `-Pspark-3.4` 构建，Spark 3.5.x 使用默认构建。启动 BD 后先重发一张先前失败的小表，确认完成并生成结果，再恢复批量比对。核对服务提交日志中的 `resource`、`sha256` 和 Driver 的作业类来源，确保提交了新文件。保留现有数据库、驱动和连接配置。
+
 ## 构建与验收
 
 现场 Spark 为 3.4.0 时，在源码根目录使用以下入口，`spark-3.4` 同时选择匹配的 Spark 3.4.0 和作业模块 Jackson 2.14.2。
