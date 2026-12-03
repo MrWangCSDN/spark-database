@@ -45,7 +45,7 @@ export function DailyResultDetailPage() {
     retry: false
   })
   const view = archiveUnavailable ? undefined : originalMode ? original.data : result.data?.current
-  const viewLoading = fullDetails && (originalMode ? original.isFetching : result.isFetching)
+  const viewLoading = fullDetails && (originalMode ? original.isLoading : result.isLoading)
   const selectedFilter = !(originalMode && original.isError) && version ? currentDifferenceSummary(view, version) : undefined
   const filterId = selectedFilter?.filterId
   const historicalOriginal = originalMode && !archiveUnavailable && (!result.data?.current || result.data.current.state === 'UNSUPPORTED' || original.data?.state === 'UNSUPPORTED')

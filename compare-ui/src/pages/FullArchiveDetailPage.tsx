@@ -78,7 +78,7 @@ function FullArchiveRun({ runId }: { runId: string }) {
     staleTime: 0, retry: false
   })
   const projection = mode === 'original' ? original.data : archive.data?.current
-  const readingProjection = mode === 'current' ? archive.isFetching : mode === 'original' && original.isFetching
+  const readingProjection = mode === 'current' ? archive.isLoading : mode === 'original' && original.isLoading
   const filter = historical ? version.data ?? undefined
     : mode === 'original' && original.isError ? undefined : currentDifferenceSummary(projection, runId)
   const legacyOriginal = mode === 'original' && projection?.state !== 'FAILED' &&
