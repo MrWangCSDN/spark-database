@@ -220,8 +220,7 @@ public class SparkHandlerTable {
                 //转换为pairRDD
                 JavaPairRDD<String, CountedRow> pairsOra = RddToPair(FIELD_OLD_INDEX,rowJavaRDDOld,bcField);
                 JavaPairRDD<String, CountedRow> pairsYjj = RddToPair(FIELD_NEW_INDEX,rowJavaRDDNew,bcField);
-                //采用cogroup进行join
-                JavaPairRDD<String, Tuple2<Iterable<CountedRow>, Iterable<CountedRow>>> rsCogroup = pairsOra.cogroup(pairsYjj);
+                var rsCogroup = NullableKeyMatcher.groups(pairsOra,pairsYjj,tssBcompFieldDataRows);
 
                 if (limit == -1) {
                     String run=UUID.randomUUID().toString();
@@ -896,6 +895,7 @@ public class SparkHandlerTable {
         for(int i=0;i<fieldRows.size();i++) {
             Row row=fieldRows.get(i);
             if("1".equals((String)row.getAs("FIELD_IGNORE_FLAG"))) continue;
+            if(rowA[i]==null && rowB[i]==null) continue;
             String a=rowA[i]==null?null:rowA[i].trim(), b=rowB[i]==null?null:rowB[i].trim();
             String ignore=row.getAs("FIELD_IGNORE_VALUE");
             if(StringUtils.isNotBlank(ignore) && ignoreData!=null && ignoreData.getOrDefault(Integer.parseInt(ignore.trim()),Collections.emptySet()).contains(a)) continue;

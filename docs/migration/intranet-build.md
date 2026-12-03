@@ -145,7 +145,9 @@ bin/package.sh -Pspark-3.4 -Dskip.installnodenpm=true -Dskip.npm=true clean
 
 默认构建选择 Spark 3.5.3 和作业模块 Jackson 2.15.2。服务的 Spring Boot Jackson 依赖使用独立依赖管理。完成构建后，部署发布包里的 `lib/compare-service-1.0.0-SNAPSHOT.jar` 和 `jobs/compare-spark-1.0.0-SNAPSHOT.jar`，并核对 `app_resource` 的最终路径。
 
-唯一索引空键支持通过新版 Spark 作业生效。重新构建并部署服务与 Spark 发布物后，按原核对配置重跑业务日期，核对 NULL、空串、重复次数及两侧独有统计。含空键行按 SQL 返回的原始整行值计次，部署验收时使用两侧业务约定的金额、日期等输出格式。样本中的业务键保留 NULL，重复行按照样本限额保存。
+唯一索引空键支持通过新版 Spark 作业生效。含 SQL NULL 的同一规范化业务键在两侧各实际出现一条时，按同位置 NULL 相等配对，继续使用正常字段规则；逐字段比较跳过两侧原值均为 NULL 的字段，金额表示、日期、枚举、忽略字段和值沿用原有比较规则。若任一侧实际重复，继续按 SQL 返回的原始配置字段内容和次数处理；仅空串/空白键保持既有策略。NULL 不作为任意值的通配符，键中保留 NULL 字段位置和原始回查值。
+
+本次 NULL 唯一配对改造只需替换实际 `app_resource` 指向的 Spark 作业 JAR，保留现有元数据库、服务和前端配置。先结束在途作业、停止 BD 并备份实际 JAR，再部署与集群版本匹配的产物，启动后重跑对应业务日期。旧结果仍是旧算法的执行快照，刷新页面不会自动重分类。先用两侧各一条且主键含 NULL 的小配置验收字段差异、字段计数及样本，再核对实际重复键的次数统计；抽样和全量样本共用此配对逻辑，无新增DDL。
 
 升级已有元数据库时，先在 bd 服务与 Spark 使用的 schema 执行 `sql/add_bcomp_result_module_new.sql`，再替换服务和 Spark JAR。新建环境直接使用包含领域列的 `sql/create_bcomp_new.sql`。历史结果的领域为空；新导入 Axon 配置并成功运行后，每日结果才会保存领域快照。
 

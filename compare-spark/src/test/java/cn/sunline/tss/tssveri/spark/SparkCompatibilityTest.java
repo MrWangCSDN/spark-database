@@ -4,6 +4,7 @@ import org.junit.jupiter.api.Test;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.scheduler.SparkListener;
 import org.apache.spark.scheduler.SparkListenerStageSubmitted;
+import scala.collection.JavaConverters;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.sql.*;
 import java.util.*;
@@ -131,8 +132,12 @@ class SparkCompatibilityTest {
     public static class JdbcPartitionListener extends SparkListener {
         static volatile List<Integer> partitions=new CopyOnWriteArrayList<>();
         @Override public void onStageSubmitted(SparkListenerStageSubmitted event) {
-            // The two source stages feed cogroup's shuffle; configuration-table scans are ResultStages.
-            if (event.stageInfo().name().startsWith("mapToPair")) partitions.add(event.stageInfo().numTasks());
+            // Stage RDDs follow narrow dependencies only. Configuration scans are result stages.
+            var stage=event.stageInfo();
+            if (stage.shuffleDepId().isDefined() && JavaConverters.seqAsJavaList(stage.rddInfos()).stream()
+                .anyMatch(rdd -> "JDBCRDD".equals(rdd.name()))) {
+                partitions.add(stage.numTasks());
+            }
         }
     }
 }

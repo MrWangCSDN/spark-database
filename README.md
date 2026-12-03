@@ -68,6 +68,8 @@ Spark 3.4.0 集群使用 `-Pspark-3.4` 构建，配套作业模块 Jackson 2.14.
 
 核对键可以来自包含 NULL 的唯一索引。GaussDB 的 Oracle 兼容语义会把空字符串视为 NULL，因此 HASH 对每个数值结果单独执行 `COALESCE(...,0)`，确保任一索引字段为空时，该行仍落入一个读取分区；空键记录继续按实际出现次数参与全量统计。运行前的单行 HASH 探测若返回 NULL 或越界桶号，任务直接失败，避免把无效读取计划当作正常结果发布。
 
+含 SQL NULL 的业务键先检查两侧实际出现次数：两侧各一条时按同位置 NULL 相等配对，继续执行正常字段核对，金额、日期、枚举和忽略规则均生效；两侧原值都为 NULL 的字段跳过比较。键的字段顺序与 NULL 占位保留，NULL 对非 NULL 不匹配。任一侧同键实际多条时继续按原始内容和次数抵消；仅空字符串/空白键的既有行为保持。此改造只需更新 Spark 作业 JAR 并重新核对生成结果，无数据库迁移；历史已发布分类不会自动改变。
+
 `SparkJobLauncher` 显式传递应用配置中的非空 `spark.local.dir`，支持逗号分隔多个目录。Standalone Executor 的缓存目录由运行节点的 Worker 环境决定，各 Worker 应在实际使用的 `spark-env.sh` 设置 `SPARK_LOCAL_DIRS`，等待在途任务结束后重启 Worker，再发起新任务。默认提交 `spark.rdd.compress=true` 压缩序列化 RDD 缓存，可在应用配置中显式设为 `false`。每个 Executor 首次读取时记录实际 `blockmgr` 目录、可用/总字节数和压缩开关。两阶段比较会缓存完整分组数据，磁盘预算需结合全量行数、行宽及压缩率评估。部署检查见 [内网源码构建说明](docs/migration/intranet-build.md)。
 
 ## 管理台
