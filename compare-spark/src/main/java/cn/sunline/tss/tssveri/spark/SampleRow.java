@@ -16,6 +16,18 @@ public class SampleRow implements Serializable {
     private static final int QUERY_FIELD_BYTES=64*1024;
     public String key;
     public String type;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public String duplicateSide;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Long duplicateOriginCount;
+    @JsonInclude(JsonInclude.Include.NON_NULL)
+    public Long duplicateDestinationCount;
+
+    String duplicateSideMarker() {
+        if (!"5".equals(type)) return null;
+        return "origin".equals(duplicateSide) ? "DUP_ORIGIN" : "DUP_DESTINATION";
+    }
+
     public List<FieldValue> fields = new ArrayList<>();
     public boolean truncated;
     @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -68,6 +80,12 @@ public class SampleRow implements Serializable {
             String[] a=origin==null?null:origin.values;
             String[] b=destination==null?null:destination.values;
             SampleRow row=of(key,type,names,labels,a,b,different);
+            if ("5".equals(type)) {
+                var member = origin == null ? destination : origin;
+                row.duplicateSide = origin == null ? "destination" : "origin";
+                row.duplicateOriginCount = member.duplicateOriginCount;
+                row.duplicateDestinationCount = member.duplicateDestinationCount;
+            }
             try {
                 if(!keyPositions.isEmpty()) fillKeys(row,a,b);
             } catch(JsonProcessingException e) {

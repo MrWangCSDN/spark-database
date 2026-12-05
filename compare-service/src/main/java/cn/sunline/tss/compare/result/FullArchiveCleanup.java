@@ -107,7 +107,7 @@ public final class FullArchiveCleanup {
             if(deleted!=1) throw new DataIntegrityViolationException("全量存档清理的结果版本已变化");
             if(daily.contains(key.runId())) {
                 jdbc.update("""
-                    UPDATE TSS_BCOMP_RESULT_NEW SET DETAILS_EXPIRED='1',ORIGIN_SAMPLES=0,DESTINATION_SAMPLES=0,DIFFERENT_SAMPLES=0
+                    UPDATE TSS_BCOMP_RESULT_NEW SET DETAILS_EXPIRED='1',ORIGIN_SAMPLES=0,DESTINATION_SAMPLES=0,DIFFERENT_SAMPLES=0,DUPLICATE_SAMPLES=0
                     WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND RUN_ID=?
                     """,key.index(),key.date(),key.runId());
                 jdbc.update("""

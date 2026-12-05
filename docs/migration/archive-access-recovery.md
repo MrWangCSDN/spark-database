@@ -32,6 +32,7 @@
    | 全量存档/过滤八表及RESULT一列、STAGE两列 | `add_bcomp_full_archive_filters_new.sql` |
    | 旧存档八表均已升级，仅缺存储版本列 | `add_bcomp_full_record_storage_new.sql` |
    | 任务连接快照四列 | `add_bcomp_task_database_context_new.sql` |
+   | 重复键汇总、样本数和过滤统计八列及行数守恒约束 | `add_bcomp_duplicate_keys_new.sql` |
    | 记录回查快照/映射 | `add_bcomp_record_query_context_new.sql` |
 
    脚本均位于 `sql/`。直接依赖顺序是每日结果→字段组合/折叠→全量三表→全量存档八表。其他元信息、配置永久编号等缺列应按对应已有增量补齐，见[内网构建说明](intranet-build.md)。

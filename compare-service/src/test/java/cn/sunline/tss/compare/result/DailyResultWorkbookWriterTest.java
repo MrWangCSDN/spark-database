@@ -31,7 +31,7 @@ class DailyResultWorkbookWriterTest {
                 .containsExactly("领域汇总","表明细","表字段明细");
             var summary=workbook.getSheetAt(0);var detail=workbook.getSheetAt(1);
             assertThat((Iterable<Cell>)summary.getRow(0)).extracting(Cell::getStringCellValue)
-                .containsExactly("领域","客户库总量","历史库总量","仅客户库存在","仅历史库存在","主键相同、字段不同");
+                .containsExactly("领域","客户库总量","历史库总量","仅客户库存在","仅历史库存在","主键相同、字段不同","比对键重复","原侧重复行数","目标侧重复行数");
             assertThat(summary.getRow(1).getCell(1).getCellType()).isEqualTo(CellType.NUMERIC);
             assertThat(summary.getRow(1).getCell(1).getNumericCellValue()).isEqualTo(100d);
             assertThat(summary.getRow(1).getCell(1).getCellStyle().getDataFormatString()).isEqualTo("#,##0");

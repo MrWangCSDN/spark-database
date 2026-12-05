@@ -49,12 +49,14 @@ public class DailyResultWorkbookWriter {
         for(var section:data.sections()) {
             int headerRow=rowIndex++;
             headers(sheet,headerRow,SUMMARY_FIXED,section.pair(),styles.header);
+            duplicateHeaders(sheet.getRow(headerRow),6,styles.header);
             for(var item:section.domainRows()) {
                 var row=sheet.createRow(rowIndex++);
                 text(row,0,item.domain(),styles.text);
+                duplicateCounts(row,6,item.duplicateOriginCount(),item.duplicateDestinationCount(),styles.number);
                 numbers(row,1,item.originCount(),item.destinationCount(),item.onlyOriginCount(),item.onlyDestinationCount(),item.differentCount(),styles.number);
             }
-            table(sheet,headerRow,rowIndex-1,5,"DomainSection"+(++sectionNumber));
+            table(sheet,headerRow,rowIndex-1,8,"DomainSection"+(++sectionNumber));
             rowIndex++;
         }
         sheet.createFreezePane(0,1);
@@ -68,15 +70,17 @@ public class DailyResultWorkbookWriter {
             int headerRow=rowIndex++;
             headers(sheet,headerRow,DETAIL_FIXED,section.pair(),styles.header);
             var heading=sheet.getRow(headerRow);text(heading,8,"真实表名",styles.header);text(heading,9,"配置名称",styles.header);text(heading,10,"查询条件",styles.header);
+            duplicateHeaders(heading,11,styles.header);
             for(var item:section.tableRows()) {
                 var row=sheet.createRow(rowIndex++);
                 text(row,0,item.domain(),styles.text);
                 text(row,1,item.tableName(),styles.text);
                 text(row,2,item.reviser(),styles.text);
+                duplicateCounts(row,11,item.duplicateOriginCount(),item.duplicateDestinationCount(),styles.number);
                 numbers(row,3,item.originCount(),item.destinationCount(),item.onlyOriginCount(),item.onlyDestinationCount(),item.differentCount(),styles.number);
                 text(row,8,item.sourceTableName(),styles.text);text(row,9,item.configurationName(),styles.text);text(row,10,excelScope(item.configurationScope()),styles.scope);
             }
-            table(sheet,headerRow,rowIndex-1,10,"TableSection"+(++sectionNumber));
+            table(sheet,headerRow,rowIndex-1,13,"TableSection"+(++sectionNumber));
             rowIndex++;
         }
         sheet.createFreezePane(0,1);
@@ -148,6 +152,15 @@ public class DailyResultWorkbookWriter {
         text(row,column,"主键相同、字段不同",style);
     }
 
+    private static void duplicateHeaders(Row row,int column,CellStyle style) {
+        for(String title:java.util.List.of("比对键重复","原侧重复行数","目标侧重复行数"))text(row,column++,title,style);
+    }
+    private static void duplicateCounts(Row row,int column,long origin,long destination,CellStyle style) {
+        number(row,column,Math.addExact(origin,destination),style);
+        number(row,column+1,origin,style);
+        number(row,column+2,destination,style);
+    }
+
     private static String excelScope(String value) {
         if(value==null || value.length()<=32767) return value;
         String suffix="…（查询条件过长，已截断）";
@@ -195,6 +208,8 @@ public class DailyResultWorkbookWriter {
         if(details) {sheet.setColumnWidth(1,30*256);sheet.setColumnWidth(2,28*256);metricStart=3;}
         for(int column=metricStart;column<metricStart+4;column++) sheet.setColumnWidth(column,18*256);
         sheet.setColumnWidth(metricStart+4,24*256);
+        int duplicates=details?11:6;
+        for(int i=duplicates;i<duplicates+3;i++)sheet.setColumnWidth(i,20*256);
         if(details) {sheet.setColumnWidth(8,30*256);sheet.setColumnWidth(9,30*256);sheet.setColumnWidth(10,60*256);}
     }
 

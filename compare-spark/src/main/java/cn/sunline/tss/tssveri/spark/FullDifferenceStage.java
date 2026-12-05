@@ -22,7 +22,8 @@ final class FullDifferenceStage {
         }
 
         long rows() {
-            return Math.addExact(totals.different, Math.addExact(totals.onlyOrigin, totals.onlyDestination));
+            return Math.addExact(Math.addExact(totals.different, Math.addExact(totals.onlyOrigin, totals.onlyDestination)),
+                Math.addExact(totals.duplicateOrigin, totals.duplicateDestination));
         }
     }
 
@@ -75,7 +76,7 @@ final class FullDifferenceStage {
             insert.setString(5,row.type);
             insert.setString(6,row.key);
             insert.setString(7,json);
-            insert.setString(8,pattern==null?null:pattern.id);
+            insert.setString(8,pattern==null?row.duplicateSideMarker():pattern.id);
             insert.setString(9,pattern==null?null:pattern.json);
             // A missing side is SQL NULL. A present row can contain JSON nulls at individual positions.
             insert.setString(10,origin==null?null:JSON.writeValueAsString(origin));
@@ -117,14 +118,20 @@ final class FullDifferenceStage {
             }
             ps.executeBatch();
         }
-        long[][] counts=new long[winners.size()][3];
-        try(var ps=c.prepareStatement("SELECT s.PART_ID,s.LINE_RESULT,COUNT(*)"+WINNERS+" GROUP BY s.PART_ID,s.LINE_RESULT")) {
+        long[][] counts=new long[winners.size()][5];
+        String side="CASE WHEN s.LINE_RESULT='5' THEN s.PATTERN_ID ELSE NULL END";
+        try(var ps=c.prepareStatement("SELECT s.PART_ID,s.LINE_RESULT,COUNT(*),"+side+WINNERS+" GROUP BY s.PART_ID,s.LINE_RESULT,"+side)) {
             ps.setString(1,run);
             try(var rs=ps.executeQuery()) {
                 while(rs.next()) {
                     int part=rs.getInt(1);
                     int category=switch(rs.getString(2)) {
-                        case "2" -> 0; case "3" -> 1; case "4" -> 2; default -> throw new SQLException("未知暂存差异类型");
+                        case "2" -> 0; case "3" -> 1; case "4" -> 2;
+                        case "5" -> switch(Objects.toString(rs.getString(4),"")) {
+                            case "DUP_ORIGIN" -> 3; case "DUP_DESTINATION" -> 4;
+                            default -> throw new SQLException("重复核对键暂存记录缺少侧别");
+                        };
+                        default -> throw new SQLException("未知暂存差异类型");
                     };
                     counts[part][category]=rs.getLong(3);
                 }
@@ -132,7 +139,8 @@ final class FullDifferenceStage {
         }
         for(var winner:winners) {
             long[] stored=counts[winner.partition];
-            if(stored[0]!=winner.totals.onlyDestination || stored[1]!=winner.totals.onlyOrigin || stored[2]!=winner.totals.different)
+            if(stored[0]!=winner.totals.onlyDestination || stored[1]!=winner.totals.onlyOrigin || stored[2]!=winner.totals.different
+                || stored[3]!=winner.totals.duplicateOrigin || stored[4]!=winner.totals.duplicateDestination)
                 throw new SQLException("全量差异暂存数量与获胜分区不一致");
         }
         String sql="""

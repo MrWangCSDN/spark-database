@@ -13,7 +13,8 @@ final class DailyResultPublisher {
         ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,
         ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,
         DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,DETAILS_EXPIRED,
-        FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,QUERY_CONTEXT_JSON,FULL_ARCHIVE_VERSION
+        FIELD_COUNTS_VERSION,FIELD_COUNTS_SIZE,QUERY_CONTEXT_JSON,FULL_ARCHIVE_VERSION,
+        DUPLICATE_ORIGIN_COUNT,DUPLICATE_DESTINATION_COUNT,DUPLICATE_SAMPLES
         """;
 
     static final class TaskDatabaseContextException extends SQLException {
@@ -91,7 +92,7 @@ final class DailyResultPublisher {
     static void publish(Connection c,String[] args,Context context,ResultAggregate result) throws Exception {
         if(result.patternCount()!=result.different) throw new IllegalArgumentException("字段组合计数与差异总数不一致");
         publish(c,args,context,result,UUID.randomUUID().toString(),result.limit,
-            result.samples("3").size(),result.samples("2").size(),result.patternSampleCount(),
+            result.samples("3").size(),result.samples("2").size(),result.patternSampleCount(),result.samples("5").size(),
             (conn,index,date,run)->writeSamples(conn,index,date,run,args,result));
     }
 
@@ -107,6 +108,7 @@ final class DailyResultPublisher {
             totals.merge(manifest.totals);
         }
         publish(c,args,context,totals,run,-1,totals.onlyOrigin,totals.onlyDestination,totals.different,
+            Math.addExact(totals.duplicateOrigin,totals.duplicateDestination),
             (conn,index,date,version)->{
                 archiveCurrentResult(conn,index,date,version);
                 FullDifferenceStage.copyWinners(conn,index,version,winners);
@@ -124,7 +126,7 @@ final class DailyResultPublisher {
     }
 
     private static void publish(Connection c,String[] args,Context context,ResultAggregate result,String runId,int detailLimit,
-            long originSaved,long destinationSaved,long differentSaved,DetailWriter details) throws Exception {
+            long originSaved,long destinationSaved,long differentSaved,long duplicateSaved,DetailWriter details) throws Exception {
         if(!c.getAutoCommit()) throw new SQLException("结果发布需要独立连接事务");
         result.validateFieldCounts();
         var fieldCounts=result.fieldCounts();
@@ -145,14 +147,16 @@ final class DailyResultPublisher {
                 try(var ps=c.prepareStatement("DELETE FROM "+table+" WHERE BCOMP_INDEX=? AND RESULT_DATE=?")) { ps.setLong(1,index);ps.setString(2,date);ps.execute(); }
             }
             try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_RESULT_NEW("+RESULT_COLUMNS
-                    +") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'0',1,?,?,?)")) {
+                    +") VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'0',1,?,?,?,?,?,?)")) {
                 int i=1;ps.setLong(i++,index);ps.setString(i++,date);ps.setString(i++,runId);ps.setString(i++,args[7]);ps.setString(i++,args[8]);ps.setString(i++,args[9]);ps.setString(i++,context.code());ps.setString(i++,context.module());
                 ps.setString(i++,context.sourceTableName());ps.setString(i++,context.configurationDisplayName());ps.setString(i++,context.configurationScope());
                 ps.setString(i++,context.reviserName());ps.setString(i++,context.reviserUsername());
                 ps.setObject(i++,context.originId());ps.setString(i++,context.originName());ps.setObject(i++,context.destinationId());ps.setString(i++,context.destinationName());
                 ps.setLong(i++,result.originCount());ps.setLong(i++,result.destinationCount());ps.setLong(i++,result.matched);ps.setLong(i++,result.onlyOrigin);ps.setLong(i++,result.onlyDestination);ps.setLong(i++,result.different);
                 ps.setInt(i++,detailLimit);ps.setLong(i++,originSaved);ps.setLong(i++,destinationSaved);ps.setLong(i++,differentSaved);ps.setString(i++,now);ps.setInt(i++,fieldCounts.size());
-                ps.setString(i++,context.queryContextJson());ps.setInt(i,detailLimit==-1?1:0);ps.executeUpdate();
+                ps.setString(i++,context.queryContextJson());ps.setInt(i++,detailLimit==-1?1:0);
+                ps.setLong(i++,result.duplicateOrigin);ps.setLong(i++,result.duplicateDestination);ps.setLong(i,duplicateSaved);
+                ps.executeUpdate();
             }
             try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_FIELD_COUNT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,FIELD_NAME,DIFFERENT_COUNT) VALUES(?,?,?,?,?)")) {
                 for(var field:fieldCounts.entrySet()) {
@@ -164,7 +168,7 @@ final class DailyResultPublisher {
             details.write(c,index,date,runId);
             try(var ps=c.prepareStatement("UPDATE TSS_BCOMP_TASK_NEW SET FILE1_ACOUNT=?,FILE2_ACOUNT=?,FILE1_SCOUNT=?,FILE2_SCOUNT=?,FILE1_FCOUNT=?,FILE2_FCOUNT=?,TASK_STATE='3',TASK_RESULT=?,FTASK_REASON=NULL,END_DATETIME=?,RESULT_DATE=? WHERE BCOMP_INDEX=? AND TASK_BUSI_DATE=? AND TASK_BATCH=? AND BCOMP_TIME_NODE=? AND TASK_STATE='2'")) {
                 ps.setLong(1,result.originCount());ps.setLong(2,result.destinationCount());ps.setLong(3,result.matched);ps.setLong(4,result.matched);ps.setLong(5,Math.addExact(result.different,result.onlyDestination));ps.setLong(6,Math.addExact(result.different,result.onlyOrigin));
-                ps.setString(7,result.onlyOrigin==0&&result.onlyDestination==0&&result.different==0?"2":"1");ps.setString(8,now);ps.setString(9,date);ps.setLong(10,index);ps.setString(11,args[7]);ps.setString(12,args[8]);ps.setString(13,args[9]);
+                ps.setString(7,result.onlyOrigin==0&&result.onlyDestination==0&&result.different==0&&result.duplicateOrigin==0&&result.duplicateDestination==0?"2":"1");ps.setString(8,now);ps.setString(9,date);ps.setLong(10,index);ps.setString(11,args[7]);ps.setString(12,args[8]);ps.setString(13,args[9]);
                 if(ps.executeUpdate()!=1) throw new SQLException("任务发布身份已变化");
             }
             c.commit();
@@ -200,10 +204,10 @@ final class DailyResultPublisher {
         }
         try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_DTL_NEW(BCOMP_INDEX,TASK_DATE,TASK_BATCH,COMP_INDEX_STR,LINE_RESULT,RESULT_DATE,SAMPLE_NO,DETAIL_JSON,PATTERN_ID) VALUES(?,?,?,?,?,?,?,?,?)")) {
             int batchCount=0;
-            for(String type:new String[]{"2","3"}) {
+            for(String type:new String[]{"2","3","5"}) {
                 int n=0;
                 for(SampleRow row:result.samples(type)) {
-                    addSample(ps,index,args,date,type,++n,row,null);batchCount++;
+                    addSample(ps,index,args,date,type,++n,row,row.duplicateSideMarker());batchCount++;
                     if(batchCount%100==0) {ps.executeBatch();ps.clearBatch();}
                 }
             }

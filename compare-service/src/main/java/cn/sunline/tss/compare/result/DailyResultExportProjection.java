@@ -63,9 +63,9 @@ final class DailyResultExportProjection {
             long onlyOrigin=current==null?result.onlyOriginCount():current.remainingOnlyOriginCount();
             long onlyDestination=current==null?result.onlyDestinationCount():current.remainingOnlyDestinationCount();
             long different=current==null?result.differentCount():current.remainingDifferentCount();
-            domains.computeIfAbsent(domain,ignored->new Totals()).add(result.originCount(),result.destinationCount(),onlyOrigin,onlyDestination,different);
+            domains.computeIfAbsent(domain,ignored->new Totals()).add(result.originCount(),result.destinationCount(),onlyOrigin,onlyDestination,different,item.duplicateOriginCount(),item.duplicateDestinationCount());
             tableRows.add(new DailyResultExportData.TableRow(result.bcompIndex(),domain,result.configurationName(),reviser,
-                result.originCount(),result.destinationCount(),onlyOrigin,onlyDestination,different,result.sourceTableName(),result.configurationDisplayName(),result.configurationScope()));
+                result.originCount(),result.destinationCount(),onlyOrigin,onlyDestination,different,result.sourceTableName(),result.configurationDisplayName(),result.configurationScope(),item.duplicateOriginCount(),item.duplicateDestinationCount()));
             item.fieldCounts().forEach((field,count)->fieldRows.add(new DailyResultExportData.FieldRow(
                 result.bcompIndex(),domain,result.configurationName(),reviser,field,count,result.sourceTableName(),result.configurationDisplayName(),result.configurationScope())));
         }
@@ -84,9 +84,9 @@ final class DailyResultExportProjection {
 
     private static void verify(List<DailyResultExportData.DomainRow> domains,List<DailyResultExportData.TableRow> tables) {
         var domainTotals=new Totals();
-        for(var row:domains) domainTotals.add(row.originCount(),row.destinationCount(),row.onlyOriginCount(),row.onlyDestinationCount(),row.differentCount());
+        for(var row:domains) domainTotals.add(row.originCount(),row.destinationCount(),row.onlyOriginCount(),row.onlyDestinationCount(),row.differentCount(),row.duplicateOriginCount(),row.duplicateDestinationCount());
         var tableTotals=new Totals();
-        for(var row:tables) tableTotals.add(row.originCount(),row.destinationCount(),row.onlyOriginCount(),row.onlyDestinationCount(),row.differentCount());
+        for(var row:tables) tableTotals.add(row.originCount(),row.destinationCount(),row.onlyOriginCount(),row.onlyDestinationCount(),row.differentCount(),row.duplicateOriginCount(),row.duplicateDestinationCount());
         if(!domainTotals.equals(tableTotals)) throw ApiException.internal("RESULT_EXPORT_FAILED","领域汇总与表明细不一致",null);
     }
 
@@ -112,21 +112,23 @@ final class DailyResultExportProjection {
     }
 
     private static final class Totals {
-        long origin,destination,onlyOrigin,onlyDestination,different;
-        void add(long origin,long destination,long onlyOrigin,long onlyDestination,long different) {
+        long origin,destination,onlyOrigin,onlyDestination,different,duplicateOrigin,duplicateDestination;
+        void add(long origin,long destination,long onlyOrigin,long onlyDestination,long different,long duplicateOrigin,long duplicateDestination) {
             this.origin=Math.addExact(this.origin,origin);
             this.destination=Math.addExact(this.destination,destination);
             this.onlyOrigin=Math.addExact(this.onlyOrigin,onlyOrigin);
             this.onlyDestination=Math.addExact(this.onlyDestination,onlyDestination);
             this.different=Math.addExact(this.different,different);
+            this.duplicateOrigin=Math.addExact(this.duplicateOrigin,duplicateOrigin);
+            this.duplicateDestination=Math.addExact(this.duplicateDestination,duplicateDestination);
         }
         DailyResultExportData.DomainRow domain(String name) {
-            return new DailyResultExportData.DomainRow(name,origin,destination,onlyOrigin,onlyDestination,different);
+            return new DailyResultExportData.DomainRow(name,origin,destination,onlyOrigin,onlyDestination,different,duplicateOrigin,duplicateDestination);
         }
         @Override public boolean equals(Object other) {
             return other instanceof Totals value && origin==value.origin && destination==value.destination
-                && onlyOrigin==value.onlyOrigin && onlyDestination==value.onlyDestination && different==value.different;
+                && onlyOrigin==value.onlyOrigin && onlyDestination==value.onlyDestination && different==value.different && duplicateOrigin==value.duplicateOrigin && duplicateDestination==value.duplicateDestination;
         }
-        @Override public int hashCode() { return Objects.hash(origin,destination,onlyOrigin,onlyDestination,different); }
+        @Override public int hashCode() { return Objects.hash(origin,destination,onlyOrigin,onlyDestination,different,duplicateOrigin,duplicateDestination); }
     }
 }

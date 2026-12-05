@@ -37,6 +37,8 @@ required=(
   compare-spark/pom.xml
   compare-service/src/main/resources/static/index.html
   docs/migration/intranet-build.md
+  sql/add_bcomp_duplicate_keys_new.sql
+  sql/add_bcomp_duplicate_keys_gdb.sql
   sql/add_bcomp_max_partition_num_new.sql
   sql/add_bcomp_max_partition_num_gdb.sql
   sql/add_bcomp_full_archive_filters_new.sql

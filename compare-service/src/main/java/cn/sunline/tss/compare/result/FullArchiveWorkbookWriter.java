@@ -17,9 +17,12 @@ final class FullArchiveWorkbookWriter {
             row(summary,"原始仅原侧",data.filter()==null?s.onlyOriginCount():data.filter().path("ORIGINAL_ONLY_ORIGIN_COUNT").asLong());
             row(summary,"原始仅目标侧",data.filter()==null?s.onlyDestinationCount():data.filter().path("ORIGINAL_ONLY_DESTINATION_COUNT").asLong());
             row(summary,"原始字段差异",data.filter()==null?s.differentCount():data.filter().path("ORIGINAL_DIFFERENT_COUNT").asLong());
+            row(summary,"原始比对键重复",data.filter()==null?s.duplicateCount():data.filter().path("ORIGINAL_DUPLICATE_COUNT").asLong());
+            row(summary,"原侧比对键重复（核对时快照）",s.duplicateOriginCount());
+            row(summary,"目标侧比对键重复（核对时快照）",s.duplicateDestinationCount());
             if(data.filter()!=null){
-                var names=List.of("剩余仅原侧","剩余仅目标侧","剩余字段差异","规则命中记录","已排除记录");
-                var keys=List.of("REMAINING_ONLY_ORIGIN_COUNT","REMAINING_ONLY_DESTINATION_COUNT","REMAINING_DIFFERENT_COUNT","HIT_ROW_COUNT","EXCLUDED_ROW_COUNT");
+                var names=List.of("剩余仅原侧","剩余仅目标侧","剩余字段差异","剩余比对键重复","规则命中记录","已排除记录");
+                var keys=List.of("REMAINING_ONLY_ORIGIN_COUNT","REMAINING_ONLY_DESTINATION_COUNT","REMAINING_DIFFERENT_COUNT","REMAINING_DUPLICATE_COUNT","HIT_ROW_COUNT","EXCLUDED_ROW_COUNT");
                 for(int i=0;i<keys.size();i++)row(summary,names.get(i),data.filter().path(keys.get(i)).asLong());
             }
             // The export includes an entry for every frozen rule, including those that matched zero records.

@@ -1,6 +1,6 @@
 -- 只读元数据库升级检查：不建表、不改列、不删除数据。
 -- 在BD实际连接的数据库及schema执行；current_schema()必须是待升级的实际schema。
--- 参照最新create_bcomp_new.sql中的27张基础表/258列；动态TSS_BCOMP_FD_*不在此固定清单。
+-- 参照最新create_bcomp_new.sql中的27张基础表/266列；动态TSS_BCOMP_FD_*不在此固定清单。
 -- 这是表/列存在性检查，不替代列类型、主外键、数据节点实际可访问性检查。
 -- 按GaussDB/PostgreSQL无引号标识符的小写名称精确匹配，只有BASE TABLE可判为PRESENT。
 -- information_schema受权限过滤；NOT_VISIBLE_OR_MISSING不能直接推断缺失或作为CREATE依据。
@@ -165,6 +165,9 @@ WITH expected(table_name,column_name) AS (VALUES
     ('tss_bcomp_batch_item_new','time_node'),
     ('tss_bcomp_batch_item_new','verify_business_date'),
     ('tss_bcomp_batch_item_new','configuration_hash'),
+    ('tss_bcomp_result_new','duplicate_origin_count'),
+    ('tss_bcomp_result_new','duplicate_destination_count'),
+    ('tss_bcomp_result_new','duplicate_samples'),
     ('tss_bcomp_result_new','bcomp_index'),
     ('tss_bcomp_result_new','result_date'),
     ('tss_bcomp_result_new','run_id'),
@@ -237,6 +240,9 @@ WITH expected(table_name,column_name) AS (VALUES
     ('tss_bcomp_config_id_new','configuration_code'),
     ('tss_bcomp_config_alloc_new','allocation_id'),
     ('tss_bcomp_config_alloc_new','next_index'),
+    ('tss_bcomp_full_archive_new','duplicate_origin_count'),
+    ('tss_bcomp_full_archive_new','duplicate_destination_count'),
+    ('tss_bcomp_full_archive_new','duplicate_samples'),
     ('tss_bcomp_full_archive_new','bcomp_index'),
     ('tss_bcomp_full_archive_new','result_date'),
     ('tss_bcomp_full_archive_new','run_id'),
@@ -292,6 +298,8 @@ WITH expected(table_name,column_name) AS (VALUES
     ('tss_bcomp_filter_rule_new','updated_at'),
     ('tss_bcomp_filter_bind_new','rule_id'),
     ('tss_bcomp_filter_bind_new','bcomp_index'),
+    ('tss_bcomp_filter_run_new','original_duplicate_count'),
+    ('tss_bcomp_filter_run_new','remaining_duplicate_count'),
     ('tss_bcomp_filter_run_new','filter_id'),
     ('tss_bcomp_filter_run_new','archive_run_id'),
     ('tss_bcomp_filter_run_new','request_id'),

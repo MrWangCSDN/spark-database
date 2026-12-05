@@ -39,6 +39,7 @@ describe('DailyResultsPage export', () => {
     let requestedDate = ''
     let requestedMode = ''
     server.use(http.get('/api/results/export', ({ request }) => {
+      expect(new URL(request.url).searchParams.has('includeDuplicateSamples')).toBe(false)
       requestedDate = new URL(request.url).searchParams.get('date') ?? ''
       requestedMode = new URL(request.url).searchParams.get('mode') ?? ''
       return new HttpResponse(new Uint8Array([0x50, 0x4b, 0x03, 0x04]), {
@@ -65,11 +66,13 @@ describe('DailyResultsPage export', () => {
   it('uses the explicit original mode for the original workbook', async () => {
     let requestedMode: string | null = null
     server.use(http.get('/api/results/export', ({ request }) => {
+      expect(new URL(request.url).searchParams.get('includeDuplicateSamples')).toBe('true')
       requestedMode = new URL(request.url).searchParams.get('mode')
       return new HttpResponse(new Uint8Array([0x50, 0x4b, 0x03, 0x04]))
     }))
     renderPage(<DailyResultsPage />, '/results?date=20260920')
-    await userEvent.setup().click(screen.getByRole('button', { name: '导出原始报表' }))
+    await userEvent.click(screen.getByRole('checkbox', { name: '附带重复键样本' }))
+    await userEvent.click(screen.getByRole('button', { name: '导出原始报表' }))
     await waitFor(() => expect(clickedDownload).toBe('每日核对结果-20260920.xlsx'))
     expect(requestedMode).toBe('original')
   })

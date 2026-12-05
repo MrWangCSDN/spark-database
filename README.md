@@ -333,3 +333,7 @@ Axon NEW17 脚本保留 `BCOMP_NAME` 为固定配置标识（例如 `a`、`a_1`�
 存量库需增加执行查询快照与可选映射两个文本列，同步升级service/Spark/内置前端；旧结果须重新核对后才能可靠回查。具体见[升级说明](docs/migration/sample-record-query.md)。
 
 自动专表共用的JDBC工具位于 `shared/src/main/java`，通过build-helper3.4.0直接编译进两个模块；独立Spark包不依赖额外公共JAR。源码ZIP同时包含shared和新增构建插件的离线补充。
+
+### 自定义 JOIN 的重复键结果
+
+当同一个完整非空比对键在任意一侧出现多行时，“比对键重复”统计两侧涉及的行数。例如左侧 2 行、右侧 3 行，差异数为 5。每日结果、全量存档和报表支持这项分类。升级现有 BD 元库需要执行增量脚本，再同步替换服务和 Spark 作业包。详见[内网构建与升级步骤](docs/migration/intranet-build.md#自定义-join-与比对键重复升级)。

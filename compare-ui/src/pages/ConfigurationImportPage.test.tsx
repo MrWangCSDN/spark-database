@@ -117,7 +117,7 @@ test('shows a real zero-deletion cleanup response', async () => {
 
 test('invalidates configuration and all result caches after committed import and cleanup', async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
-  const keys = [['configurations', 'loan', 0], ['configuration', 8], ['configuration-full-storage', 8], ['daily-results', '20261101', '', '', '', 0], ['daily-result', '8/20261101'], ['daily-field-patterns', '8/20261101', 'old-run'], ['daily-samples', '8/20261101', 'old-run', '3', null, 0], ['differences', '8/20261101/b1/D', 0], ['full-archives', {}, 0], ['full-archive', 'archive-run'], ['archive-full-storage', 'archive-run'], ['archive-filters', 'archive-run', 'latest'], ['archive-differences', 'archive-run', {}, '4']]
+  const keys = [['configurations', 'loan', 0], ['configuration', 8], ['configuration-full-storage', 8], ['daily-results', '20261101', '', '', '', 0], ['daily-result', '8/20261101'], ['daily-field-patterns', '8/20261101', 'old-run'], ['daily-samples', '8/20261101', 'old-run', '3', null, 0], ['duplicate-keys', '/api/results/8/20261101', 'old-run'], ['duplicate-members', '/api/full-archives/old-run', 7], ['differences', '8/20261101/b1/D', 0], ['full-archives', {}, 0], ['full-archive', 'archive-run'], ['archive-full-storage', 'archive-run'], ['archive-filters', 'archive-run', 'latest'], ['archive-differences', 'archive-run', {}, '4']]
   for (const key of keys) client.setQueryData(key, { cached: true })
   client.setQueryData(['databases'], { cached: true })
   server.use(http.post('/api/configurations/import', () => HttpResponse.json({ ...imported, cacheRefreshed: false, warning: '配置已导入，但缓存刷新失败', cleanup })))

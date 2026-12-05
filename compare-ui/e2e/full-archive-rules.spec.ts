@@ -108,6 +108,7 @@ async function mockArchive(page: Page) {
       }] } })
     }
     if (url.pathname === `${archivePath}/filter-export`) {
+      expect(url.searchParams.get('includeDuplicateSamples')).toBe('true')
       expect(url.searchParams.get('filterId')).toBe(currentFilterId)
       return route.fulfill({ body: 'mock workbook', headers: {
         'content-type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'content-disposition': 'attachment; filename="statistics.xlsx"'
@@ -140,6 +141,7 @@ test('archive applies current rules by default and pins details, query, export, 
   await page.screenshot({ path: testInfo.outputPath('archive-filtered.png'), fullPage: true, animations: 'disabled' })
   await page.getByRole('button', { name: /\[status\]/ }).click()
   await expect.poll(() => mock.differences.at(-1)?.get('patternId')).toBe(statusPattern)
+  await page.getByRole('checkbox', { name: '附带重复键样本' }).check()
   const [file] = await Promise.all([page.waitForEvent('download'), page.getByRole('button', { name: '导出过滤统计' }).click()])
   expect(file.suggestedFilename()).toBe('statistics.xlsx')
   await grid.getByRole('button', { name: 'DB 查询' }).click()

@@ -64,6 +64,7 @@ export interface DailyResult extends TaskDatabaseContext {
   bcompIndex: number; resultDate: string; runId: string; taskBusiDate: string; taskBatch: string; timeNode: string;
   configurationName: string; configurationModule: string | null; reviserName: string | null; reviserUsername: string | null; originCount: number; destinationCount: number; matchedCount: number;
   onlyOriginCount: number; onlyDestinationCount: number; differentCount: number; detailLimit: number;
+  duplicateOriginCount?: number; duplicateDestinationCount?: number; duplicateSamples?: number;
   originSamples: number; destinationSamples: number; differentSamples: number; publishedAt: string; detailsExpired: string
   current?: CurrentDifferenceView | null
 }
@@ -87,6 +88,7 @@ export interface DailySample {
   }
 }
 export type SampleDifferenceType = '2' | '3' | '4'
+export type DifferenceCategory = SampleDifferenceType | '5'
 export interface SampleQueryContext {
   available: boolean; unavailableReason?: string | null; keys: SampleKeyField[];
   originSql?: string | null; destinationSql?: string | null
@@ -135,6 +137,8 @@ export interface FilterSummary {
   remainingOnlyOriginCount: number
   remainingOnlyDestinationCount: number
   remainingDifferentCount: number
+  originalDuplicateCount?: number
+  remainingDuplicateCount?: number
   hitRowCount: number
   excludedRowCount: number
   fieldCounts: Record<string, number>

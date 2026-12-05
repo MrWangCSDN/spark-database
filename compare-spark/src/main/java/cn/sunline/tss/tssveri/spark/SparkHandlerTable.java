@@ -314,7 +314,8 @@ public class SparkHandlerTable {
                 var compared=compareGroup(groups.next(),fields,ignore,enums);
                 manifest.totals.matched=Math.addExact(manifest.totals.matched,compared.matched);
                 if(compared.type==null) continue;
-                manifest.totals.countDifference(compared.type,compared.differingFields,compared.differences);
+                if("5".equals(compared.type)) manifest.totals.countDuplicate(compared.member());
+                else manifest.totals.countDifference(compared.type,compared.differingFields,compared.differences);
                 SampleRow row=projection.sample(compared.type,compared.origin,compared.destination,compared.differingFields);
                 FieldPattern pattern="4".equals(compared.type)?new FieldPattern(compared.differingFields):null;
                 writer.append(row,pattern,compared.differences,
@@ -350,7 +351,9 @@ public class SparkHandlerTable {
         while(groups.hasNext()) {
             var compared=compareGroup(groups.next(),fields,ignoreData,enumMap);
             result.matched=Math.addExact(result.matched,compared.matched);
-            if(compared.type!=null) {
+            if("5".equals(compared.type)) {
+                result.duplicate(compared.key,compared.member(),()->projection.sample("5",compared.origin,compared.destination,List.of()));
+            } else if(compared.type!=null) {
                 result.difference(compared.type,compared.key,compared.differingFields,compared.differences,
                     ()->projection.sample(compared.type,compared.origin,compared.destination,compared.differingFields));
             }
@@ -372,6 +375,8 @@ public class SparkHandlerTable {
             List<Row> fields,Map<Integer,Set<String>> ignoreData,HashMap<Integer,HashMap<String,String>> enumMap) {
         CountedRow origin=uniqueRecord(group._2()._1()),destination=uniqueRecord(group._2()._2());
         CountedRow present=origin==null?destination:origin;
+        if(present.duplicate())
+            return new ComparedGroup(group._1(),"5",List.of(),origin,destination,0,present.count);
         if(present.multiset) {
             long originCount=origin==null?0:origin.count;
             long destinationCount=destination==null?0:destination.count;
@@ -386,7 +391,9 @@ public class SparkHandlerTable {
         return new ComparedGroup(group._1(),type,differingFields,origin,destination,type==null?1:0,type==null?0:1);
     }
 
-    private record ComparedGroup(String key,String type,List<String> differingFields,CountedRow origin,CountedRow destination,long matched,long differences) implements Serializable {}
+    private record ComparedGroup(String key,String type,List<String> differingFields,CountedRow origin,CountedRow destination,long matched,long differences) implements Serializable {
+        CountedRow member() { return origin==null?destination:origin; }
+    }
 
     @FunctionalInterface
     interface CountPartition extends Serializable {
@@ -418,7 +425,7 @@ public class SparkHandlerTable {
         Iterator<CountedRow> iterator=values.iterator();
         if(!iterator.hasNext()) return null;
         CountedRow first=iterator.next();
-        if(iterator.hasNext()) throw new IllegalArgumentException("SQL结果出现重复核对主键，无法按唯一主键统计差异");
+        if(iterator.hasNext()) throw new IllegalArgumentException("内部核对分组包含多个未分类的同侧记录");
         return first;
     }
 
@@ -942,18 +949,17 @@ public class SparkHandlerTable {
             if(key.length()>1000) throw new IllegalArgumentException("核对主键超过1000字符");
             String[] values = valueList.toArray(new String[0]);
 
-            String groupKey=key;
-            if(multiset) {
-                var identity=new ArrayList<String>(valueList.size()+1);
-                identity.add(key);
-                identity.addAll(valueList);
-                groupKey='\0'+SampleRow.key(identity);
-            }
-            return new Tuple2<>(groupKey, new CountedRow(key,values,multiset));
-
+            var identity=new ArrayList<String>(valueList.size()+1);
+            identity.add(key);
+            identity.addAll(valueList);
+            var row=new CountedRow(key,values,multiset);
+            row.originSide=FIELD_OLD_INDEX.equals(type);
+            return new Tuple2<>('\0'+SampleRow.key(identity),row);
         });
 
-        return javaPairRDD.reduceByKey(CountedRow::merge);
+        // Only identical raw rows can be merged before we know the cardinality of both sides.
+        return javaPairRDD.reduceByKey(CountedRow::merge).mapToPair(pair ->
+            pair._2().multiset ? pair : new Tuple2<>(pair._2().businessKey,pair._2()));
     }
 
     /**

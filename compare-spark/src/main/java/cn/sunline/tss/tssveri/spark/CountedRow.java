@@ -8,6 +8,8 @@ public final class CountedRow implements Serializable {
     public String[] values;
     public long count;
     public boolean multiset;
+    public boolean originSide;
+    public long duplicateOriginCount, duplicateDestinationCount;
 
     public CountedRow() {}
 
@@ -18,10 +20,9 @@ public final class CountedRow implements Serializable {
         this.count=1;
     }
 
+    boolean duplicate() { return duplicateOriginCount > 1 || duplicateDestinationCount > 1; }
+
     CountedRow merge(CountedRow other) {
-        if(!multiset || !other.multiset) {
-            throw new IllegalArgumentException("SQL结果出现重复核对主键，无法按唯一主键统计差异");
-        }
         count=Math.addExact(count,other.count);
         return this;
     }

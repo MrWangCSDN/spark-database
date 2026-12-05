@@ -1,0 +1,40 @@
+-- GaussDB / PostgreSQL. 在 BD 元库 schema 执行一次，随后升级 Spark 和服务。
+-- 既有运行的重复计数初始为 0，保留已有统计、样本和专表。
+BEGIN;
+ALTER TABLE TSS_BCOMP_RESULT_NEW
+    ADD COLUMN DUPLICATE_ORIGIN_COUNT BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN DUPLICATE_DESTINATION_COUNT BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN DUPLICATE_SAMPLES BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE TSS_BCOMP_FULL_ARCHIVE_NEW
+    ADD COLUMN DUPLICATE_ORIGIN_COUNT BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN DUPLICATE_DESTINATION_COUNT BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN DUPLICATE_SAMPLES BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE TSS_BCOMP_FILTER_RUN_NEW
+    ADD COLUMN ORIGINAL_DUPLICATE_COUNT BIGINT NOT NULL DEFAULT 0,
+    ADD COLUMN REMAINING_DUPLICATE_COUNT BIGINT NOT NULL DEFAULT 0;
+
+-- 初版两条守恒 CHECK 由数据库命名。只替换这两个已知表达式，保留其他约束。
+DO $$
+DECLARE
+    item RECORD;
+BEGIN
+    FOR item IN
+        SELECT c.conrelid::regclass AS tab, c.conname
+        FROM pg_catalog.pg_constraint c
+        WHERE c.contype = 'c'
+          AND c.conrelid IN ('tss_bcomp_result_new'::regclass, 'tss_bcomp_full_archive_new'::regclass)
+          AND regexp_replace(lower(pg_catalog.pg_get_constraintdef(c.oid)), '[()[:space:]"]', '', 'g') IN (
+              'checkorigin_count=matched_count+only_origin_count+different_count',
+              'checkdestination_count=matched_count+only_destination_count+different_count')
+    LOOP
+        EXECUTE format('ALTER TABLE %s DROP CONSTRAINT %I', item.tab, item.conname);
+    END LOOP;
+END;
+$$;
+ALTER TABLE TSS_BCOMP_RESULT_NEW
+    ADD CONSTRAINT ck_bcomp_res_dup_origin CHECK (ORIGIN_COUNT=MATCHED_COUNT+ONLY_ORIGIN_COUNT+DIFFERENT_COUNT+DUPLICATE_ORIGIN_COUNT),
+    ADD CONSTRAINT ck_bcomp_res_dup_dest CHECK (DESTINATION_COUNT=MATCHED_COUNT+ONLY_DESTINATION_COUNT+DIFFERENT_COUNT+DUPLICATE_DESTINATION_COUNT);
+ALTER TABLE TSS_BCOMP_FULL_ARCHIVE_NEW
+    ADD CONSTRAINT ck_bcomp_arc_dup_origin CHECK (ORIGIN_COUNT=MATCHED_COUNT+ONLY_ORIGIN_COUNT+DIFFERENT_COUNT+DUPLICATE_ORIGIN_COUNT),
+    ADD CONSTRAINT ck_bcomp_arc_dup_dest CHECK (DESTINATION_COUNT=MATCHED_COUNT+ONLY_DESTINATION_COUNT+DIFFERENT_COUNT+DUPLICATE_DESTINATION_COUNT);
+COMMIT;

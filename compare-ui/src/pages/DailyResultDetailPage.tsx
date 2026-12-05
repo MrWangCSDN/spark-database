@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { Link, useLocation, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, query, RequestError } from '../api/client'
-import type { DailyResult, DailySamples, FieldPattern, RecordQueryRequest, RecordQueryResult, SampleDifferenceType, SampleQueryContext } from '../api/types'
+import type { DailyResult, DailySamples, FieldPattern, RecordQueryRequest, RecordQueryResult, DifferenceCategory, SampleQueryContext } from '../api/types'
 import { databaseLabels } from '../database/labels'
 import { Pagination } from '../components/Pagination'
 import { ContentState } from '../components/ContentState'
 import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
 import { formatTime } from './TasksPage'
+import { DuplicateKeyDetails } from './DuplicateKeyDetails'
 import { DailySampleGrid } from './DailySampleGrid'
 import { RecordQueryDialog } from './RecordQueryDialog'
 import { currentDifferenceMessage, currentDifferenceSummary, loadOriginalDifferences } from './currentDifferences'
@@ -19,7 +20,7 @@ const blockedRecordErrors = new Set([...refreshableRecordErrors, 'QUERY_CONTEXT_
 export function DailyResultDetailPage() {
   const client = useQueryClient()
   const parts = useLocation().pathname.split('/'), identity = parts.slice(2, 4).map(p => encodeURIComponent(decodeURIComponent(p))).join('/')
-  const [params, setParams] = useSearchParams(), [type, setType] = useState<SampleDifferenceType>('3'), [page, setPage] = useState(0)
+  const [params, setParams] = useSearchParams(), [type, setType] = useState<DifferenceCategory>('3'), [page, setPage] = useState(0)
   const [patternId, setPatternId] = useState<string | null>(null)
   const [activeRecord, setActiveRecord] = useState<{ identity: string; request: RecordQueryRequest } | null>(null)
   const [refreshingRecordData, setRefreshingRecordData] = useState(false)
@@ -82,7 +83,7 @@ export function DailyResultDetailPage() {
   const collapsedPattern = patterns.data?.find(pattern => pattern.patternId === '__OTHER__')
   const selectedPattern = type === '4' ? selectablePatterns.find(pattern => pattern.patternId === (patternId ?? (fullDetails ? undefined : selectablePatterns[0]?.patternId))) : undefined
   const legacyFields = !fullDetails && type === '4' && patterns.isSuccess && patterns.data.length === 0 && !!result.data?.differentCount
-  const showSamples = !ordinaryExpired && canShowDifferences && (fullDetails || type !== '4' || legacyFields || !!selectedPattern)
+  const showSamples = type !== '5' && !ordinaryExpired && canShowDifferences && (fullDetails || type !== '4' || legacyFields || !!selectedPattern)
   const samples = useQuery({
     queryKey: ['daily-samples', identity, version, filterId, type, selectedPattern?.patternId, page],
     queryFn: ({ signal }) => api<DailySamples>(query(`/api/results/${identity}/differences`, { type, patternId: selectedPattern?.patternId, version, filterId, page, size: 100 }), { signal }),
@@ -99,7 +100,7 @@ export function DailyResultDetailPage() {
       if (result.data?.detailsExpired !== '1') {
         void client.cancelQueries({ queryKey: ['daily-result', identity], exact: true }).then(() => {
           client.setQueryData<DailyResult>(['daily-result', identity], cached => cached?.runId === version
-            ? { ...cached, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 } : cached)
+            ? { ...cached, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0, duplicateSamples: 0 } : cached)
         })
       }
     }
@@ -115,15 +116,16 @@ export function DailyResultDetailPage() {
   }, [archiveUnavailable, ordinaryExpired, resetRecord, client, identity, version])
   useEffect(() => () => { recordAbort.current?.abort() }, [identity, version])
   const header = samples.data?.summary.runId === result.data?.runId && samples.data?.summary.detailsExpired === '1' ? samples.data.summary : result.data
-  const item = ordinaryExpired && header ? { ...header, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0 } : header
+  const item = ordinaryExpired && header ? { ...header, detailsExpired: '1', originSamples: 0, destinationSamples: 0, differentSamples: 0, duplicateSamples: 0 } : header
   if (result.isLoading) return <div className="page daily-result-page"><ContentState state="loading" title="正在加载核对结果" /></div>
   if (!item || result.isError) return <div className="page daily-result-page"><Link to="/results">返回每日结果</Link><ContentState state="error" title="暂无可展示的每日结果" description={result.error?.message} /></div>
   const names = databaseLabels(item)
   const counts = selectedFilter
     ? { onlyOrigin: selectedFilter.remainingOnlyOriginCount, onlyDestination: selectedFilter.remainingOnlyDestinationCount, different: selectedFilter.remainingDifferentCount }
     : { onlyOrigin: item.onlyOriginCount, onlyDestination: item.onlyDestinationCount, different: item.differentCount }
-  const total = type === '3' ? counts.onlyOrigin : type === '2' ? counts.onlyDestination : counts.different
-  const saved = type === '3' ? item.originSamples : type === '2' ? item.destinationSamples : item.differentSamples
+  const duplicate = selectedFilter ? selectedFilter.remainingDuplicateCount ?? 0 : (item.duplicateOriginCount ?? 0) + (item.duplicateDestinationCount ?? 0)
+  const total = type === '5' ? duplicate : type === '3' ? counts.onlyOrigin : type === '2' ? counts.onlyDestination : counts.different
+  const saved = type === '5' ? item.duplicateSamples ?? 0 : type === '3' ? item.originSamples : type === '2' ? item.destinationSamples : item.differentSamples
   const replaced = params.has('sourceBatch') && (params.get('sourceBatch') !== item.taskBatch || params.get('sourceDate') !== item.taskBusiDate)
   const detailDescription = fullDetails
     ? item.detailsExpired === '1' ? '明细已按保留期限清理，汇总保留。'
@@ -176,10 +178,11 @@ export function DailyResultDetailPage() {
     }
   }
 
-  const tabs: Array<{ value: SampleDifferenceType; label: string; count: number }> = [
+  const tabs: Array<{ value: DifferenceCategory; label: string; count: number }> = [
     { value: '3', label: `仅 ${names.origin} 存在`, count: counts.onlyOrigin },
     { value: '2', label: `仅 ${names.destination} 存在`, count: counts.onlyDestination },
-    { value: '4', label: '主键相同、字段不同', count: counts.different }
+    { value: '4', label: '主键相同、字段不同', count: counts.different },
+    { value: '5', label: '比对键重复', count: duplicate }
   ]
   const changeMode = (mode: string) => {
     const next = new URLSearchParams(params)
@@ -217,6 +220,7 @@ export function DailyResultDetailPage() {
       <div><span>核对时仅 {names.origin} 存在</span><strong>{item.onlyOriginCount.toLocaleString()}</strong></div>
       <div><span>核对时仅 {names.destination} 存在</span><strong>{item.onlyDestinationCount.toLocaleString()}</strong></div>
       <div><span>核对时主键相同、字段不同</span><strong>{item.differentCount.toLocaleString()}</strong></div>
+      <div><span>核对时比对键重复</span><strong>{((item.duplicateOriginCount ?? 0) + (item.duplicateDestinationCount ?? 0)).toLocaleString()}</strong></div>
     </section>}
     {fullDetails && !archiveUnavailable && !canShowDifferences && (viewLoading ? <ContentState state="loading" title="正在读取差异统计" />
       : <ContentState state={view?.state === 'UNSUPPORTED' ? 'empty' : 'error'} title={originalMode ? '原始差异读取失败' : '当前差异统计不可用'}
@@ -228,6 +232,10 @@ export function DailyResultDetailPage() {
         : <p>实际差异 {total.toLocaleString()} {type === '4' ? '行' : '条'} · 已保存明细 {saved.toLocaleString()} 条。{detailDescription}</p>}
       {fullDetails && <p>全量保存差异行；过长字段值或过多字段仍可能截断展示，具体行标记“展示已截断”。</p>}</div></div>
       {item.detailsExpired === '1' && <div className="notice" role="status">{fullDetails ? '明细' : '样本'}已按保留期限清理，全量汇总仍保留。</div>}
+      {type === '5' && (ordinaryExpired || total === 0 || !fullDetails && saved === 0)
+        && <ContentState state="empty" title={ordinaryExpired ? '重复键样本已过期' : total === 0 ? '该分类没有差异' : '没有已保存的重复键样本'} />}
+      {type === '5' && !ordinaryExpired && total > 0 && (fullDetails || saved > 0) && <DuplicateKeyDetails key={JSON.stringify([identity, item.runId, filterId])} base={`/api/results/${identity}`}
+        names={names} version={item.runId} filterId={filterId} />}
       {type === '4' && patterns.isLoading && <ContentState state="loading" title="正在读取字段组合" />}
       {type === '4' && patterns.isError && <ContentState state="error" title="字段组合读取失败" description={patterns.error.message} action={<button className="button ghost" onClick={() => { void result.refetch(); void patterns.refetch() }}>刷新结果</button>} />}
       {type === '4' && legacyFields && <div className="notice" role="status">此结果没有字段组合汇总，请重新执行核对以查看各组合的精确数量。下方仍可查看旧版差异样本。</div>}

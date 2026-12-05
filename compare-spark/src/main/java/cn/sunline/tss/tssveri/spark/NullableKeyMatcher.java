@@ -32,8 +32,12 @@ final class NullableKeyMatcher {
             // Identical rows on both sides emit the same route. The raw identity includes the canonical key.
             .reduceByKey(partitioner, (canonicalKey, duplicate) -> canonicalKey);
 
-        return routeRows(origin, originCandidates, routes, keyPositions, partitioner)
-            .cogroup(routeRows(destination, destinationCandidates, routes, keyPositions, partitioner), partitioner);
+        var complete = CompleteKeyMatcher.route(origin, destination, partitioner);
+        var routedOrigin = routeRows(origin, originCandidates, routes, keyPositions, partitioner)
+            .union(complete.filter(pair -> pair._2().originSide));
+        var routedDestination = routeRows(destination, destinationCandidates, routes, keyPositions, partitioner)
+            .union(complete.filter(pair -> !pair._2().originSide));
+        return routedOrigin.cogroup(routedDestination, partitioner);
     }
 
     private static boolean hasNullKey(CountedRow row, int[] keyPositions) {
@@ -60,7 +64,7 @@ final class NullableKeyMatcher {
                                                               JavaPairRDD<String, CountedRow> candidates,
                                                               JavaPairRDD<String, String> routes, int[] keyPositions,
                                                               HashPartitioner partitioner) {
-        var bypass = rows.filter(pair -> !hasNullKey(pair._2(), keyPositions)).partitionBy(partitioner);
+        var bypass = rows.filter(pair -> pair._2().multiset && !hasNullKey(pair._2(), keyPositions)).partitionBy(partitioner);
         var joined = candidates.leftOuterJoin(routes, partitioner);
         var unpromoted = joined.filter(pair -> !pair._2()._2().isPresent()).mapValues(Tuple2::_1);
         var promoted = joined.filter(pair -> pair._2()._2().isPresent()).mapToPair(pair -> {

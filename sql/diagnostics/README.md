@@ -11,7 +11,7 @@
 
 ## 版本结构缺项
 
-`check_bcomp_schema_upgrade.sql` 可在线只读核对当前schema最新27张基础表及258个列名，不执行DDL，不读取业务样本。连接必须与BD实际元库一致。位置盘点不区分大小写并显示实际名称/对象类型；就绪判断按GaussDB/PostgreSQL无引号标识符解析的小写名称精确匹配，且表必须为 `BASE TABLE`。
+`check_bcomp_schema_upgrade.sql` 可在线只读核对当前schema最新27张基础表及266个列名，不执行DDL，不读取业务样本。连接必须与BD实际元库一致。位置盘点不区分大小写并显示实际名称/对象类型；就绪判断按GaussDB/PostgreSQL无引号标识符解析的小写名称精确匹配，且表必须为 `BASE TABLE`。
 
 - `PRESENT`：当前schema可见的小写精确匹配基础表；不证明列类型、约束、完整操作权限或DN状态已验证。
 - `CASE_MISMATCH`：只找到大小写不同的表名或列名，例如带引号创建的大写对象；不能当成应用无引号SQL可用的对象。

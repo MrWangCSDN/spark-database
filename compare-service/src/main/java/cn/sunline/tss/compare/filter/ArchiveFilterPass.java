@@ -18,7 +18,7 @@ final class ArchiveFilterPass {
     private final Set<String> knownFields;
     private final List<Compiled> rules;
     final Map<String,Long> fieldCounts = new TreeMap<>();
-    final long[] original = new long[5], remaining = new long[5];
+    final long[] original = new long[6], remaining = new long[6];
     long hitRows, excludedRows;
 
     ArchiveFilterPass(FilterStore store,String archiveId,String recordTable,String filterId,String context,List<FilterRule> snapshots) {
@@ -77,9 +77,10 @@ final class ArchiveFilterPass {
     }
 
     private void apply(Raw raw,List<Object[]> detail,List<Object[]> hits,Map<Pattern,Long> patterns) {
-        int type=switch(raw.type()) { case "2" -> 2; case "3" -> 3; case "4" -> 4; default -> throw FilterStore.corrupt(ROW_ERROR); };
-        var origin=values(raw.origin(),type!=2);
-        var destination=values(raw.destination(),type!=3);
+        int type=switch(raw.type()) { case "2" -> 2; case "3" -> 3; case "4" -> 4; case "5" -> 5; default -> throw FilterStore.corrupt(ROW_ERROR); };
+        if (type==5 && (raw.origin()==null)==(raw.destination()==null)) throw FilterStore.corrupt(ROW_ERROR);
+        var origin=values(raw.origin(),type==5 ? raw.origin()!=null : type!=2);
+        var destination=values(raw.destination(),type==5 ? raw.destination()!=null : type!=3);
         var row=new FilterExpression.Row(origin,destination,type);
         var originals=new TreeSet<>(store.strings(raw.fields(),false,ROW_ERROR));
         if ((type==4)==originals.isEmpty() || !knownFields.containsAll(originals)) throw FilterStore.corrupt(ROW_ERROR);

@@ -141,7 +141,7 @@ function RuleEditor({ loaded, reload, reloading }: { loaded?: DifferenceRule; re
             aria-describedby="rule-sql-help" placeholder="ABS(a.amount - b.amount) <= 0.1" onChange={event => patch({ conditionSql: event.target.value })} /></label>
           <div className="span-2 rule-sql-help" id="rule-sql-help">
             <p>填写返回布尔值的 SQL 表达式。<code>a.字段</code> 指原侧，<code>b.字段</code> 指目标侧。只有 TRUE 命中，NULL 导致的 UNKNOWN 会跳过。</p>
-            <p>可用 <code>origin_exists</code>、<code>destination_exists</code>、<code>difference_type</code>。差异类型 2 表示仅目标侧、3 表示仅原侧、4 表示字段差异。</p>
+            <p>可用 <code>origin_exists</code>、<code>destination_exists</code>、<code>difference_type</code>。差异类型 2 表示仅目标侧、3 表示仅原侧、4 表示字段差异，5 表示比对键重复。类型 5 的每行只包含当前一侧的值，可用整行规则过滤。</p>
             <p>例如 <code>ABS(a.amount - b.amount) &lt;= 0.1</code>。表达式可用 AND、OR、IS NULL 和 CAST，SELECT 查询及脚本会被拒绝。</p>
           </div>
         </div>

@@ -375,3 +375,56 @@ test('keeps the execution-time original counts after full details expire and clo
   expect(screen.queryByRole('tablist', { name: '差异分类' })).not.toBeInTheDocument()
   expect(requests).toEqual([])
 })
+
+test('按完整键显示两侧原始行数，并按字段分别列出已保存的值', async () => {
+  mock()
+  const group = { keyRef: 12, businessKey: '["A","01"]',
+    keys: [{ name: 'account', value: 'A' }, { name: 'currency', value: '01' }],
+    duplicateOriginCount: 2, duplicateDestinationCount: 3, originSamples: 1, destinationSamples: 2 }
+  const row = (sampleNo: number, originValue: string | null, destinationValue: string | null) => ({
+    sampleNo, detail: { fields: [{ name: 'amount', label: '金额', originValue, destinationValue }] }
+  })
+  server.use(
+    http.get('/api/results/1/20260920', () => HttpResponse.json({
+      ...daily, duplicateOriginCount: 2, duplicateDestinationCount: 3, duplicateSamples: 3, detailLimit: 3
+    })),
+    http.get('/api/results/1/20260920/duplicate-keys', ({ request }) => {
+      expect(new URL(request.url).searchParams.get('version')).toBe('v1')
+      return HttpResponse.json({ items: [group], page: 0, size: 20, total: 1 })
+    }),
+    http.get('/api/results/1/20260920/duplicate-keys/12', ({ request }) => {
+      expect(new URL(request.url).searchParams.get('version')).toBe('v1')
+      return HttpResponse.json({ group,
+        origin: { items: [row(12, '1.30', null)], size: 10, page: 0, total: 1 },
+        destination: { items: [row(13, null, '2.00'), row(14, null, null)], size: 10, page: 0, total: 2 } })
+    })
+  )
+  const user = userEvent.setup()
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
+  await user.click(await screen.findByRole('tab', { name: '比对键重复 5' }))
+  expect(await screen.findByText(/实际差异 5 条 · 已保存明细 3 条/)).toBeVisible()
+  const keyButton = await screen.findByRole('button', { name: 'account=A，currency=01' })
+  expect(within(keyButton.closest('tr')!).getAllByRole('cell').map(c => c.textContent)).toEqual(['2', '3', '5'])
+  const fields = await screen.findByRole('region', { name: '重复键字段样本' })
+  const amounts = within(fields).getByRole('row', { name: /金额/ })
+  const [left, right] = within(amounts).getAllByRole('cell')
+  expect(within(left).getAllByRole('listitem').map(item => item.textContent)).toEqual(['1.30'])
+  expect(within(right).getAllByRole('listitem').map(item => item.textContent)).toEqual(['2.00', 'NULL'])
+  expect(within(fields).queryByRole('button', { name: /DB 查询/ })).toBeNull()
+})
+
+test('样本上限为零时保留重复行准确计数，不读取明细', async () => {
+  mock()
+  let groupReads = 0
+  server.use(http.get('/api/results/1/20260920', () => HttpResponse.json({
+    ...daily, detailLimit: 0, duplicateOriginCount: 2, duplicateDestinationCount: 1, duplicateSamples: 0
+  })), http.get('/api/results/1/20260920/duplicate-keys', () => {
+    groupReads++
+    return HttpResponse.json({ items: [], page: 0, size: 20, total: 0 })
+  }))
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
+  await userEvent.click(await screen.findByRole('tab', { name: '比对键重复 3' }))
+  expect(await screen.findByText(/实际差异 3 条 · 已保存明细 0 条/)).toBeVisible()
+  expect(screen.getByText('没有已保存的重复键样本')).toBeVisible()
+  expect(groupReads).toBe(0)
+})

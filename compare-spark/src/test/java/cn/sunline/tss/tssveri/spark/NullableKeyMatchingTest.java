@@ -2,7 +2,6 @@ package cn.sunline.tss.tssveri.spark;
 
 import org.apache.spark.HashPartitioner;
 import org.apache.spark.SparkConf;
-import org.apache.spark.SparkException;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
@@ -27,7 +26,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class NullableKeyMatchingTest {
@@ -173,20 +171,27 @@ class NullableKeyMatchingTest {
         }
     }
 
-    @Test void stillRejectsOrdinaryDuplicateKeys() {
-        var fields = SparkHandlerTable.broadcastFields(spark, COMPOSITE_FIELDS);
-        try {
-            var rows = List.of(RowFactory.create("A", "1", "1", "same"), RowFactory.create("A", "1", "2", "same"));
-            var origin = SparkHandlerTable.RddToPair(SparkHandlerTable.FIELD_OLD_INDEX, spark.parallelize(rows, 2), fields);
-            var destination = SparkHandlerTable.RddToPair(SparkHandlerTable.FIELD_NEW_INDEX,
-                spark.parallelize(List.<Row>of(), 3), fields);
+    @Test void keepsBothSidesOfAmbiguousCompleteKeysAsPhysicalRows() throws Exception {
+        var repeated = RowFactory.create("A", "1", "1", "same");
+        var other = RowFactory.create("A", "1", "2", "other");
+        var result = compare(COMPOSITE_FIELDS, List.of(repeated, repeated), List.of(repeated, other, other));
 
-            var failure = assertThrows(SparkException.class,
-                () -> NullableKeyMatcher.groups(origin, destination, COMPOSITE_FIELDS).count());
-            assertTrue(failure.getMessage().contains("SQL结果出现重复核对主键"));
-        } finally {
-            fields.destroy();
+        assertTotals(result, 0, 0, 0, 0);
+        assertEquals(2, result.originCount());
+        assertEquals(3, result.destinationCount());
+        var samples = result.samples("5");
+        assertEquals(2, samples.size());
+        var sides = new HashSet<String>();
+        var json = new com.fasterxml.jackson.databind.ObjectMapper();
+        for (var sample : samples) {
+            var detail = json.readTree(sample.json());
+            sides.add(detail.path("duplicateSide").asText());
+            assertEquals(2, detail.path("duplicateOriginCount").asLong());
+            assertEquals(3, detail.path("duplicateDestinationCount").asLong());
+            assertEquals("[\"A\",\"1\"]", sample.key);
         }
+        assertEquals(Set.of("origin", "destination"), sides);
+        assertTrue(result.fieldCounts().isEmpty());
     }
 
     @Test void preservesRawMatchingAcrossTenThousandDistinctRowsWithOneNullableKey() {
@@ -195,6 +200,37 @@ class NullableKeyMatchingTest {
             RowFactory.create("skewed", null, "1", "new"));
 
         assertTotals(compare(COMPOSITE_FIELDS, origin, destination), 1, 9999, 1, 0);
+    }
+
+    @Test void aOneSidedKeyCannotCrowdBothSidesOfAnotherKeyOutOfTheSample() {
+        var leftOnly = RowFactory.create("A", "1", "1", "left");
+        var inBoth = RowFactory.create("B", "2", "2", "both");
+        var result = compare(COMPOSITE_FIELDS, List.of(leftOnly, leftOnly, inBoth), List.of(inBoth, inBoth));
+        var selected = result.samples("5");
+        assertEquals(2, selected.size());
+        assertEquals(Set.of("origin", "destination"), selected.stream().map(row -> row.duplicateSide).collect(java.util.stream.Collectors.toSet()));
+        assertTrue(selected.stream().allMatch(row -> "[\"B\",\"2\"]".equals(row.key)));
+    }
+
+    @Test void countsTheOriginSingletonWhenOnlyTheDestinationHasDuplicates() {
+        var inBoth = RowFactory.create("A", "1", "1", "both");
+        var destinationOnly = RowFactory.create("B", "2", "2", "destination");
+        var result = compare(COMPOSITE_FIELDS, List.of(inBoth), List.of(inBoth, inBoth, destinationOnly, destinationOnly));
+        assertTotals(result, 0, 0, 0, 0);
+        assertEquals(1, result.duplicateOrigin);
+        assertEquals(4, result.duplicateDestination);
+        assertEquals(1, result.originCount());
+        assertEquals(4, result.destinationCount());
+    }
+
+    @Test void preservesTenThousandDistinctMembersWithOneCompleteKey() {
+        var origin = IntStream.range(0, 10000)
+            .mapToObj(i -> RowFactory.create("skewed", "A", "1", "old-" + i)).toList();
+        var result = compare(COMPOSITE_FIELDS, origin, List.of(RowFactory.create("skewed", "A", "1", "old-0")));
+        assertTotals(result, 0, 0, 0, 0);
+        assertEquals(10000, result.duplicateOrigin);
+        assertEquals(1, result.duplicateDestination);
+        assertEquals(2, result.samples("5").size());
     }
 
     @Test void comparesOrdinaryRowsUsingTheLargerInputPartitionCount() {

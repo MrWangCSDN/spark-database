@@ -33,7 +33,7 @@ public class SavedFilters {
     }
     private record Persisted(String filterId,String runId,String created,String completed,String rules,String counts,
                              long originalOrigin,long originalDestination,long originalDifferent,
-                             long remainingOrigin,long remainingDestination,long remainingDifferent,long hits,long excluded) {}
+                             long remainingOrigin,long remainingDestination,long remainingDifferent,long hits,long excluded,long originalDuplicate,long remainingDuplicate) {}
     private static final Pattern REQUEST = Pattern.compile("[A-Za-z0-9_.:-]{1,64}");
     private final FilterStore store;
     private final DifferenceRules rules;
@@ -252,9 +252,9 @@ public class SavedFilters {
         pass.execute();
         store.jdbc.update("""
             UPDATE TSS_BCOMP_FILTER_RUN_NEW SET STATE='COMPLETE',COMPLETED_AT=?,ORIGINAL_ONLY_ORIGIN_COUNT=?,ORIGINAL_ONLY_DESTINATION_COUNT=?,ORIGINAL_DIFFERENT_COUNT=?,REMAINING_ONLY_ORIGIN_COUNT=?,
-            REMAINING_ONLY_DESTINATION_COUNT=?,REMAINING_DIFFERENT_COUNT=?,HIT_ROW_COUNT=?,EXCLUDED_ROW_COUNT=?,FIELD_COUNTS_JSON=?
+            REMAINING_ONLY_DESTINATION_COUNT=?,REMAINING_DIFFERENT_COUNT=?,ORIGINAL_DUPLICATE_COUNT=?,REMAINING_DUPLICATE_COUNT=?,HIT_ROW_COUNT=?,EXCLUDED_ROW_COUNT=?,FIELD_COUNTS_JSON=?
             WHERE FILTER_ID=?
-            """,store.now(),pass.original[3],pass.original[2],pass.original[4],pass.remaining[3],pass.remaining[2],pass.remaining[4],pass.hitRows,pass.excludedRows,store.encode(pass.fieldCounts),filterId);
+            """,store.now(),pass.original[3],pass.original[2],pass.original[4],pass.remaining[3],pass.remaining[2],pass.remaining[4],pass.original[5],pass.remaining[5],pass.hitRows,pass.excludedRows,store.encode(pass.fieldCounts),filterId);
         if(manual) store.jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET LAST_FILTER_ID=? WHERE RUN_ID=?",filterId,runId);
         return summary(filterId);
     }
@@ -301,7 +301,8 @@ public class SavedFilters {
         var rows=store.jdbc.query("""
             SELECT FILTER_ID,ARCHIVE_RUN_ID,CREATED_AT,COMPLETED_AT,RULES_JSON,FIELD_COUNTS_JSON,
             ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,
-            REMAINING_ONLY_ORIGIN_COUNT,REMAINING_ONLY_DESTINATION_COUNT,REMAINING_DIFFERENT_COUNT,HIT_ROW_COUNT,EXCLUDED_ROW_COUNT
+            REMAINING_ONLY_ORIGIN_COUNT,REMAINING_ONLY_DESTINATION_COUNT,REMAINING_DIFFERENT_COUNT,HIT_ROW_COUNT,EXCLUDED_ROW_COUNT,
+            ORIGINAL_DUPLICATE_COUNT,REMAINING_DUPLICATE_COUNT
             FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND STATE='COMPLETE'
             """,(rs,n)->persisted(rs),id);
         if (rows.isEmpty()) throw missing();
@@ -317,10 +318,10 @@ public class SavedFilters {
             rs->{ hits.put(rs.getString(1),rs.getLong(2)); },id);
         var ruleHits=frozen.stream().map(r->new FilterSummary.RuleHit(r.ruleId(),r.name(),hits.getOrDefault(r.ruleId(),0L))).toList();
         return new FilterSummary(p.filterId(),p.runId(),"COMPLETE",p.created(),p.completed(),p.originalOrigin(),p.originalDestination(),p.originalDifferent(),
-            p.remainingOrigin(),p.remainingDestination(),p.remainingDifferent(),p.hits(),p.excluded(),counts,frozen,ruleHits);
+            p.remainingOrigin(),p.remainingDestination(),p.remainingDifferent(),p.originalDuplicate(),p.remainingDuplicate(),p.hits(),p.excluded(),counts,frozen,ruleHits);
     }
     private static Persisted persisted(ResultSet rs) throws SQLException {
         return new Persisted(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),
-            rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getLong(10),rs.getLong(11),rs.getLong(12),rs.getLong(13),rs.getLong(14));
+            rs.getLong(7),rs.getLong(8),rs.getLong(9),rs.getLong(10),rs.getLong(11),rs.getLong(12),rs.getLong(13),rs.getLong(14),rs.getLong(15),rs.getLong(16));
     }
 }

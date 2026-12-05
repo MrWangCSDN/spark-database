@@ -25,7 +25,7 @@ export function ConfigurationImportPage() {
     },
     onSuccess: result => {
       setCacheReady(result.saved && result.cacheRefreshed)
-      if (result.saved) for (const prefix of ['configurations', 'configuration', configurationStorageKey, 'daily-results', 'daily-result', 'daily-field-patterns', 'daily-samples', 'differences', 'full-archives', 'full-archive', archiveStorageKey, 'archive-filters', 'archive-query-context', 'archive-patterns', 'archive-differences']) void client.invalidateQueries({ queryKey: [prefix] })
+      if (result.saved) for (const prefix of ['configurations', 'configuration', configurationStorageKey, 'daily-results', 'daily-result', 'daily-field-patterns', 'daily-samples', 'duplicate-keys', 'duplicate-members', 'differences', 'full-archives', 'full-archive', archiveStorageKey, 'archive-filters', 'archive-query-context', 'archive-patterns', 'archive-differences']) void client.invalidateQueries({ queryKey: [prefix] })
     },
     onError: (error: Error) => setValidation(error.message)
   })

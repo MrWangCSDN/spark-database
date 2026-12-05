@@ -40,7 +40,8 @@ public class DailyResultRepository {
         rs.getString("ORIGIN_DATABASE_NAME"),rs.getObject("DESTINATION_DATABASE_ID",Long.class),rs.getString("DESTINATION_DATABASE_NAME"),
         rs.getLong("ORIGIN_COUNT"),rs.getLong("DESTINATION_COUNT"),rs.getLong("MATCHED_COUNT"),rs.getLong("ONLY_ORIGIN_COUNT"),
         rs.getLong("ONLY_DESTINATION_COUNT"),rs.getLong("DIFFERENT_COUNT"),rs.getInt("DETAIL_LIMIT"),rs.getLong("ORIGIN_SAMPLES"),
-        rs.getLong("DESTINATION_SAMPLES"),rs.getLong("DIFFERENT_SAMPLES"),rs.getString("PUBLISHED_AT"),rs.getString("DETAILS_EXPIRED"),rs.getString("SOURCE_TABLE_NAME"),rs.getString("CONFIGURATION_DISPLAY_NAME"),rs.getString("CONFIGURATION_SCOPE"),rs.getInt("FULL_ARCHIVE_VERSION")==1,null);
+        rs.getLong("DESTINATION_SAMPLES"),rs.getLong("DIFFERENT_SAMPLES"),rs.getString("PUBLISHED_AT"),rs.getString("DETAILS_EXPIRED"),rs.getString("SOURCE_TABLE_NAME"),rs.getString("CONFIGURATION_DISPLAY_NAME"),rs.getString("CONFIGURATION_SCOPE"),
+        rs.getLong("DUPLICATE_ORIGIN_COUNT"),rs.getLong("DUPLICATE_DESTINATION_COUNT"),rs.getLong("DUPLICATE_SAMPLES"),rs.getInt("FULL_ARCHIVE_VERSION")==1,null);
     public DailyResultRepository(DataSource source,ObjectMapper json) {
         this(source, json, MetadataSqlDialect.forType(MetadataDbType.GAUSSDB));
     }
@@ -207,7 +208,10 @@ public class DailyResultRepository {
             var summary=effectiveSummary(row.summary());long index=summary.bcompIndex();
             var current=revisions.get(summary.runId());
             if(current!=null) {
-                results.add(new DailyResultExportSnapshot.TableResult(summary.withCurrent(current),current.summary().fieldCounts()));
+                var filter=current.summary();
+                var sides=filter.remainingDuplicateCount()==0 ? new DuplicateKeys.Sides(0,0)
+                    : archives.duplicateSides(summary.runId(),filter.filterId());
+                results.add(new DailyResultExportSnapshot.TableResult(summary.withCurrent(current),filter.fieldCounts(),sides.origin(),sides.destination()));
                 continue;
             }
             try {
@@ -288,7 +292,7 @@ public class DailyResultRepository {
                     (rs,n)->rs.getLong(1),index,date,version,patternId);
                 if(counts.isEmpty()) throw ApiException.notFound("PATTERN_NOT_FOUND","该字段组合不存在或结果已更新");
                 total=counts.get(0);
-            } else total=switch(type) { case "2" -> summary.destinationSamples();case "3" -> summary.originSamples();default -> summary.differentSamples(); };
+            } else total=switch(type) { case "2" -> summary.destinationSamples();case "3" -> summary.originSamples();case "5" -> summary.duplicateSamples();default -> summary.differentSamples(); };
             String sql="SELECT COMP_INDEX_STR,DETAIL_JSON,SAMPLE_NO FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND LINE_RESULT=?"
                 +(patternId==null?"":" AND PATTERN_ID=?")+" ORDER BY SAMPLE_NO";
             var pageSql=dialect.page(sql,Math.multiplyExact(page,size),size);
@@ -303,6 +307,40 @@ public class DailyResultRepository {
             return new Samples(summary,rows,page,size,total);
         });
     }
+    void writeDuplicates(DailyResultSummary summary,String filter,long expected,DuplicateKeyWorkbook workbook) {
+        exportTransaction.executeWithoutResult(tx->{
+            // A repeatable read ties the ordinary detail rows to this header without locking out the next publication.
+            var header=find(summary.bcompIndex(),summary.resultDate(),false);
+            requireVersion(header,summary.runId());requireUnexpired(header);
+            if(header.archivePublished() || archives.exists(header.runId())) {
+                archives.writeDuplicates(header,filter,expected,workbook);
+            } else {
+                long count=DuplicateKeys.daily(jdbc,dialect,json,header.bcompIndex(),header.resultDate()).writeMembers(header,workbook);
+                if(count!=expected)throw ApiException.conflict("RESULT_EXPORT_FAILED","重复样本条数与当前结果版本不一致");
+            }
+        });
+    }
+
+    DuplicateKeys.Groups duplicateGroups(long index,String date,String run,String requested,long page,int size) {
+        String filter=dailyFilter(index,date,run,requested);
+        return transaction.execute(tx->{
+            var summary=find(index,date,true);requireVersion(summary,run);
+            if(summary.archivePublished() || archives.exists(run))return archives.duplicateGroups(run,filter,"remaining",page,size);
+            if(samplesExpired(summary))return new DuplicateKeys.Groups(List.of(),page,size,0,null);
+            return DuplicateKeys.daily(jdbc,dialect,json,index,date).groups(page,size);
+        });
+    }
+
+    DuplicateKeys.Detail duplicateDetail(long index,String date,String run,String requested,long ref,long originPage,long destinationPage,int size) {
+        String filter=dailyFilter(index,date,run,requested);
+        return transaction.execute(tx->{
+            var summary=find(index,date,true);requireVersion(summary,run);
+            if(summary.archivePublished() || archives.exists(run))return archives.duplicateDetail(run,filter,"remaining",ref,originPage,destinationPage,size);
+            requireUnexpired(summary);
+            return DuplicateKeys.daily(jdbc,dialect,json,index,date).detail(ref,originPage,destinationPage,size);
+        });
+    }
+
     record QueryRun(DailyResultSummary summary,RecordQuerySnapshot context) {}
     record QueryData(RecordQuerySnapshot context,RecordQuerySnapshot.Sample sample,List<QueryTarget> targets) {}
     record QueryTarget(boolean origin,Long databaseId,String databaseName,Database database) {
@@ -404,7 +442,7 @@ public class DailyResultRepository {
                         ps.execute();return null;
                     });
                 maintenance.update("UPDATE TSS_BCOMP_FIELD_DIFF_NEW SET SAMPLE_COUNT=0 WHERE BCOMP_INDEX=? AND RESULT_DATE=?",candidate.getKey(),candidate.getValue());
-                maintenance.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAILS_EXPIRED='1',ORIGIN_SAMPLES=0,DESTINATION_SAMPLES=0,DIFFERENT_SAMPLES=0 WHERE BCOMP_INDEX=? AND RESULT_DATE=?",candidate.getKey(),candidate.getValue());
+                maintenance.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAILS_EXPIRED='1',ORIGIN_SAMPLES=0,DESTINATION_SAMPLES=0,DIFFERENT_SAMPLES=0,DUPLICATE_SAMPLES=0 WHERE BCOMP_INDEX=? AND RESULT_DATE=?",candidate.getKey(),candidate.getValue());
                 return true;
             });
             if(Boolean.TRUE.equals(changed)) expired++;

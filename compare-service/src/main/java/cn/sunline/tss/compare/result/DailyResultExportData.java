@@ -19,10 +19,19 @@ public record DailyResultExportData(List<DatabaseSection> sections,List<Version>
     }
 
     public record DomainRow(String domain,long originCount,long destinationCount,long onlyOriginCount,
-                            long onlyDestinationCount,long differentCount) {}
+                            long onlyDestinationCount,long differentCount,long duplicateOriginCount,long duplicateDestinationCount) {
+        public DomainRow(String domain,long originCount,long destinationCount,long onlyOriginCount,long onlyDestinationCount,long differentCount) {
+            this(domain,originCount,destinationCount,onlyOriginCount,onlyDestinationCount,differentCount,0,0);
+        }
+    }
 
     public record TableRow(long bcompIndex,String domain,String tableName,String reviser,long originCount,long destinationCount,
-                           long onlyOriginCount,long onlyDestinationCount,long differentCount,String sourceTableName,String configurationName,String configurationScope) {
+                           long onlyOriginCount,long onlyDestinationCount,long differentCount,String sourceTableName,String configurationName,String configurationScope,
+                           long duplicateOriginCount,long duplicateDestinationCount) {
+        public TableRow(long bcompIndex,String domain,String tableName,String reviser,long originCount,long destinationCount,long onlyOriginCount,long onlyDestinationCount,long differentCount,
+                        String sourceTableName,String configurationName,String configurationScope) {
+            this(bcompIndex,domain,tableName,reviser,originCount,destinationCount,onlyOriginCount,onlyDestinationCount,differentCount,sourceTableName,configurationName,configurationScope,0,0);
+        }
         public TableRow(long bcompIndex,String domain,String tableName,String reviser,long originCount,long destinationCount,long onlyOriginCount,long onlyDestinationCount,long differentCount) {
             this(bcompIndex,domain,tableName,reviser,originCount,destinationCount,onlyOriginCount,onlyDestinationCount,differentCount,null,null,null);
         }

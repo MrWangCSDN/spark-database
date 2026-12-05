@@ -2,13 +2,14 @@ import { useState } from 'react'
 import { Link, useParams, useSearchParams } from 'react-router-dom'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { api, download, query, RequestError } from '../api/client'
-import type { DailyResult, DailySamples, FieldPattern, FilterSummary, PageResult, RecordQueryRequest, RecordQueryResult, SampleDifferenceType, SampleQueryContext } from '../api/types'
+import type { DailyResult, DailySamples, FieldPattern, FilterSummary, PageResult, RecordQueryRequest, RecordQueryResult, DifferenceCategory, SampleQueryContext } from '../api/types'
 import { ContentState } from '../components/ContentState'
 import { FullStorageStatus } from '../components/FullStorageStatus'
 import { Pagination } from '../components/Pagination'
 import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
 import { databaseLabels, type DatabaseLabels } from '../database/labels'
 import { ApplyDifferenceRulesDialog } from './ApplyDifferenceRulesDialog'
+import { DuplicateKeyDetails } from './DuplicateKeyDetails'
 import { DailySampleGrid } from './DailySampleGrid'
 import { RecordQueryDialog } from './RecordQueryDialog'
 import { formatTime } from './TasksPage'
@@ -23,10 +24,12 @@ function errorCode(error: unknown) {
 }
 
 function archiveCategories(item: DailyResult, names: DatabaseLabels, filter?: FilterSummary) {
+  const duplicate = (item.duplicateOriginCount ?? 0) + (item.duplicateDestinationCount ?? 0)
   return [
     { type: '3', label: `仅 ${names.origin} 存在`, original: filter?.originalOnlyOriginCount ?? item.onlyOriginCount, remaining: filter?.remainingOnlyOriginCount ?? item.onlyOriginCount },
     { type: '2', label: `仅 ${names.destination} 存在`, original: filter?.originalOnlyDestinationCount ?? item.onlyDestinationCount, remaining: filter?.remainingOnlyDestinationCount ?? item.onlyDestinationCount },
-    { type: '4', label: '主键相同、字段不同', original: filter?.originalDifferentCount ?? item.differentCount, remaining: filter?.remainingDifferentCount ?? item.differentCount }
+    { type: '4', label: '主键相同、字段不同', original: filter?.originalDifferentCount ?? item.differentCount, remaining: filter?.remainingDifferentCount ?? item.differentCount },
+    { type: '5', label: '比对键重复', original: filter?.originalDuplicateCount ?? duplicate, remaining: filter?.remainingDuplicateCount ?? duplicate }
   ] as const
 }
 
@@ -84,9 +87,10 @@ function FullArchiveRun({ runId }: { runId: string }) {
   const legacyOriginal = mode === 'original' && projection?.state !== 'FAILED' &&
     (archive.data?.current?.state === 'UNSUPPORTED' || original.data?.state === 'UNSUPPORTED')
   const hasProjection = !!filter || legacyOriginal
+  const [includeDuplicateSamples, setIncludeDuplicateSamples] = useState(false)
   const exportStats = useMutation({
     mutationFn: ({ filterId, original }: { filterId?: string; original?: string }) =>
-      download(query(`${base}/filter-export`, { filterId, original }), `差异统计-${filterId ?? runId}.xlsx`)
+      download(query(`${base}/filter-export`, { filterId, original, includeDuplicateSamples: includeDuplicateSamples ? 'true' : undefined }), `差异统计-${filterId ?? runId}.xlsx`)
   })
   const selectVersion = (next: string) => {
     const nextParams = new URLSearchParams(params)
@@ -140,6 +144,9 @@ function FullArchiveRun({ runId }: { runId: string }) {
           {explicit && !listed.some(item => item.filterId === mode) && <option value={mode}>指定版本 · {mode.slice(-8)}</option>}
           {listed.map(item => <option value={item.filterId} key={item.filterId}>手动 · {formatTime(item.completedAt)} · {item.filterId.slice(-8)}</option>)}
         </select></label>
+        {hasProjection && !version.isError && <label className="archive-check-option"><input type="checkbox" className="table-checkbox"
+          checked={includeDuplicateSamples} disabled={readingProjection || exportStats.isPending}
+          onChange={event => setIncludeDuplicateSamples(event.target.checked)} />附带重复键样本</label>}
         {hasProjection && !version.isError && <button className="button ghost" disabled={readingProjection || exportStats.isPending}
           onClick={() => exportStats.mutate(filter ? { filterId: filter.filterId } : { original: 'true' })}>{mode === 'original' ? '导出原始统计' : '导出过滤统计'}</button>}
       </div>
@@ -213,7 +220,7 @@ function FilterStatistics({ item, names, filter, isOriginal }: { item: DailyResu
 function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing, refreshArchive }: {
   base: string; item: DailyResult; names: DatabaseLabels; filter?: FilterSummary; isOriginal: boolean; refreshing: boolean; refreshArchive: () => void
 }) {
-  const [type, setType] = useState<SampleDifferenceType>('4')
+  const [type, setType] = useState<DifferenceCategory>('4')
   const [view, setView] = useState<'remaining' | 'excluded'>('remaining')
   const [patternId, setPatternId] = useState<string>()
   const [page, setPage] = useState(0)
@@ -232,7 +239,7 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
   const samples = useQuery({
     queryKey: ['archive-differences', item.runId, access, type, patternId, page],
     queryFn: ({ signal }) => api<DailySamples>(query(`${base}/differences`, { ...access, type, patternId, page, size: 100 }), { signal }),
-    retry: false
+    enabled: type !== '5', retry: false
   })
   const record = useMutation({
     mutationFn: (selected: RecordQueryRequest) => api<RecordQueryResult>(`${base}/record-query`, {
@@ -288,15 +295,18 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
           {collapsedPattern && <div className="pattern-switch collapsed-pattern-summary" role="note">其余 {count(collapsedPattern.collapsedPatternCount)} 种组合，共 {count(collapsedPattern.differentCount)} 行。可在全部字段差异中查看。</div>}
         </div>}
       </>}
-      {samples.isLoading && <ContentState state="loading" title="正在读取差异明细" />}
-      {samples.isError && <ContentState state="error" title="差异明细读取失败" description={samples.error.message}
+      {type === '5' && rowCount(categories[3]) === 0 && <ContentState state="empty" title={view === 'excluded' ? '该分类没有被排除的行' : '该分类没有差异'} />}
+      {type === '5' && rowCount(categories[3]) > 0 && <DuplicateKeyDetails key={JSON.stringify([item.runId, access.filterId, access.view])} base={base} names={names}
+        filterId={access.filterId} view={access.view} />}
+      {type !== '5' && samples.isLoading && <ContentState state="loading" title="正在读取差异明细" />}
+      {type !== '5' && samples.isError && <ContentState state="error" title="差异明细读取失败" description={samples.error.message}
         action={<button className="button ghost small" onClick={refreshDifferences}>刷新存档</button>} />}
-      {samples.isSuccess && !samples.isError && (samples.data.items.length
+      {type !== '5' && samples.isSuccess && !samples.isError && (samples.data.items.length
         ? <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields}
           queryDisabledReason={contextReason || (samples.data.summary.runId !== item.runId ? '明细版本与归档不一致' : undefined)}
           onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false, filterId: filter?.filterId })} />
         : <ContentState state="empty" title={view === 'excluded' ? '该分类没有被排除的行' : '该分类没有差异'} />)}
-      {samples.data && !samples.isError && <Pagination page={page} size={samples.data.size} total={samples.data.total} onChange={setPage} />}
+      {type !== '5' && samples.data && !samples.isError && <Pagination page={page} size={samples.data.size} total={samples.data.total} onChange={setPage} />}
     </section>
     {request && !refreshing && <RecordQueryDialog request={request} names={names} archive isPending={record.isPending} data={blocked ? undefined : record.data}
       error={record.error?.message} blocked={blocked} onClose={closeRecord} onModeChange={allFields => runRecord({ ...request, allFields })}

@@ -56,7 +56,7 @@ class ComparisonSummaryTest {
         assertEquals(1,result.different);assertEquals(1,result.samples("4").get(0).fields.size());
         assertEquals("name",result.samples("4").get(0).fields.get(0).name);
     }
-    @Test void duplicatePrimaryKeyFailsInsteadOfInventingMissingRecords() {
+    @Test void rejectsMalformedRoutingThatSendsTwoUnclassifiedMembersIntoOneGroup() {
         var groups=List.of(group("key",List.of(new String[]{"a"},new String[]{"b"}),Collections.singletonList(new String[]{"c"})));
         assertThrows(IllegalArgumentException.class,()->SparkHandlerTable.comparePartition(groups.iterator(),List.of(field("name","1",null)),Map.of(),new HashMap<>(),1000));
     }

@@ -1,7 +1,6 @@
 package cn.sunline.tss.tssveri.spark;
 
 import org.apache.spark.SparkConf;
-import org.apache.spark.SparkException;
 import org.apache.spark.api.java.JavaSparkContext;
 import org.apache.spark.sql.Row;
 import org.apache.spark.sql.RowFactory;
@@ -192,13 +191,21 @@ class NullableUniqueKeyTest {
         }
     }
 
-    @Test void ordinaryDuplicateKeysStillFailAfterDistributedReduction() {
+    @Test void countsOneSidedDuplicatesAfterNumericKeyNormalization() {
         try(var spark=new JavaSparkContext(configuration("ordinary-key-duplicates"))) {
             var fields=List.of(field("key","2",1,1,"1",null),field("value","1",2,2,"0",null));
             var broadcast=spark.broadcast(fields);
             var rows=List.of(RowFactory.create("1.00","a"),RowFactory.create("1","b"));
             var pairs=SparkHandlerTable.RddToPair(SparkHandlerTable.FIELD_OLD_INDEX,spark.parallelize(rows,2),broadcast);
-            assertThrows(SparkException.class,pairs::collect);
+            var empty=SparkHandlerTable.RddToPair(SparkHandlerTable.FIELD_NEW_INDEX,spark.parallelize(List.<Row>of(),2),broadcast);
+            var groups=NullableKeyMatcher.groups(pairs,empty,fields);
+            var result=groups.mapPartitions(values->List.of(SparkHandlerTable.comparePartition(
+                values,fields,Map.of(),new HashMap<>(),2)).iterator()).treeReduce(ResultAggregate::merge);
+            assertEquals(2,result.duplicateOrigin);
+            assertEquals(0,result.duplicateDestination);
+            assertEquals(0,result.onlyOrigin);
+            assertEquals(2,result.samples("5").size());
+            assertTrue(result.samples("5").stream().allMatch(sample -> "[\"1\"]".equals(sample.key)));
             broadcast.destroy();
         }
     }

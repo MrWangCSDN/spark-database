@@ -15,6 +15,7 @@ import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.List;
 import java.util.UUID;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -67,6 +68,81 @@ class NullableKeyPublicationTest {
                 assertFalse(archive.next());
             }
             assertDetails(sql, limit == -1, originSaved, destinationSaved, differentSaved);
+        }
+    }
+
+    @ParameterizedTest(name = "duplicate samples {0}")
+    @CsvSource({"0,0", "2,2", "-1,7"})
+    void publishesCompleteKeyJoinFanoutWithoutLosingPhysicalRows(int limit,int saved) throws Exception {
+        String url="jdbc:h2:mem:complete_key_"+UUID.randomUUID();
+        try(var connection=DriverManager.getConnection(url,"sa","");var sql=connection.createStatement()) {
+            setup(connection,sql,limit);
+            sql.execute("DELETE FROM NULLABLE_ORIGIN");
+            sql.execute("DELETE FROM NULLABLE_DESTINATION");
+            sql.execute("INSERT INTO NULLABLE_ORIGIN(TENANT_ID,ITEM_ID,AMOUNT) VALUES('A','I','10'),('B','I','20')");
+            sql.execute("INSERT INTO NULLABLE_DESTINATION(TENANT_ID,ITEM_ID,AMOUNT) VALUES('A','I','10')");
+            String origin="""
+                (SELECT d.TENANT_ID,d.ITEM_ID,CASE WHEN n=1 THEN d.AMOUNT ELSE '11' END AS AMOUNT,
+                    d.BOOK_DATE,d.STATUS_CODE,d.NULLABLE_CODE,d.LABEL_TEXT,d.IGNORED_NOTE,d.WAIVED_VALUE
+                 FROM NULLABLE_ORIGIN d CROSS JOIN (VALUES(1),(2)) copies(n)) origin_rows
+                """.strip();
+            String destination="(SELECT d.* FROM NULLABLE_DESTINATION d CROSS JOIN (VALUES(1),(2),(3)) copies(n)) dest_rows";
+            runComparison(url,origin,destination);
+            String[] headers=limit==-1 ? new String[]{"TSS_BCOMP_RESULT_NEW","TSS_BCOMP_FULL_ARCHIVE_NEW"}
+                : new String[]{"TSS_BCOMP_RESULT_NEW"};
+            for(String table:headers) try(var header=sql.executeQuery("SELECT * FROM "+table)) {
+                assertTrue(header.next());
+                assertEquals(4,header.getLong("ORIGIN_COUNT"));
+                assertEquals(3,header.getLong("DESTINATION_COUNT"));
+                assertEquals(4,header.getLong("DUPLICATE_ORIGIN_COUNT"));
+                assertEquals(3,header.getLong("DUPLICATE_DESTINATION_COUNT"));
+                assertEquals(saved,header.getLong("DUPLICATE_SAMPLES"));
+                for(String column:List.of("MATCHED_COUNT","ONLY_ORIGIN_COUNT","ONLY_DESTINATION_COUNT","DIFFERENT_COUNT","FIELD_COUNTS_SIZE"))
+                    assertEquals(0,header.getLong(column),column);
+                assertFalse(header.next());
+            }
+            try(var task=sql.executeQuery("SELECT TASK_STATE,TASK_RESULT,FILE1_FCOUNT,FILE2_FCOUNT FROM TSS_BCOMP_TASK_NEW")) {
+                assertTrue(task.next());
+                assertEquals("3",task.getString(1));
+                assertEquals("1",task.getString(2));
+                assertEquals(0,task.getLong(3));
+                assertEquals(0,task.getLong(4));
+            }
+            var seen=new HashMap<String,Integer>();
+            String table=limit==-1?"TSS_BCOMP_FD_1":"TSS_BCOMP_DTL_NEW";
+            try(var details=sql.executeQuery("SELECT * FROM "+table)) {
+                while(details.next()) {
+                    assertEquals("5",details.getString("LINE_RESULT"));
+                    var sample=JSON.readTree(details.getString("DETAIL_JSON"));
+                    var side=sample.path("duplicateSide").asText();
+                    boolean left="origin".equals(side);
+                    assertTrue(left || "destination".equals(side));
+                    assertEquals(left?"DUP_ORIGIN":"DUP_DESTINATION",details.getString("PATTERN_ID"));
+                    var key=sample.path("keys").get(0).path("value").asText();
+                    assertEquals("[\""+key+"\",\"I\"]",details.getString("COMP_INDEX_STR"));
+                    assertEquals(2,sample.path("duplicateOriginCount").asLong());
+                    assertEquals("A".equals(key)?3:0,sample.path("duplicateDestinationCount").asLong());
+                    var fields=sample.path("fields");
+                    assertEquals(9,fields.size());
+                    for(var field:fields) assertTrue(field.path(left?"destinationValue":"originValue").isNull());
+                    String amount=fields.get(2).path(left?"originValue":"destinationValue").asText();
+                    seen.merge(key+" "+side+" "+amount,1,Integer::sum);
+                    if(limit==-1) {
+                        assertEquals("[]",details.getString("FIELDS_JSON"));
+                        assertNull(details.getString(left?"DESTINATION_ROW_JSON":"ORIGIN_ROW_JSON"));
+                        var raw=JSON.readTree(details.getString(left?"ORIGIN_ROW_JSON":"DESTINATION_ROW_JSON"));
+                        assertEquals(9,raw.size());
+                        assertEquals(amount,raw.get(2).asText());
+                    }
+                }
+            }
+            assertEquals(saved,seen.values().stream().mapToInt(Integer::intValue).sum());
+            if(limit==-1) assertEquals(Map.of("A origin 10",1,"A origin 11",1,"A destination 10",3,
+                "B origin 20",1,"B origin 11",1),seen);
+            if(limit==2) {
+                assertEquals(1,seen.get("A destination 10"));
+                assertTrue(seen.containsKey("A origin 10") || seen.containsKey("A origin 11"));
+            }
         }
     }
 
@@ -131,6 +207,13 @@ class NullableKeyPublicationTest {
     }
 
     private static void runComparison(String url) throws Exception {
+        runComparison(url,"NULLABLE_ORIGIN","""
+            (SELECT ITEM_ID,TENANT_ID,AMOUNT,BOOK_DATE,STATUS_CODE,NULLABLE_CODE,LABEL_TEXT,IGNORED_NOTE,WAIVED_VALUE
+             FROM NULLABLE_DESTINATION) destination_projection
+            """.strip());
+    }
+
+    private static void runComparison(String url,String origin,String destination) throws Exception {
         var properties = Map.of(
             "spark.master", "local[2]", "spark.ui.enabled", "false",
             "spark.driver.host", "127.0.0.1", "spark.driver.bindAddress", "127.0.0.1",
@@ -141,11 +224,8 @@ class NullableKeyPublicationTest {
         try {
             SparkHandlerTable.main(new String[]{
                 "nullable-publication", url, "sa", "", "org.h2.Driver", "2", "1", "20261117", "1", "A",
-                url, "sa", "", "org.h2.Driver", "NULLABLE_ORIGIN",
-                url, "sa", "", "org.h2.Driver", """
-                    (SELECT ITEM_ID,TENANT_ID,AMOUNT,BOOK_DATE,STATUS_CODE,NULLABLE_CODE,LABEL_TEXT,IGNORED_NOTE,WAIVED_VALUE
-                     FROM NULLABLE_DESTINATION) destination_projection
-                    """.strip(), "20261117"
+                url, "sa", "", "org.h2.Driver", origin,
+                url, "sa", "", "org.h2.Driver", destination, "20261117"
             });
         } finally {
             SparkSession.clearActiveSession();

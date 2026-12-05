@@ -157,12 +157,12 @@ class DailyResultApiTest {
             var summary=workbook.getSheet("领域汇总");
             var tables=workbook.getSheet("表明细");
             var fields=workbook.getSheet("表字段明细");
-            assertThat(summary.getRow(0).getLastCellNum()).isEqualTo((short)6);
+            assertThat(summary.getRow(0).getLastCellNum()).isEqualTo((short)9);
             assertThat(tables.getRow(0).getCell(1).getStringCellValue()).isEqualTo("表");
             assertThat(tables.getRow(0).getCell(2).getStringCellValue()).isEqualTo("负责人");
             assertThat(tables.getRow(1).getCell(2).getStringCellValue()).isEqualTo("王山河(c-wangsh8)");
             assertThat(tables.getRow(1).getCell(3).getNumericCellValue()).isEqualTo(1000005d);
-            assertThat(tables.getTables().get(0).getCTTable().getAutoFilter().getRef()).isEqualTo("A1:K2");
+            assertThat(tables.getTables().get(0).getCTTable().getAutoFilter().getRef()).isEqualTo("A1:N2");
             assertThat(fields.getRow(0).getCell(2).getStringCellValue()).isEqualTo("负责人");
             assertThat(fields.getRow(1).getCell(2).getStringCellValue()).isEqualTo("王山河(c-wangsh8)");
             assertThat(fields.getRow(1).getCell(3).getStringCellValue()).isEqualTo("A");

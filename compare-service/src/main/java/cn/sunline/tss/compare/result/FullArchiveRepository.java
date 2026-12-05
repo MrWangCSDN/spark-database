@@ -154,6 +154,26 @@ public class FullArchiveRepository {
             return new DailyResultRepository.Samples(header,rows,page,size,total);
         });
     }
+    private DuplicateKeys duplicateKeys(String run,String filter,String view) {
+        var archive=find(run);requireFilter(run,filter);
+        return DuplicateKeys.archive(jdbc,dialect,json,archive.recordTable(),run,filter,view);
+    }
+    DuplicateKeys.Groups duplicateGroups(String run,String filter,String view,long page,int size) {
+        return transaction.execute(tx->duplicateKeys(run,filter,view).groups(page,size));
+    }
+    DuplicateKeys.Detail duplicateDetail(String run,String filter,String view,long ref,long originPage,long destinationPage,int size) {
+        return transaction.execute(tx->duplicateKeys(run,filter,view).detail(ref,originPage,destinationPage,size));
+    }
+    void writeDuplicates(DailyResultSummary summary,String filter,long expected,DuplicateKeyWorkbook workbook) {
+        transaction.executeWithoutResult(tx->{
+            long count=duplicateKeys(summary.runId(),filter,"remaining").writeMembers(summary,workbook);
+            if(count!=expected)throw ApiException.conflict("RESULT_EXPORT_FAILED","重复样本条数与当前存档版本不一致");
+        });
+    }
+    DuplicateKeys.Sides duplicateSides(String run,String filter) {
+        return duplicateKeys(run,filter,"remaining").sides();
+    }
+
     private JsonNode project(JsonNode original,List<String> remaining) {
         if(!(original instanceof ObjectNode))throw corrupt();
         ObjectNode detail=original.deepCopy();
@@ -252,7 +272,7 @@ public class FullArchiveRepository {
                 var data=jdbc.queryForMap("SELECT * FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",filterId);
                 var node=json.createObjectNode();
                 node.put("revision",String.valueOf(data.get("REQUEST_ID")).startsWith("!")?String.valueOf(data.get("REQUEST_HASH")):filterId);
-                for(String key:List.of("ORIGINAL_ONLY_ORIGIN_COUNT","ORIGINAL_ONLY_DESTINATION_COUNT","ORIGINAL_DIFFERENT_COUNT","REMAINING_ONLY_ORIGIN_COUNT","REMAINING_ONLY_DESTINATION_COUNT","REMAINING_DIFFERENT_COUNT","HIT_ROW_COUNT","EXCLUDED_ROW_COUNT"))node.put(key,((Number)data.get(key)).longValue());
+                for(String key:List.of("ORIGINAL_ONLY_ORIGIN_COUNT","ORIGINAL_ONLY_DESTINATION_COUNT","ORIGINAL_DIFFERENT_COUNT","ORIGINAL_DUPLICATE_COUNT","REMAINING_DUPLICATE_COUNT","REMAINING_ONLY_ORIGIN_COUNT","REMAINING_ONLY_DESTINATION_COUNT","REMAINING_DIFFERENT_COUNT","HIT_ROW_COUNT","EXCLUDED_ROW_COUNT"))node.put(key,((Number)data.get(key)).longValue());
                 var fieldCounts=read(jdbc.queryForObject("SELECT FIELD_COUNTS_JSON FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",String.class,filterId));
                 fieldCounts.fields().forEachRemaining(e->{if(!e.getValue().canConvertToLong())throw corrupt();counts.put(e.getKey(),e.getValue().longValue());});
                 var rules=read(jdbc.queryForObject("SELECT RULES_JSON FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",String.class,filterId));

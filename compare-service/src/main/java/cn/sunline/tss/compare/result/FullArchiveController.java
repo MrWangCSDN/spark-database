@@ -31,11 +31,27 @@ public class FullArchiveController {
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,@RequestParam(required=false)String patternId,
         @RequestParam(defaultValue="0")long page,@RequestParam(defaultValue="20")int size) {
         id(runId);page(page,size);view(view);if(filterId!=null)id(filterId);
-        if(!Set.of("2","3","4").contains(type))throw invalid();
+        if(!Set.of("2","3","4","5").contains(type))throw invalid();
         if(patternId!=null&&(!"4".equals(type)||!patternId.matches("[a-f0-9]{64}")))throw invalid();
         if(filterId==null&&!"remaining".equals(view))throw invalid();
         return repository.samples(runId,type,repository.effectiveFilter(runId,filterId,false),view,patternId,page,size);
     }
+    @GetMapping("/{runId}/duplicate-keys") DuplicateKeys.Groups duplicateGroups(@PathVariable String runId,
+        @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,
+        @RequestParam(defaultValue="0")long page,@RequestParam(defaultValue="20")int size) {
+        page(page,size);return repository.duplicateGroups(runId,duplicateFilter(runId,filterId,view),view,page,size);
+    }
+    @GetMapping("/{runId}/duplicate-keys/{keyRef}") DuplicateKeys.Detail duplicateDetail(@PathVariable String runId,
+        @PathVariable long keyRef,@RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,
+        @RequestParam(defaultValue="0")long originPage,@RequestParam(defaultValue="0")long destinationPage,@RequestParam(defaultValue="20")int size) {
+        page(originPage,size);page(destinationPage,size);
+        return repository.duplicateDetail(runId,duplicateFilter(runId,filterId,view),view,keyRef,originPage,destinationPage,size);
+    }
+    private String duplicateFilter(String runId,String filterId,String view) {
+        id(runId);view(view);if(filterId!=null)id(filterId);else if(!"remaining".equals(view))throw invalid();
+        return repository.effectiveFilter(runId,filterId,false);
+    }
+
     @GetMapping("/{runId}/field-patterns") List<DailyResultRepository.FieldPatternResult> patterns(@PathVariable String runId,
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view) {
         id(runId);if(filterId!=null)id(filterId);view(view);return repository.patterns(runId,repository.effectiveFilter(runId,filterId,false),view);
@@ -47,10 +63,14 @@ public class FullArchiveController {
     RecordQueryResponse query(@PathVariable String runId,HttpServletRequest request) {
         var input=parser.readRequest(request);identity(runId,input.version());return queries.archiveQuery(runId,input);
     }
-    @GetMapping("/{runId}/filter-export") ResponseEntity<byte[]> export(@PathVariable String runId,@RequestParam(required=false)String filterId,@RequestParam(defaultValue="false")boolean original) {
+    @GetMapping("/{runId}/filter-export") ResponseEntity<org.springframework.core.io.Resource> export(@PathVariable String runId,@RequestParam(required=false)String filterId,
+        @RequestParam(defaultValue="false")boolean original,@RequestParam(defaultValue="false")boolean includeDuplicateSamples) {
         id(runId);if(filterId!=null)id(filterId);
         var snapshot=repository.export(runId,repository.effectiveFilter(runId,filterId,original));
-        var body=new FullArchiveWorkbookWriter().write(snapshot);
+        var template=new FullArchiveWorkbookWriter().write(snapshot);
+        long expected=snapshot.filter()==null?snapshot.summary().duplicateSamples():snapshot.filter().path("REMAINING_DUPLICATE_COUNT").asLong();
+        org.springframework.core.io.Resource body=!includeDuplicateSamples || expected==0 ? new org.springframework.core.io.ByteArrayResource(template)
+            : DuplicateKeyWorkbook.append(template,book->repository.writeDuplicates(snapshot.summary(),snapshot.filterId(),expected,book));
         String fileName="full-archive-"+filePart(snapshot.summary().runId())+"-"+filePart(snapshot.versionLabel())+".xlsx";
         return ResponseEntity.ok().contentType(MediaType.parseMediaType("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"))
             .header(HttpHeaders.CONTENT_DISPOSITION,"attachment; filename=\""+fileName+"\"").body(body);

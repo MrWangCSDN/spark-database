@@ -86,6 +86,12 @@ class DailyFieldStatisticsTest {
                 try(var rows=statement.executeQuery("SELECT RUN_ID FROM TSS_BCOMP_FULL_ARCHIVE_NEW")) {
                     assertFalse(rows.next());
                 }
+                // This test exercises the historical field-count migration. Supply the later header
+                // columns needed by today's writer; the vendor catalog/DDL scripts do not run on H2.
+                for(String table:List.of("TSS_BCOMP_RESULT_NEW","TSS_BCOMP_FULL_ARCHIVE_NEW")) {
+                    for(String column:List.of("DUPLICATE_ORIGIN_COUNT","DUPLICATE_DESTINATION_COUNT","DUPLICATE_SAMPLES"))
+                        statement.execute("ALTER TABLE "+table+" ADD COLUMN "+column+" BIGINT DEFAULT 0 NOT NULL");
+                }
                 insertTask(statement,"new");
                 String[] args=new String[21];args[6]="1";args[7]="20261118";args[8]="new";args[9]="A";args[20]="20261118";
                 var result=new ResultAggregate(0);
