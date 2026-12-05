@@ -157,6 +157,16 @@ td strong { display: block; }.row-link { color: var(--accent); font-weight: 750;
 .sql-bound-value { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 .record-query-dialog { width: min(1320px, calc(100% - 36px)); max-width: none; max-height: min(88dvh, 900px); padding: 0; overflow: auto; border: 1px solid var(--line-strong); border-radius: var(--radius-lg); background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+.record-query-results-dialog[open] {
+  --query-inset: clamp(8px, 1.25vw, 20px);
+  width: calc(100% - 2 * var(--query-inset));
+  height: calc(100vh - 2 * var(--query-inset));
+  height: calc(100dvh - 2 * var(--query-inset));
+  max-height: none;
+  display: grid;
+  grid-template-rows: auto auto minmax(0, 1fr);
+  overflow: hidden;
+}
 .record-query-dialog::backdrop { background: rgb(12 19 34 / 50%); }
 html:has(.record-query-dialog[open]) { overflow: hidden; }
 .record-query-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 18px 20px 12px; }
@@ -169,16 +179,18 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
 .record-query-toolbar span, .record-query-toolbar time { font-size: 12px; color: var(--muted); }
 .record-query-toolbar time { margin-inline-start: auto; }
 .record-query-body { padding: 12px 20px 20px; }
-.record-query-sides { display: grid; gap: 12px; align-items: start; }
+.record-query-results-dialog .record-query-body { min-height: 0; overflow: auto; }
+.record-query-sides { display: grid; height: 100%; grid-template-rows: minmax(0, 1fr); gap: 12px; }
 .record-query-sides.dual { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.record-query-side { min-width: 0; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); overflow: hidden; }
+.record-query-side { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); overflow: auto; }
+.record-query-side > :not(.record-query-grid) { flex: none; }
 .record-side-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 12px; padding: 8px 10px; background: var(--surface-2); }
 .record-query-side .record-side-header h3 { display: flex; align-items: baseline; gap: 8px; margin: 0; font-size: 14px; overflow-wrap: anywhere; }
 .record-side-header h3 small { flex-shrink: 0; margin: 0; font-size: 11px; }
 .record-side-header > span { color: var(--muted); font-size: 11px; }
 .record-query-side > .sql-readonly { border: 0; border-radius: 0; }
 .record-query-side > .content-state { margin: 6px 10px; }
-.record-query-grid { max-height: min(43dvh, 480px); overflow: auto; }
+.record-query-grid { min-height: 4rem; overflow: auto; }
 .record-query-grid table { width: max-content; min-width: 100%; border-collapse: separate; border-spacing: 0; }
 .record-query-grid th, .record-query-grid td { padding: 6px 10px; border-right: 1px solid var(--line); }
 .record-query-grid th { white-space: nowrap; text-transform: none; }
@@ -188,6 +200,9 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
 .record-query-grid tbody th { top: auto; }
 .record-query-grid tr:nth-child(even) td { background: var(--surface-2); }
 .record-query-value { min-width: 94px; max-width: 330px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.record-query-grid .record-query-fields { width: 100%; table-layout: fixed; }
+.record-query-fields th:first-child { width: 38%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.record-query-fields tbody th { position: static; }
 .record-null { color: var(--muted); font-style: italic; }
 .record-query-empty { margin: 0; padding: 10px; font-size: 12px; }
 
@@ -197,6 +212,8 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
 .record-lookup-fields > .button { margin-top: 10px; }
 @media (max-width: 800px) {
   .snapshot-sql-sides, .record-query-sides.dual { grid-template-columns: minmax(0, 1fr); }
+  .record-query-sides.dual { height: auto; grid-template-rows: auto; }
+  .record-query-sides.dual .record-query-grid { max-height: 65dvh; }
   .record-query-header, .record-query-toolbar, .record-query-body { padding-inline: 12px; }
   .record-query-toolbar time { margin-left: 0; }
 }

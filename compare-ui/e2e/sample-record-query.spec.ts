@@ -105,11 +105,11 @@ test('pairs frozen key names with their values and sends the selected sample num
   await expect(allFields).not.toBeChecked()
   await expect(dialog.getByRole('region', { name: /SIT/ })).toHaveCount(1)
   await expect(dialog.getByRole('region', { name: /UAT/ })).toHaveCount(0)
-  await expect(dialog.getByRole('rowheader', { name: '1' })).toBeVisible()
+  await expect(dialog.getByRole('rowheader', { name: /ID.*VARCHAR/ })).toBeVisible()
   await expect(dialog.getByRole('cell', { name: 'NULL' })).toBeVisible()
-  await expect(dialog.getByRole('columnheader', { name: /INTERNAL_NOTE/ })).toHaveCount(0)
+  await expect(dialog.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toHaveCount(0)
   await allFields.check()
-  await expect(dialog.getByRole('columnheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
+  await expect(dialog.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
   await expect(dialog.getByRole('cell', { name: '原 SQL 未投影的物理列' })).toBeVisible()
   await dialog.getByRole('button', { name: '展开查询 SQL' }).click()
   await expect(dialog.getByText(physicalQuery, { exact: true })).toBeVisible()
@@ -142,14 +142,56 @@ test('queries only the target for target-only differences and preserves the othe
   await expect(dialog.getByRole('region', { name: /SIT/ }).getByRole('cell', { name: '100' })).toBeVisible()
   await expect(dialog.getByRole('region', { name: /UAT/ }).getByRole('alert')).toContainText('目标数据库查询超时')
   await dialog.getByRole('checkbox', { name: '主表全部物理字段' }).check()
-  await expect(dialog.getByRole('region', { name: /SIT/ }).getByRole('columnheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
-  await expect(dialog.getByRole('region', { name: /UAT/ }).getByRole('columnheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
+  await expect(dialog.getByRole('region', { name: /SIT/ }).getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
+  await expect(dialog.getByRole('region', { name: /UAT/ }).getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('record-query-dual-side.png'), animations: 'disabled' })
   expect(bodies).toEqual([
     { version: 'v1', type: '2', sampleNo: 19, allFields: false },
     { version: 'v1', type: '4', sampleNo: 19, allFields: false },
     { version: 'v1', type: '4', sampleNo: 19, allFields: true }
   ])
+})
+
+test('sizes the dialog to the viewport and chooses the layout independently for each database', async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 1600, height: 900 })
+  await mockResult(page)
+  await page.route('**/record-query', route => {
+    const { allFields } = route.request().postDataJSON()
+    const origin = recordSide('origin', false), destination = recordSide('destination', false)
+    return route.fulfill({ json: { queriedAt: '2026-11-30T04:00:00Z', allFields,
+      sides: allFields
+        ? [{ ...origin, rows: [] }, { ...destination, hasMore: true }]
+        : [origin, { ...destination, rows: [...destination.rows, ['C004', '', '150.50']] }]
+    } })
+  })
+  await page.getByRole('tab', { name: /主键相同、字段不同/ }).click()
+  await page.getByRole('button', { name: 'DB 查询' }).nth(1).click()
+  const dialog = page.getByRole('dialog', { name: 'DB 查询' })
+  const origin = dialog.getByRole('region', { name: /SIT/ })
+  const destination = dialog.getByRole('region', { name: /UAT/ })
+  await expect(origin.getByRole('row', { name: /BRANCH.*VARCHAR.*NULL/ })).toBeVisible()
+  await expect(origin.getByRole('columnheader')).toHaveCount(2)
+  await expect(destination.getByRole('columnheader', { name: '行号' })).toBeVisible()
+  await expect(destination.getByRole('row', { name: /2.*C004.*空字符串.*150.50/ })).toBeVisible()
+  const desktop = await dialog.boundingBox()
+  expect(desktop!.width).toBeGreaterThan(1600 * 0.9)
+  expect(desktop!.height).toBeGreaterThan(900 * 0.9)
+  expect((await destination.boundingBox())!.x).toBeGreaterThan((await origin.boundingBox())!.x)
+  await page.screenshot({ path: testInfo.outputPath('record-query-mixed-desktop.png'), animations: 'disabled' })
+
+  await page.setViewportSize({ width: 390, height: 844 })
+  const mobile = await dialog.boundingBox()
+  expect(mobile!.x).toBeGreaterThanOrEqual(0)
+  expect(mobile!.x + mobile!.width).toBeLessThanOrEqual(391)
+  expect(mobile!.height).toBeGreaterThan(844 * 0.9)
+  expect((await destination.boundingBox())!.y).toBeGreaterThan((await origin.boundingBox())!.y)
+  expect(await dialog.evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1)
+  await page.screenshot({ path: testInfo.outputPath('record-query-mixed-mobile.png'), animations: 'disabled' })
+  await dialog.getByRole('checkbox', { name: '主表全部物理字段' }).check()
+  await expect(origin.getByText('数据库当前没有匹配记录。')).toBeVisible()
+  await expect(destination.getByText(/还有更多记录/)).toBeVisible()
+  await expect(destination.getByRole('columnheader', { name: '行号' })).toBeVisible()
+  await expect(destination.getByRole('rowheader', { name: '1' })).toBeVisible()
 })
 
 test('expands and copies the two frozen SQL sources and the parameterized SQL using the HTTP fallback', async ({ page }) => {

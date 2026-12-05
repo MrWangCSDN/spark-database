@@ -33,7 +33,7 @@ export function RecordQueryDialog({ request, names, isPending, data, error, bloc
   }, [])
 
   const visibleSides: RecordQuerySide[] = request.type === '3' ? ['origin'] : request.type === '2' ? ['destination'] : ['origin', 'destination']
-  return <dialog className="record-query-dialog" ref={dialogRef} aria-labelledby={titleId} aria-describedby={descriptionId}
+  return <dialog className="record-query-dialog record-query-results-dialog" ref={dialogRef} aria-labelledby={titleId} aria-describedby={descriptionId}
     onCancel={event => { event.preventDefault(); onClose() }}>
     <header className="record-query-header">
       <div>
@@ -73,20 +73,32 @@ function RecordQueryResultPanel({ name, side, result }: {
       ? <ContentState state="error" title="数据库查询失败" description={result?.errorMessage || '未取得该侧的查询结果。'} />
       : <>
         {!!result.columns.length && <div className="table-wrap record-query-grid" role="region" aria-label="查询结果" tabIndex={0}>
-          <table>
-            <thead><tr><th scope="col">行号</th>{result.columns.map((column, index) => <th key={index} scope="col" title={column.type}>
-              {column.name}<small>{column.type}</small>
-            </th>)}</tr></thead>
-            <tbody>{result.rows.map((row, index) => <tr key={index}>
-              <th scope="row">{index + 1}</th>
-              {row.map((value, column) => <td key={column} className="mono record-query-value">
-                {value === null ? <span className="record-null">NULL</span> : value === '' ? <span className="record-null">（空字符串）</span> : value}
-              </td>)}
-            </tr>)}</tbody>
-          </table>
+          {result.rows.length === 1 && !result.hasMore
+            ? <table className="record-query-fields">
+              <thead><tr><th scope="col">字段</th><th scope="col">值</th></tr></thead>
+              <tbody>{result.columns.map((column, index) => <tr key={index}>
+                <th scope="row">{column.name}<small>{column.type}</small></th>
+                <td className="mono record-query-value">{displayValue(result.rows[0][index])}</td>
+              </tr>)}</tbody>
+            </table>
+            : <table>
+              <thead><tr><th scope="col">行号</th>{result.columns.map((column, index) => <th key={index} scope="col" title={column.type}>
+                {column.name}<small>{column.type}</small>
+              </th>)}</tr></thead>
+              <tbody>{result.rows.map((row, index) => <tr key={index}>
+                <th scope="row">{index + 1}</th>
+                {row.map((value, column) => <td key={column} className="mono record-query-value">{displayValue(value)}</td>)}
+              </tr>)}</tbody>
+            </table>}
         </div>}
         {!result.rows.length && <p className="record-query-empty">数据库当前没有匹配记录。</p>}
       </>}
     {result?.sql && <SqlReadOnlyView sql={result.sql} kind="查询" parameters={result.parameters} />}
   </section>
+}
+
+function displayValue(value: string | null) {
+  if (value === null) return <span className="record-null">NULL</span>
+  if (value === '') return <span className="record-null">（空字符串）</span>
+  return value
 }
