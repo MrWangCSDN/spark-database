@@ -38,7 +38,7 @@ public final class FullSampleTables {
                 catch(SQLException invalid){if(invalid!=race)race.addSuppressed(invalid);throw race;}
             }
         }
-        if(!structureReady(connection,configurationId))throw invalid();
+        if(!structureReady(connection,configurationId))throw new StructureMismatch("TABLE_NOT_VISIBLE");
         ensureIndex(connection,name,configurationId);
     }
 
@@ -63,20 +63,20 @@ public final class FullSampleTables {
         try(var statement=connection.prepareStatement("SELECT * FROM "+name+" WHERE 1=0");var rows=statement.executeQuery()) {
             var columns=rows.getMetaData();var names=new HashSet<String>();
             for(int i=1;i<=columns.getColumnCount();i++)names.add(columns.getColumnName(i).toUpperCase(Locale.ROOT));
-            if(!names.equals(COLUMNS))throw invalid();
+            if(!names.equals(COLUMNS))throw new StructureMismatch("COLUMN_SET");
             for(int i=1;i<=columns.getColumnCount();i++) {
                 String column=columns.getColumnName(i).toUpperCase(Locale.ROOT);
                 int nullable=columns.isNullable(i);
                 boolean required=Set.of("RUN_ID","DIFF_NO","LINE_RESULT","FIELDS_JSON","DETAIL_JSON").contains(column);
-                if(nullable!=ResultSetMetaData.columnNullableUnknown && (required ? nullable!=ResultSetMetaData.columnNoNulls : nullable!=ResultSetMetaData.columnNullable))throw invalid();
-                if(column.equals("DIFF_NO")&&columns.getColumnType(i)!=Types.BIGINT)throw invalid();
+                if(nullable!=ResultSetMetaData.columnNullableUnknown && (required ? nullable!=ResultSetMetaData.columnNoNulls : nullable!=ResultSetMetaData.columnNullable))throw new StructureMismatch("NULLABILITY:"+column);
+                if(column.equals("DIFF_NO")&&columns.getColumnType(i)!=Types.BIGINT)throw new StructureMismatch("COLUMN_TYPE:DIFF_NO");
                 Integer width=switch(column){case "RUN_ID"->36;case "LINE_RESULT"->1;case "COMP_INDEX_STR"->1000;case "PATTERN_ID"->64;default->null;};
-                if(width!=null && (columns.getColumnType(i)!=Types.VARCHAR||columns.getPrecision(i)<width))throw invalid();
+                if(width!=null && (columns.getColumnType(i)!=Types.VARCHAR||columns.getPrecision(i)<width))throw new StructureMismatch("COLUMN_TYPE_OR_WIDTH:"+column);
                 if(Set.of("ORIGIN_ROW_JSON","DESTINATION_ROW_JSON","FIELDS_JSON","DETAIL_JSON").contains(column)) {
                     String reported=columns.getColumnTypeName(i);
                     // H2 normalizes TEXT and LONGTEXT aliases to its unbounded CHARACTER VARYING.
                     boolean h2Text=h2 && "CHARACTER VARYING".equalsIgnoreCase(reported) && columns.getPrecision(i)==1_000_000_000;
-                    if(!nativeText.equalsIgnoreCase(reported) && !h2Text)throw invalid();
+                    if(!nativeText.equalsIgnoreCase(reported) && !h2Text)throw new StructureMismatch("TEXT_TYPE:"+column);
                 }
             }
             identity=identity(metadata,columns,name);
@@ -89,7 +89,7 @@ public final class FullSampleTables {
         try(var rows=metadata.getPrimaryKeys(identity.catalog(),identity.schema(),identity.table())) {
             while(rows.next())primary.put(rows.getShort("KEY_SEQ"),rows.getString("COLUMN_NAME").toUpperCase(Locale.ROOT));
         }
-        if(!new ArrayList<>(primary.values()).equals(List.of("RUN_ID","DIFF_NO")))throw invalid();
+        if(!new ArrayList<>(primary.values()).equals(List.of("RUN_ID","DIFF_NO")))throw new StructureMismatch("PRIMARY_KEY");
         Identity header;
         try(var statement=connection.prepareStatement("SELECT RUN_ID FROM "+ARCHIVE+" WHERE 1=0");var rows=statement.executeQuery()) {
             var columns=rows.getMetaData();
@@ -111,7 +111,7 @@ public final class FullSampleTables {
             }
         }
         for(String constraint:matching)if(sizes.get(constraint)==1)return true;
-        throw invalid();
+        throw new StructureMismatch("ARCHIVE_FOREIGN_KEY");
     }
 
     private static boolean sameNamespace(String header,String child,String parent) {
@@ -126,7 +126,15 @@ public final class FullSampleTables {
         return new Identity(blankToNull(columns.getCatalogName(1)),blankToNull(columns.getSchemaName(1)),actual);
     }
     private static String blankToNull(String value){return value==null||value.isEmpty()?null:value;}
-    private static SQLException invalid(){return new SQLException("Existing full sample table has an incompatible structure","HY000");}
+    /** A fixed validation reason; column names here come exclusively from the expected schema. */
+    public static final class StructureMismatch extends SQLException {
+        private final String check;
+        private StructureMismatch(String check) {
+            super("Existing full sample table has an incompatible structure","HY000");
+            this.check=check;
+        }
+        public String check() { return check; }
+    }
 
     private static void ensureIndex(Connection connection,String name,long id) throws SQLException {
         String index="TSS_FD_"+id+"_K";

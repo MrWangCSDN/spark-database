@@ -5,8 +5,11 @@ import java.sql.DriverManager;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.util.concurrent.TimeUnit;
+import lombok.extern.slf4j.Slf4j;
 
 /** Chooses one shared primary-key HASH bucket count from this run's two source queries. */
+@Slf4j
 final class AutoHashPartitionPlanner {
     static final int DEFAULT_MAX_PARTITION_NUM = 64;
 
@@ -17,11 +20,15 @@ final class AutoHashPartitionPlanner {
     }
 
     static int plan(String[] args, int maxPartitionNum) throws Exception {
+        return plan(args, maxPartitionNum, null);
+    }
+
+    static int plan(String[] args, int maxPartitionNum, String fullRun) throws Exception {
         PrimaryKeyHashPlanner.partitionCount(maxPartitionNum);
-        long oldRows = count("数据库A", args[SparkHandlerTable.OLD_URL_INDEX],
+        long oldRows = timedCount(fullRun, "origin", args[SparkHandlerTable.OLD_URL_INDEX],
                 args[SparkHandlerTable.OLD_USER_INDEX], args[SparkHandlerTable.OLD_PASSWORD_INDEX],
                 args[SparkHandlerTable.OLD_DRIVER_INDEX], args[SparkHandlerTable.OLD_TABLE_INDEX]);
-        long newRows = count("数据库B", args[SparkHandlerTable.NEW_URL_INDEX],
+        long newRows = timedCount(fullRun, "destination", args[SparkHandlerTable.NEW_URL_INDEX],
                 args[SparkHandlerTable.NEW_USER_INDEX], args[SparkHandlerTable.NEW_PASSWORD_INDEX],
                 args[SparkHandlerTable.NEW_DRIVER_INDEX], args[SparkHandlerTable.NEW_TABLE_INDEX]);
         return partitions(Math.max(oldRows, newRows), maxPartitionNum);
@@ -40,18 +47,35 @@ final class AutoHashPartitionPlanner {
         return Math.min(count, maxPartitionNum);
     }
 
-    private static long count(String side, String url, String user, String password,
-                              String driver, String source) throws Exception {
+    private static long timedCount(String fullRun, String side, String url, String user, String password,
+                                   String driver, String source) throws Exception {
+        String label = "origin".equals(side) ? "数据库A" : "数据库B";
+        if (fullRun == null) return count(label, url, user, password, driver, source);
+        long started = System.nanoTime();
+        log.info("fullSample runId={} phase=COUNT_SIDE state=START side={}", fullRun, side);
+        try {
+            long rows = count(label, url, user, password, driver, source);
+            log.info("fullSample runId={} phase=COUNT_SIDE state=DONE side={} rows={} elapsedMs={}",
+                fullRun, side, rows, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started));
+            return rows;
+        } catch (Exception | Error error) {
+            log.error("fullSample runId={} phase=COUNT_SIDE state=FAILED side={} elapsedMs={} diagnostic={}",
+                fullRun, side, TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - started), SparkFailureDiagnostics.summary(error));
+            throw error;
+        }
+    }
+
+    private static long count(String label, String url, String user, String password, String driver, String source) throws Exception {
         Class.forName(driver);
         try (Connection connection = DriverManager.getConnection(url, user, password);
              Statement statement = connection.createStatement();
              ResultSet result = statement.executeQuery("SELECT COUNT(*) FROM " + source)) {
-            if (!result.next()) throw new SQLException(side + "统计未返回结果");
+            if (!result.next()) throw new SQLException(label + "统计未返回结果");
             long rows = result.getLong(1);
-            if (result.wasNull() || rows < 0) throw new SQLException(side + "统计行数无效");
+            if (result.wasNull() || rows < 0) throw new SQLException(label + "统计行数无效");
             return rows;
         } catch (SQLException error) {
-            throw new SQLException(side + "运行前统计失败", error);
+            throw new SQLException(label + "运行前统计失败", error);
         }
     }
 }

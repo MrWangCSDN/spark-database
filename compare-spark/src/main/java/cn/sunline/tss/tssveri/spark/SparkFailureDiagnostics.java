@@ -1,5 +1,6 @@
 package cn.sunline.tss.tssveri.spark;
 
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import java.io.IOException;
 import java.nio.file.FileSystemException;
 import java.sql.SQLException;
@@ -56,6 +57,9 @@ final class SparkFailureDiagnostics {
             if(cause instanceof SQLException sqlFailure) {
                 String state=sqlFailure.getSQLState();
                 if(state!=null&&SQL_STATE.matcher(state).matches()) value.append(" [SQLSTATE=").append(state).append(']');
+            }
+            if(cause instanceof FullSampleTables.StructureMismatch mismatch) {
+                value.append(" [storageCheck=").append(mismatch.check()).append(']');
             }
             if(cause instanceof DailyResultPublisher.TaskDatabaseContextException) {
                 value.append(" [TASK_DATABASE_CONTEXT_INVALID 任务两侧连接快照无效]");

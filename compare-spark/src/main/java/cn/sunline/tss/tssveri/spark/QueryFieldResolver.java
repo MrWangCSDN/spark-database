@@ -16,9 +16,12 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Resolves configured fields against the actual JDBC query projection. */
 final class QueryFieldResolver {
+    private static final Pattern DIAGNOSTIC_IDENTIFIER = Pattern.compile("[\\p{L}_][\\p{L}\\p{Nd}_]{0,63}");
+
     private QueryFieldResolver() {}
 
     record Column(String label,int jdbcType,String typeName) {}
@@ -90,7 +93,9 @@ final class QueryFieldResolver {
     }
 
     private static FieldResolutionException failure(String side,String field,String cause) {
-        return new FieldResolutionException(side+"字段["+field+"]："+cause);
+        // JDBC can return an entire SQL expression as the label of an unaliased column.
+        String label = field.isEmpty() || DIAGNOSTIC_IDENTIFIER.matcher(field).matches() ? field : "已隐藏";
+        return new FieldResolutionException(side+"字段["+label+"]："+cause);
     }
 
     static final class FieldResolutionException extends IllegalArgumentException {

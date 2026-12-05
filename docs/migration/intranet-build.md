@@ -252,3 +252,54 @@ tar -tzf target/tss-compare-1.0.0-SNAPSHOT.tar.gz \
 4. 用含完整非空键的联表配置重新核对。若某个键原侧有 2 行、目标侧有 3 行，每日结果和导出报表的“比对键重复”均应增加 5。点开分类可以按完整键查看两侧行数及各字段样本值。样本限额作用于本类别保存的两侧物理行合计；限额 0 保留精确统计，全量保存模式将所有成员写入配置专表。含 NULL 的键继续按原规则处理。
 5. 每日及全量归档的 Excel 默认包含重复行统计。需要具体键和值时，在导出按钮旁勾选“附带重复键样本”。每个已保存成员的每个展示字段占一个明细行，全量配置导出明细的文件大小和耗时会相应增加。
 6. 历史结果保留原运行统计。需要查看某个业务日期的新分类时，重新运行该配置对应日期。
+
+## 排查全量样本比对
+
+同时更新 BD 服务和与集群版本对应的 Spark 作业 JAR 后，新运行的全量样本任务会输出以下日志。本次日志改动无需执行数据库脚本或修改配置。阶段和进度使用 INFO 级别。
+
+**先找到本次运行。** 任务详情的失败原因中如果已有 `fullSample runId=...`，直接使用该值。若只有配置编号，在 BD 部署目录执行下列命令，按日期、批次找到本次任务。下面以配置 214 为例。
+
+```bash
+idx=214
+grep -hF "bcompIndex=$idx " logs/bd-console*.log | grep -F 'fullSample runId=' | tail -10
+```
+
+如果已有 `runId`，可直接跳至下面的运行日志命令。若只看到作业状态，用以下命令找到 `application=` 后的 Spark 应用 ID。默认 client 模式的 Driver 在提交作业的 BD 主机上。示例配置使用 `spark.log.flag=true` 转发 spark-submit 输出。单独收集该进程日志的现场，将 `driver_log` 换成对应文件。Standalone 的 cluster 模式到运行该 Driver 的 Worker 页面，在对应的 `driver-*` 下查看 stderr 或 stdout。
+
+```bash
+grep -hF "taskIndex=$idx," logs/bd-console*.log | grep -F 'Spark application=' | tail -20
+app_id='替换为本次应用ID'
+driver_log=logs/bd-console.log
+grep -F "applicationId=$app_id " "$driver_log" | grep -F 'phase=READ_METADATA state=START'
+```
+
+上一步会显示 `runId`、配置编号、批次和目标差异表名。用本次 `runId` 查看最近阶段，即使相同配置已重跑，也能区分每次尝试。若在读出全量配置前就已失败，请直接按应用 ID 查看 Driver 的“库表核对失败”记录。
+
+```bash
+run_id='替换为本次runId'
+grep -hF "fullSample runId=$run_id " logs/bd-console*.log | tail -80
+# Driver 日志另存时，查看对应的文件
+# grep -F "fullSample runId=$run_id " "$driver_log" | tail -80
+```
+
+| 出现的阶段 | 如何判断 |
+|---|---|
+| `PREPARE_FULL_STORAGE`、`COUNT_SIDE` | 前者准备配置专表。结构校验失败时，`storageCheck=COLUMN_SET` 表示列集合不符，`PRIMARY_KEY` 表示主键不符。后者按 `side` 区分原侧和目标侧，成功时的 `rows` 是该侧输入行数，`elapsedMs` 是该侧计数耗时。 |
+| `REGISTER_STAGE` | Driver 在 BD 元库登记本次暂存任务。成功后才提交分区写入作业。尚无 Executor 分区日志时，可先查看登记状态及 Spark Stages 中上游读取或 Shuffle 的进度。 |
+| `STAGE_FULL`、`STAGE_PARTITION` | Driver 给出读取和写入分区数。进入此阶段后若迟迟未结束，到 Spark 应用的 Executors 页面打开相应 Executor 的 stderr 或 stdout，在 Worker 上按下方命令查看分区、尝试编号和最近操作。 |
+| `STAGE_WINNER`、`VERIFY_STAGE_COUNTS` | 每个获选分区的 `stagedRows` 表示该分区暂存的差异行数。计数不符的日志带有分类顺序、预期值 `expected` 和实际值 `stored`。 |
+| `LOCK_DAILY_RESULT`、`COPY_TO_ARCHIVE`、`COMMIT_PUBLICATION` | 分别对应锁定每日结果、写入配置差异专表和提交发布事务。出现 `state=FAILED` 时查看具体子阶段的 `diagnostic`，其中可包含 SQLSTATE。`COMMIT_PUBLICATION state=DONE` 表示元库已确认提交。`CLEANUP_STAGE state=DEFERRED` 表示暂存清理延后。`COMPLETE state=DONE` 表示本次核对作业完成。 |
+
+```bash
+# 在对应 Worker 上将路径换成该应用、该 Executor 的实际日志
+executor_log='替换为Executor日志路径'
+grep -F "fullSample runId=$run_id phase=STAGE_PARTITION " "$executor_log" | tail -30
+```
+
+`groupsCompared` 是本次分区尝试已比完的分组数，`matchedRows` 是已匹配的行对数，`committedRows` 是已提交到暂存表的差异行数。比对推进或批次提交时才会产生进度，数据库调用阻塞期间可结合最后的 `operation` 和 Worker 日志定位。Spark 重试会更换 `attempt`，汇总时只使用 Driver 的 `STAGE_WINNER`。
+
+如果比对已经完成，打开报表或应用忽略规则时才变慢，在 BD 主机按同一运行标识查看规则扫描。首次计算时会记录 `filterId`、扫描行数 `processedRows` 和完成时的排除行数 `excludedRows`。复用已有结果时可跳过扫描。
+
+```bash
+grep -F "fullSample runId=$run_id phase=FILTER_SCAN " logs/bd-console.log | tail -20
+```

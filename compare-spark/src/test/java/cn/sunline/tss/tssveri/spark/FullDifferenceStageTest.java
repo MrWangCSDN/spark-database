@@ -2,6 +2,11 @@ package cn.sunline.tss.tssveri.spark;
 
 import cn.sunline.tss.compare.storage.FullSampleTables;
 import org.h2.tools.RunScript;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Test;
 import java.nio.file.*;
 import java.sql.*;
@@ -222,6 +227,49 @@ class FullDifferenceStageTest {
             assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_RESULT_NEW"));
             assertEquals(0,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_FULL_ARCHIVE_NEW"));
             assertEquals(1,scalar(driver,"SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW WHERE TASK_STATE='2'"));
+        }
+    }
+
+    @Test void logsOnlyFullPublicationPhasesAndSeparatesCommitFromRolledBackWrites() throws Exception {
+        var messages=new ArrayList<String>();
+        var appender=new AbstractAppender("full-publication-phases",null,null,true,Property.EMPTY_ARRAY) {
+            public void append(LogEvent event) {
+                assertNull(event.getThrown());
+                messages.add(event.getMessage().getFormattedMessage());
+            }
+        };
+        var logger=(org.apache.logging.log4j.core.Logger)LogManager.getLogger(FullPublicationTrace.class);
+        Level previous=logger.getLevel();
+        appender.start();
+        logger.addAppender(appender);
+        logger.setLevel(Level.INFO);
+        String url="jdbc:h2:mem:"+UUID.randomUUID()+";MODE=PostgreSQL";
+        try(var c=DriverManager.getConnection(url)) {
+            schema(c,url);
+            DailyResultPublisher.publish(c,task(c,"ordinary"),CONTEXT,new ResultAggregate(0));
+            assertTrue(messages.isEmpty());
+            String run=publishDifference(c,url,"secret-sample-value");
+            for(String phase:List.of("LOCK_TASK","VERIFY_STAGE_COUNTS","COPY_TO_ARCHIVE","WRITE_FIELD_PATTERNS","COMMIT_PUBLICATION")) {
+                assertTrue(messages.stream().anyMatch(message->message.startsWith("fullSample runId="+run+" phase="+phase+" state=DONE elapsedMs=")));
+            }
+            assertFalse(messages.stream().anyMatch(message->message.contains("secret-sample-value")));
+            messages.clear();
+            String[] args=task(c,"failed");
+            String failed=UUID.randomUUID().toString();
+            FullDifferenceStage.start(c,failed,args);
+            var winner=new FullDifferenceStage.PartitionManifest(0,7);
+            winner.totals.countDifference("3",List.of(),1);
+            assertThrows(SQLException.class,()->DailyResultPublisher.publishFull(c,args,CONTEXT,failed,List.of(winner),1));
+            assertTrue(messages.stream().allMatch(message->message.startsWith("fullSample runId="+failed+" ")));
+            assertTrue(messages.stream().anyMatch(message->message.contains("partition=0 attempt=7")
+                && message.contains("expected=[0, 1, 0, 0, 0] stored=[0, 0, 0, 0, 0]")));
+            assertTrue(messages.stream().anyMatch(message->message.contains("phase=VERIFY_STAGE_COUNTS state=FAILED")));
+            assertTrue(messages.stream().anyMatch(message->message.contains("phase=ROLLBACK_PUBLICATION state=DONE")));
+            assertFalse(messages.stream().anyMatch(message->message.contains("phase=COMMIT_PUBLICATION")));
+        } finally {
+            logger.removeAppender(appender);
+            logger.setLevel(previous);
+            appender.stop();
         }
     }
 

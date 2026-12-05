@@ -51,10 +51,16 @@ final class FullDifferenceStage {
 
         private final Connection connection;
         private final PreparedStatement insert;
+        private final FullPartitionProgress progress;
         private long localNo;
         private int pending;
 
         Writer(Connection connection,String run,int partition,long attempt) throws SQLException {
+            this(connection,new FullPartitionProgress(run,partition,attempt));
+        }
+
+        Writer(Connection connection,FullPartitionProgress progress) throws SQLException {
+            this.progress=progress;
             this.connection=connection;
             connection.setAutoCommit(false);
             insert=connection.prepareStatement("""
@@ -62,9 +68,9 @@ final class FullDifferenceStage {
                     DETAIL_JSON,PATTERN_ID,FIELDS_JSON,ORIGIN_ROW_JSON,DESTINATION_ROW_JSON)
                 VALUES(?,?,?,?,?,?,?,?,?,?,?)
                 """);
-            insert.setString(1,run);
-            insert.setInt(2,partition);
-            insert.setLong(3,attempt);
+            insert.setString(1,progress.run);
+            insert.setInt(2,progress.partition);
+            insert.setLong(3,progress.attempt);
         }
 
         void append(SampleRow row,FieldPattern pattern,long occurrences) throws Exception {
@@ -91,10 +97,14 @@ final class FullDifferenceStage {
 
         void flush() throws SQLException {
             if(pending==0) return;
+            progress.batchOperation("EXECUTE_BATCH");
             insert.executeBatch();
             insert.clearBatch();
+            progress.batchOperation("COMMIT_BATCH");
             connection.commit();
+            progress.committed(pending);
             pending=0;
+            progress.operation("APPEND");
         }
 
         public void close() throws SQLException {
@@ -108,7 +118,8 @@ final class FullDifferenceStage {
     private static final String WINNERS = " FROM TSS_BCOMP_FULL_STAGE_NEW s JOIN TSS_BCOMP_FULL_WIN_NEW w"
         +" ON w.RUN_ID=s.RUN_ID AND w.PART_ID=s.PART_ID AND w.ATTEMPT_ID=s.ATTEMPT_ID WHERE s.RUN_ID=?";
 
-    static void copyWinners(Connection c,long index,String run,List<PartitionManifest> winners) throws SQLException {
+    static void copyWinners(Connection c,long index,String run,List<PartitionManifest> winners,FullPublicationTrace trace) throws SQLException {
+        trace.start("REGISTER_WINNERS");
         long offset=0;
         try(var ps=c.prepareStatement("INSERT INTO TSS_BCOMP_FULL_WIN_NEW(RUN_ID,PART_ID,ATTEMPT_ID,ROW_OFFSET) VALUES(?,?,?,?)")) {
             for(var winner:winners) {
@@ -118,6 +129,7 @@ final class FullDifferenceStage {
             }
             ps.executeBatch();
         }
+        trace.start("VERIFY_STAGE_COUNTS");
         long[][] counts=new long[winners.size()][5];
         String side="CASE WHEN s.LINE_RESULT='5' THEN s.PATTERN_ID ELSE NULL END";
         try(var ps=c.prepareStatement("SELECT s.PART_ID,s.LINE_RESULT,COUNT(*),"+side+WINNERS+" GROUP BY s.PART_ID,s.LINE_RESULT,"+side)) {
@@ -139,10 +151,14 @@ final class FullDifferenceStage {
         }
         for(var winner:winners) {
             long[] stored=counts[winner.partition];
-            if(stored[0]!=winner.totals.onlyDestination || stored[1]!=winner.totals.onlyOrigin || stored[2]!=winner.totals.different
-                || stored[3]!=winner.totals.duplicateOrigin || stored[4]!=winner.totals.duplicateDestination)
+            long[] expected={winner.totals.onlyDestination,winner.totals.onlyOrigin,winner.totals.different,
+                winner.totals.duplicateOrigin,winner.totals.duplicateDestination};
+            if(!Arrays.equals(expected,stored)) {
+                trace.countMismatch(winner.partition,winner.attempt,expected,stored);
                 throw new SQLException("全量差异暂存数量与获胜分区不一致");
+            }
         }
+        trace.start("COPY_TO_ARCHIVE");
         String sql="""
             INSERT INTO %s(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,ORIGIN_ROW_JSON,
                 DESTINATION_ROW_JSON,FIELDS_JSON,DETAIL_JSON,PATTERN_ID)

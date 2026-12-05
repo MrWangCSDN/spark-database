@@ -86,6 +86,48 @@ class MetadataConnectionLifecycleTest {
             "The publication connection must be created after distributed reads");
         assertTrue(scenario.connections.stream().allMatch(c->c.closed),"Every metadata connection must close");
         assertTrue(events.stream().anyMatch(e->e.getMessage().getFormattedMessage().contains("phase=COMPLETE")));
+        assertTrue(fullSampleMessages().isEmpty());
+    }
+
+    @Test void fullRunUsesPublishedArchiveIdFromStoragePreparationThroughCompletion() throws Exception {
+        execute("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=-1");
+        execute("INSERT INTO PHASE_OLD VALUES('2','sample-secret')");
+        SparkHandlerTable.main(arguments());
+
+        String run = value("SELECT RUN_ID FROM TSS_BCOMP_FULL_ARCHIVE_NEW");
+        assertEquals(run, UUID.fromString(run).toString());
+        assertEquals("1", value("SELECT COUNT(*) FROM TSS_BCOMP_FD_1"));
+        var messages = fullSampleMessages();
+        assertTrue(messages.stream().allMatch(m -> m.contains("fullSample runId=" + run + " ")));
+        assertTrue(messages.get(0).contains("bcompIndex=1 "));
+        assertTrue(messages.get(0).contains("table=TSS_BCOMP_FD_1"));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("phase=STAGE_WINNER state=DONE") && m.contains("onlyOrigin=1 ")));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("phase=CLEANUP_STAGE state=DONE")));
+        assertTrue(messages.get(messages.size()-1).contains("phase=COMPLETE state=DONE"));
+        assertTrue(messages.stream().noneMatch(m -> m.contains("sample-secret") || m.contains("jdbc:")));
+    }
+
+    @Test void invalidFullSampleTableReportsSameRunAndSafeStructureCheckInTaskAndLog() throws Exception {
+        execute("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=-1");
+        execute("CREATE TABLE TSS_BCOMP_FD_1(PRIVATE_UNEXPECTED_COLUMN INT)");
+        assertThrows(SQLException.class, () -> SparkHandlerTable.main(arguments()));
+
+        assertEquals("4", value("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW"));
+        String reason = value("SELECT FTASK_REASON FROM TSS_BCOMP_TASK_NEW");
+        String run = UUID.fromString(reason.split(" ")[1].substring("runId=".length())).toString();
+        assertTrue(reason.startsWith("fullSample runId=" + run + " phase=PREPARE_FULL_STORAGE "));
+        assertTrue(reason.contains("[SQLSTATE=HY000] [storageCheck=COLUMN_SET]"));
+        var messages = fullSampleMessages();
+        assertTrue(messages.stream().allMatch(m -> m.contains("runId=" + run + " ")));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("phase=PREPARE_FULL_STORAGE state=FAILED") && m.contains("storageCheck=COLUMN_SET")));
+        assertTrue(messages.stream().noneMatch(m -> m.contains("PRIVATE_UNEXPECTED_COLUMN") || m.contains("jdbc:")));
+        assertTrue(events.stream().filter(e -> e.getMessage().getFormattedMessage().contains("fullSample runId="))
+                .allMatch(e -> e.getThrown() == null));
+    }
+
+    private List<String> fullSampleMessages() {
+        return events.stream().map(e -> e.getMessage().getFormattedMessage())
+                .filter(m -> m.contains("fullSample runId=")).toList();
     }
 
     @Test void freezesMappingBeforeMetadataEditsAndKeepsComparisonUsableWithInvalidSideMapping() throws Exception {

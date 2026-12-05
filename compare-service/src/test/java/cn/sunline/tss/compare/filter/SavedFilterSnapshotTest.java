@@ -1,10 +1,14 @@
 package cn.sunline.tss.compare.filter;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.metadata.MetadataDbType;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.datasource.AbstractDataSource;
 
 import java.lang.reflect.InvocationTargetException;
@@ -59,6 +63,30 @@ class SavedFilterSnapshotTest {
     }
 
     void cleanup(){assertThat(fixture.jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",fixture.runId)).isOne();}
+
+    @Test void logsNewScansAndSafeFailuresButSkipsCachedViews() {
+        var logger = (Logger) LoggerFactory.getLogger(ArchiveFilterPass.class);
+        var events = new ListAppender<ILoggingEvent>();
+        events.start();
+        logger.addAppender(events);
+        try {
+            var filters=SavedFilters.forDataSource(fixture.jdbc.getDataSource(),MetadataSqlDialect.forType(MetadataDbType.GAUSSDB),clock);
+            assertThat(filters.current(fixture.runId,false).state()).isEqualTo("READY");
+            assertThat(filters.current(fixture.runId,false).state()).isEqualTo("READY");
+            fixture.jdbc.update("UPDATE TSS_BCOMP_FD_2 SET FIELDS_JSON='sensitive-test-field-value' WHERE LINE_RESULT='4'");
+            assertThat(filters.current(fixture.otherId,false).errorCode()).isEqualTo("ARCHIVE_ROW_INVALID");
+            assertThat(events.list).extracting(ILoggingEvent::getFormattedMessage)
+                .satisfiesExactly(
+                    message->assertThat(message).contains(fixture.runId,"phase=FILTER_SCAN state=START","table=TSS_BCOMP_FD_1"),
+                    message->assertThat(message).contains(fixture.runId,"state=DONE","processedRows=4","excludedRows=4","elapsedMs="),
+                    message->assertThat(message).contains(fixture.otherId,"state=START","table=TSS_BCOMP_FD_2"),
+                    message->assertThat(message).contains(fixture.otherId,"state=FAILED","diagnostic=ARCHIVE_ROW_INVALID")
+                        .doesNotContain("sensitive-test-field-value"));
+        } finally {
+            logger.detachAppender(events);
+            events.stop();
+        }
+    }
 
     @Test void automaticReadRechecksTheRuleSetAfterAConcurrentRuleEditDuringMaterialization() {
         var filters=beforeQuery("INSERT INTO TSS_BCOMP_FILTER_DETAIL_NEW",()->

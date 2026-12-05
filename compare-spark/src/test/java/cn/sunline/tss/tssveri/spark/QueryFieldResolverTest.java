@@ -89,6 +89,27 @@ class QueryFieldResolverTest {
         }
     }
 
+    @Test void diagnosticsHideSqlExpressionsAndUnsafeLabelsButPreserveFieldMatching() throws Exception {
+        try(var connection=connection()) {
+            String expression="coalesce(amount,'private-value')";
+            String projection="(SELECT 1 AS \""+expression+"\") q";
+            var resolved=QueryFieldResolver.resolve(connection,projection,List.of(field(expression,1,1)),
+                "FIELD_OLD_INDEX","数据库A",true);
+            assertEquals(expression,resolved.get(0).getAs("FIELD_NAME"));
+
+            String duplicate="(SELECT 1 AS \""+expression+"\",2 AS \"COALESCE(AMOUNT,'PRIVATE-VALUE')\") q";
+            var ambiguous=assertThrows(QueryFieldResolver.FieldResolutionException.class,()->QueryFieldResolver.resolve(
+                connection,duplicate,List.of(field("id",1,1)),"FIELD_OLD_INDEX","数据库A",true));
+            assertEquals("数据库A字段[已隐藏]：SQL结果字段名重复",ambiguous.getMessage());
+            for (String name : List.of("'private-value'", "acct\nnumber", "a".repeat(65), "交易金额_1")) {
+                var missing=assertThrows(QueryFieldResolver.FieldResolutionException.class,()->QueryFieldResolver.resolve(
+                    connection,projection,List.of(field(name,1,1)),"FIELD_OLD_INDEX","数据库A",true));
+                String label=name.equals("交易金额_1") ? name : "已隐藏";
+                assertEquals("数据库A字段["+label+"]：SQL结果缺少配置字段",missing.getMessage());
+            }
+        }
+    }
+
     @Test void rejectsEmptyResultMetadata() throws Exception {
         var metadata=stub(java.sql.ResultSetMetaData.class,java.util.Map.of("getColumnCount",0));
         var result=stub(java.sql.ResultSet.class,java.util.Map.of("getMetaData",metadata));

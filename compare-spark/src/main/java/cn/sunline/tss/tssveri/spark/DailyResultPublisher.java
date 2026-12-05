@@ -92,28 +92,37 @@ final class DailyResultPublisher {
     static void publish(Connection c,String[] args,Context context,ResultAggregate result) throws Exception {
         if(result.patternCount()!=result.different) throw new IllegalArgumentException("字段组合计数与差异总数不一致");
         publish(c,args,context,result,UUID.randomUUID().toString(),result.limit,
-            result.samples("3").size(),result.samples("2").size(),result.patternSampleCount(),result.samples("5").size(),
+            result.samples("3").size(),result.samples("2").size(),result.patternSampleCount(),result.samples("5").size(),new FullPublicationTrace(null),
             (conn,index,date,run)->writeSamples(conn,index,date,run,args,result));
     }
 
     static void publishFull(Connection c,String[] args,Context context,String run,
             List<FullDifferenceStage.PartitionManifest> manifests,int partitions) throws Exception {
-        if(manifests.size()!=partitions || partitions<1 || partitions>4) throw new SQLException("全量差异获胜分区不完整");
-        var winners=new ArrayList<>(manifests);
-        winners.sort(Comparator.comparingInt(manifest->manifest.partition));
-        var totals=new ResultAggregate(0);
-        for(int i=0;i<partitions;i++) {
-            var manifest=winners.get(i);
-            if(manifest.partition!=i) throw new SQLException("全量差异获胜分区重复或缺失");
-            totals.merge(manifest.totals);
+        var trace=new FullPublicationTrace(run);
+        try {
+            trace.start("VERIFY_MANIFESTS");
+            if(manifests.size()!=partitions || partitions<1 || partitions>4) throw new SQLException("全量差异获胜分区不完整");
+            var winners=new ArrayList<>(manifests);
+            winners.sort(Comparator.comparingInt(manifest->manifest.partition));
+            var totals=new ResultAggregate(0);
+            for(int i=0;i<partitions;i++) {
+                var manifest=winners.get(i);
+                if(manifest.partition!=i) throw new SQLException("全量差异获胜分区重复或缺失");
+                totals.merge(manifest.totals);
+            }
+            publish(c,args,context,totals,run,-1,totals.onlyOrigin,totals.onlyDestination,totals.different,
+                Math.addExact(totals.duplicateOrigin,totals.duplicateDestination),trace,
+                (conn,index,date,version)->{
+                    trace.start("ARCHIVE_HEADER");
+                    archiveCurrentResult(conn,index,date,version);
+                    FullDifferenceStage.copyWinners(conn,index,version,winners,trace);
+                    trace.start("WRITE_FIELD_PATTERNS");
+                    FullDifferenceStage.publishPatterns(conn,version,index,date,totals.different);
+                });
+        } catch(Exception | Error error) {
+            trace.failed(error);
+            throw error;
         }
-        publish(c,args,context,totals,run,-1,totals.onlyOrigin,totals.onlyDestination,totals.different,
-            Math.addExact(totals.duplicateOrigin,totals.duplicateDestination),
-            (conn,index,date,version)->{
-                archiveCurrentResult(conn,index,date,version);
-                FullDifferenceStage.copyWinners(conn,index,version,winners);
-                FullDifferenceStage.publishPatterns(conn,version,index,date,totals.different);
-            });
     }
 
     private static void archiveCurrentResult(Connection c,long index,String date,String run) throws SQLException {
@@ -126,7 +135,8 @@ final class DailyResultPublisher {
     }
 
     private static void publish(Connection c,String[] args,Context context,ResultAggregate result,String runId,int detailLimit,
-            long originSaved,long destinationSaved,long differentSaved,long duplicateSaved,DetailWriter details) throws Exception {
+            long originSaved,long destinationSaved,long differentSaved,long duplicateSaved,FullPublicationTrace trace,DetailWriter details) throws Exception {
+        trace.start("BEGIN_PUBLICATION");
         if(!c.getAutoCommit()) throw new SQLException("结果发布需要独立连接事务");
         result.validateFieldCounts();
         var fieldCounts=result.fieldCounts();
@@ -136,13 +146,16 @@ final class DailyResultPublisher {
         Throwable failure=null;
         boolean transactionResolved=false;
         try {
+            trace.start("LOCK_TASK");
             try(var ps=c.prepareStatement("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW WHERE BCOMP_INDEX=? AND TASK_BUSI_DATE=? AND TASK_BATCH=? AND BCOMP_TIME_NODE=? FOR UPDATE")) {
                 ps.setLong(1,index);ps.setString(2,args[7]);ps.setString(3,args[8]);ps.setString(4,args[9]);
                 try(var rs=ps.executeQuery()) { if(!rs.next()||!"2".equals(rs.getString(1))) throw new SQLException("任务已结束或不再拥有发布资格"); }
             }
+            trace.start("LOCK_DAILY_RESULT");
             try(var ps=c.prepareStatement("SELECT RUN_ID FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? FOR UPDATE")) {
                 ps.setLong(1,index);ps.setString(2,date);try(var rs=ps.executeQuery()){ while(rs.next()) { /* lock existing publication */ } }
             }
+            trace.start("WRITE_DAILY_SUMMARY");
             for(String table:new String[]{"TSS_BCOMP_DTL_NEW","TSS_BCOMP_FIELD_DIFF_NEW","TSS_BCOMP_FIELD_COUNT_NEW","TSS_BCOMP_RESULT_NEW"}) {
                 try(var ps=c.prepareStatement("DELETE FROM "+table+" WHERE BCOMP_INDEX=? AND RESULT_DATE=?")) { ps.setLong(1,index);ps.setString(2,date);ps.execute(); }
             }
@@ -166,19 +179,26 @@ final class DailyResultPublisher {
                 ps.executeBatch();
             }
             details.write(c,index,date,runId);
+            trace.start("COMPLETE_TASK");
             try(var ps=c.prepareStatement("UPDATE TSS_BCOMP_TASK_NEW SET FILE1_ACOUNT=?,FILE2_ACOUNT=?,FILE1_SCOUNT=?,FILE2_SCOUNT=?,FILE1_FCOUNT=?,FILE2_FCOUNT=?,TASK_STATE='3',TASK_RESULT=?,FTASK_REASON=NULL,END_DATETIME=?,RESULT_DATE=? WHERE BCOMP_INDEX=? AND TASK_BUSI_DATE=? AND TASK_BATCH=? AND BCOMP_TIME_NODE=? AND TASK_STATE='2'")) {
                 ps.setLong(1,result.originCount());ps.setLong(2,result.destinationCount());ps.setLong(3,result.matched);ps.setLong(4,result.matched);ps.setLong(5,Math.addExact(result.different,result.onlyDestination));ps.setLong(6,Math.addExact(result.different,result.onlyOrigin));
                 ps.setString(7,result.onlyOrigin==0&&result.onlyDestination==0&&result.different==0&&result.duplicateOrigin==0&&result.duplicateDestination==0?"2":"1");ps.setString(8,now);ps.setString(9,date);ps.setLong(10,index);ps.setString(11,args[7]);ps.setString(12,args[8]);ps.setString(13,args[9]);
                 if(ps.executeUpdate()!=1) throw new SQLException("任务发布身份已变化");
             }
+            trace.start("COMMIT_PUBLICATION");
             c.commit();
             transactionResolved=true;
+            trace.done();
         } catch(Exception | Error error) {
             failure=error;
+            trace.failed(error);
+            trace.start("ROLLBACK_PUBLICATION");
             try {
                 c.rollback();
                 transactionResolved=true;
+                trace.done();
             } catch(Exception | Error rollbackError) {
+                trace.failed(rollbackError);
                 if(rollbackError!=error) error.addSuppressed(rollbackError);
             }
             throw error;
@@ -186,8 +206,10 @@ final class DailyResultPublisher {
             // Never reset after failed rollback: enabling autocommit could commit partial writes.
             // The caller owns this connection and closes it; publication is not blindly retried.
             if(transactionResolved) {
-                try { c.setAutoCommit(true); }
+                trace.start("RESTORE_AUTOCOMMIT");
+                try { c.setAutoCommit(true); trace.done(); }
                 catch(Exception | Error resetError) {
+                    trace.failed(resetError);
                     if(failure==null) throw resetError;
                     if(resetError!=failure) failure.addSuppressed(resetError);
                 }
