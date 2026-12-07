@@ -8,8 +8,10 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.convert.ConversionFailedException;
+import org.springframework.core.io.support.ResourcePropertySource;
 import org.springframework.mock.env.MockEnvironment;
 
 import java.io.IOException;
@@ -17,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -39,20 +42,30 @@ class SparkJobLauncherStorageConfigTest {
     @Test void forwardsConfiguredLocalDirectoriesWithoutChangingSpacesOrComma() throws Exception {
         String localDirectories="/data/spark scratch,/mnt/spark-local";
 
-        assertThat(submittedStorageConfiguration(localDirectories,null)).containsExactlyInAnyOrder(
-            "spark.local.dir="+localDirectories,"spark.rdd.compress=true");
+        assertThat(submittedStorageConfiguration(Map.of("spark.local.dir",localDirectories))).containsExactlyInAnyOrder(
+            "spark.local.dir="+localDirectories,"spark.rdd.compress=true","spark.compare.fullSampleBatchSize=100");
     }
 
     @Test void leavesLocalDirectoryUnsetWhenApplicationPropertyIsMissing() throws Exception {
-        assertThat(submittedStorageConfiguration(null,null)).containsExactly("spark.rdd.compress=true");
+        assertThat(submittedStorageConfiguration(Map.of())).containsExactlyInAnyOrder(
+            "spark.rdd.compress=true","spark.compare.fullSampleBatchSize=100");
     }
 
     @Test void leavesLocalDirectoryUnsetWhenApplicationPropertyIsBlank() throws Exception {
-        assertThat(submittedStorageConfiguration("   ",null)).containsExactly("spark.rdd.compress=true");
+        assertThat(submittedStorageConfiguration(Map.of("spark.local.dir","   "))).containsExactlyInAnyOrder(
+            "spark.rdd.compress=true","spark.compare.fullSampleBatchSize=100");
     }
 
     @Test void keepsExplicitRddCompressionOverride() throws Exception {
-        assertThat(submittedStorageConfiguration(null,"false")).containsExactly("spark.rdd.compress=false");
+        assertThat(submittedStorageConfiguration(Map.of("spark.rdd.compress","false"))).containsExactlyInAnyOrder(
+            "spark.rdd.compress=false","spark.compare.fullSampleBatchSize=100");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"1000","invalid"})
+    void leavesFullSampleBatchSizeValidationToTheFullSampleJob(String value) throws Exception {
+        assertThat(submittedStorageConfiguration(Map.of("BD_FULL_SAMPLE_BATCH_SIZE",value)))
+            .contains("spark.compare.fullSampleBatchSize="+value);
     }
 
     @Test void rejectsInvalidTimeoutBeforeStartingChildProcess() throws Exception {
@@ -109,7 +122,7 @@ class SparkJobLauncherStorageConfigTest {
         }
     }
 
-    private List<String> submittedStorageConfiguration(String localDirectories,String compression) throws Exception {
+    private List<String> submittedStorageConfiguration(Map<String,String> properties) throws Exception {
         var environment=fakeSparkEnvironment("""
             #!/bin/sh
             capture_file="${0%/bin/spark-submit}/storage-conf.txt"
@@ -119,15 +132,15 @@ class SparkJobLauncherStorageConfigTest {
               if [ "$1" = "--conf" ]; then
                 shift
                 case "$1" in
-                  spark.local.dir=*|spark.rdd.compress=*) printf '%s\\n' "$1" >> "$capture_file" ;;
+                  spark.local.dir=*|spark.rdd.compress=*|spark.compare.fullSampleBatchSize=*) printf '%s\\n' "$1" >> "$capture_file" ;;
                 esac
               fi
               shift
             done
             exit 13
             """);
-        if(localDirectories!=null) environment.withProperty("spark.local.dir",localDirectories);
-        if(compression!=null) environment.withProperty("spark.rdd.compress",compression);
+        environment.getPropertySources().addLast(new ResourcePropertySource("classpath:application.properties"));
+        properties.forEach(environment::withProperty);
 
         assertThatThrownBy(()->new SparkJobLauncher(environment).submit(arguments()))
             .isInstanceOf(IllegalStateException.class).hasMessage("Spark终态=FAILED");

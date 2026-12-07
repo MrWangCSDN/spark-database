@@ -133,6 +133,7 @@ public class SparkHandlerTable {
                 long configurationIndex=Long.parseLong(args[bcompIndex]);
                 int maxPartitionNum;
                 int limit;
+                int fullSampleBatchSize = FullDifferenceStage.DEFAULT_BATCH_SIZE;
                 DailyResultPublisher.RunConfiguration runConfiguration;
                 try (Connection connectionOut=DriverManager.getConnection(args[tssDataSourceUrl],args[tssDataSourceUser],args[tssDataSourcePassword])) {
                     maxPartitionNum=readMaxPartitionNum(connectionOut,configurationIndex);
@@ -146,6 +147,9 @@ public class SparkHandlerTable {
                     runConfiguration=DailyResultPublisher.runConfiguration(connectionOut,args);
                 }
                 if (limit == -1) {
+                    phase="READ_FULL_SAMPLE_BATCH_SIZE";
+                    fullSampleBatchSize = FullDifferenceStage.parseBatchSize(sc.conf().get(
+                        FullDifferenceStage.BATCH_SIZE_KEY, Integer.toString(FullDifferenceStage.DEFAULT_BATCH_SIZE)));
                     phase="PREPARE_FULL_STORAGE";
                     logPhase(applicationId,fullRun,phase);
                     long prepareStarted=System.nanoTime();
@@ -240,10 +244,10 @@ public class SparkHandlerTable {
                     var writers=rsCogroup.coalesce(Math.min(4,rsCogroup.getNumPartitions()),false);
                     phase="STAGE_FULL";
                     long stageStarted=System.nanoTime();
-                    log.info("fullSample runId={} phase={} state=START applicationId={} readPartitions={} writerPartitions={} fieldCount={}",
-                        run,phase,applicationId,shardConf.partitionNum,writers.getNumPartitions(),tssBcompFieldDataRows.size());
+                    log.info("fullSample runId={} phase={} state=START applicationId={} readPartitions={} writerPartitions={} fieldCount={} batchSize={}",
+                        run,phase,applicationId,shardConf.partitionNum,writers.getNumPartitions(),tssBcompFieldDataRows.size(),fullSampleBatchSize);
                     try {
-                        var manifests=stageFull(writers,args,run,bcField,ignoreIdCsv,enumIndexCsv);
+                        var manifests=stageFull(writers,args,run,bcField,ignoreIdCsv,enumIndexCsv,fullSampleBatchSize);
                         for (var manifest:manifests) {
                             var counts=manifest.totals;
                             log.info("fullSample runId={} phase=STAGE_WINNER state=DONE partition={} attempt={} stagedRows={} matched={} onlyOrigin={} onlyDestination={} different={} duplicateOrigin={} duplicateDestination={}",
@@ -325,7 +329,7 @@ public class SparkHandlerTable {
 
     private static List<FullDifferenceStage.PartitionManifest> stageFull(
             JavaPairRDD<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>> writers,String[] args,
-            String run,Broadcast<List<Row>> fields,String ignoreIds,String enumIds) throws Exception {
+            String run,Broadcast<List<Row>> fields,String ignoreIds,String enumIds,int batchSize) throws Exception {
         long started = System.nanoTime();
         log.info("fullSample runId={} phase=REGISTER_STAGE state=START", run);
         try(Connection connection=metadataConnection(args)) {
@@ -347,7 +351,7 @@ public class SparkHandlerTable {
                     progress.starting("LOAD_RULES");
                     var ignore=loadIgnoreMap(connection,ignoreIds);
                     var enums=loadEnumMap(connection,enumIds);
-                    manifest=stagePartition(connection,progress,values,fields.value(),ignore,enums);
+                    manifest=stagePartition(connection,progress,values,fields.value(),ignore,enums,batchSize);
                     progress.operation("CLOSE_CONNECTION");
                 }
                 progress.done();
@@ -375,11 +379,11 @@ public class SparkHandlerTable {
 
     static FullDifferenceStage.PartitionManifest stagePartition(Connection connection,FullPartitionProgress progress,
             Iterator<Tuple2<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>>> groups,List<Row> fields,
-            Map<Integer,Set<String>> ignore,HashMap<Integer,HashMap<String,String>> enums) throws Exception {
+            Map<Integer,Set<String>> ignore,HashMap<Integer,HashMap<String,String>> enums,int batchSize) throws Exception {
         progress.operation("PREPARE_WRITER");
         var projection=SampleRow.Projection.from(fields);
         var manifest=new FullDifferenceStage.PartitionManifest(progress.partition,progress.attempt);
-        try(var writer=new FullDifferenceStage.Writer(connection,progress)) {
+        try(var writer=new FullDifferenceStage.Writer(connection,progress,batchSize)) {
             progress.starting("COMPARE");
             while(groups.hasNext()) {
                 var compared=compareGroup(groups.next(),fields,ignore,enums);

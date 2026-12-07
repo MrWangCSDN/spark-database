@@ -253,6 +253,20 @@ tar -tzf target/tss-compare-1.0.0-SNAPSHOT.tar.gz \
 5. 每日及全量归档的 Excel 默认包含重复行统计。需要具体键和值时，在导出按钮旁勾选“附带重复键样本”。每个已保存成员的每个展示字段占一个明细行，全量配置导出明细的文件大小和耗时会相应增加。
 6. 历史结果保留原运行统计。需要查看某个业务日期的新分类时，重新运行该配置对应日期。
 
+## 全量样本每批提交条数
+
+在 BD 部署目录的 `config/bd.env` 中设置 `BD_FULL_SAMPLE_BATCH_SIZE`，由这台 BD 发起的所有全量样本任务统一使用。默认每个写分区累计 100 条差异后提交一次，可配置为 1 至 10000 的整数。下面的设置让每个分区每 500 条提交一次。
+
+```bash
+BD_FULL_SAMPLE_BATCH_SIZE=500
+```
+
+同时更新 BD 服务和与集群版本匹配的 Spark 作业 JAR，重启 BD 后新发起的任务会使用这个值。全量任务会提交分区末尾剩余的记录。普通抽样和只存汇总继续按原策略运行，本次升级无需执行数据库迁移。
+
+按本次 `runId` 查看 Driver 日志中的 `phase=STAGE_FULL state=START`，其中 `batchSize` 是实际每批提交条数，`writerPartitions` 是本次写分区数。批量越大，每个写分区为待提交的差异行占用的内存也可能越多。
+
+如果全量任务在 `READ_FULL_SAMPLE_BATCH_SIZE` 阶段提示 `spark.compare.fullSampleBatchSize` 取值无效，请检查 `bd.env` 里的 `BD_FULL_SAMPLE_BATCH_SIZE`。
+
 ## 排查全量样本比对
 
 同时更新 BD 服务和与集群版本对应的 Spark 作业 JAR 后，新运行的全量样本任务会输出以下日志。本次日志改动无需执行数据库脚本或修改配置。阶段和进度使用 INFO 级别。

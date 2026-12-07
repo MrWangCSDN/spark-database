@@ -63,6 +63,8 @@ final class SparkFailureDiagnostics {
             }
             if(cause instanceof DailyResultPublisher.TaskDatabaseContextException) {
                 value.append(" [TASK_DATABASE_CONTEXT_INVALID 任务两侧连接快照无效]");
+            } else if(cause instanceof FullDifferenceStage.InvalidBatchSizeException) {
+                value.append(" [").append(cause.getMessage()).append(']');
             } else if(includeFieldMessage&&cause instanceof QueryFieldResolver.FieldResolutionException) {
                 String message=cause.getMessage();
                 if(message!=null) value.append("（").append(message.replace('\n',' ').replace('\r',' ')).append("）");

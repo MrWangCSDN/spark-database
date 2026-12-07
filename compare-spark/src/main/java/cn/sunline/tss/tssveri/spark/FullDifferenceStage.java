@@ -11,6 +11,27 @@ import java.util.*;
 
 /** A run owns private attempt rows until the driver atomically publishes Spark's winning partitions. */
 final class FullDifferenceStage {
+    static final String BATCH_SIZE_KEY = "spark.compare.fullSampleBatchSize";
+    static final int DEFAULT_BATCH_SIZE = 100;
+    private static final int MAX_BATCH_SIZE = 10_000;
+
+    static final class InvalidBatchSizeException extends IllegalArgumentException {
+        InvalidBatchSizeException() {
+            super(BATCH_SIZE_KEY + " 必须是 1 到 " + MAX_BATCH_SIZE + " 之间的整数");
+        }
+    }
+
+    static int parseBatchSize(String configured) {
+        int size;
+        try {
+            size = Integer.parseInt(configured.trim());
+        } catch (NumberFormatException error) {
+            throw new InvalidBatchSizeException();
+        }
+        if (size < 1 || size > MAX_BATCH_SIZE) throw new InvalidBatchSizeException();
+        return size;
+    }
+
     static final class PartitionManifest implements Serializable {
         final int partition;
         final long attempt;
@@ -52,15 +73,17 @@ final class FullDifferenceStage {
         private final Connection connection;
         private final PreparedStatement insert;
         private final FullPartitionProgress progress;
+        private final int batchSize;
         private long localNo;
         private int pending;
 
         Writer(Connection connection,String run,int partition,long attempt) throws SQLException {
-            this(connection,new FullPartitionProgress(run,partition,attempt));
+            this(connection,new FullPartitionProgress(run,partition,attempt),DEFAULT_BATCH_SIZE);
         }
 
-        Writer(Connection connection,FullPartitionProgress progress) throws SQLException {
+        Writer(Connection connection,FullPartitionProgress progress,int batchSize) throws SQLException {
             this.progress=progress;
+            this.batchSize=batchSize;
             this.connection=connection;
             connection.setAutoCommit(false);
             insert=connection.prepareStatement("""
@@ -91,7 +114,7 @@ final class FullDifferenceStage {
                 localNo=Math.incrementExact(localNo);
                 insert.setLong(4,localNo);
                 insert.addBatch();
-                if(++pending==100) flush();
+                if(++pending==batchSize) flush();
             }
         }
 

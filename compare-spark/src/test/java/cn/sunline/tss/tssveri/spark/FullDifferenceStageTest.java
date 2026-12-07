@@ -40,6 +40,35 @@ class FullDifferenceStageTest {
         return SampleRow.of(key,type,List.of(field),new String[]{"A"},new String[]{"B"},List.of(field));
     }
 
+    @Test void validatesBatchSizeAtBothBoundaries() {
+        assertEquals(1, FullDifferenceStage.parseBatchSize("1"));
+        assertEquals(10_000, FullDifferenceStage.parseBatchSize("10000"));
+        for (String invalid : List.of("0", "10001", "-1", "", "1.5", "invalid", "999999999999")) {
+            assertThrows(IllegalArgumentException.class, () -> FullDifferenceStage.parseBatchSize(invalid));
+        }
+    }
+
+    @Test void commitsConfiguredPhysicalRowBatchesThenFlushesRemainingRows() throws Exception {
+        String url = "jdbc:h2:mem:batch_" + UUID.randomUUID();
+        try (var observer = DriverManager.getConnection(url); var executor = DriverManager.getConnection(url)) {
+            schema(observer, url);
+            String run = UUID.randomUUID().toString();
+            FullDifferenceStage.start(observer, run, task(observer, "batch-size"));
+            var progress = new FullPartitionProgress(run, 0, 1);
+            String count = "SELECT COUNT(*) FROM TSS_BCOMP_FULL_STAGE_NEW";
+            try (var writer = new FullDifferenceStage.Writer(executor, progress, 3)) {
+                var sample = row("key", "4", "f");
+                var pattern = new FieldPattern(List.of("f"));
+                writer.append(sample, pattern, 2);
+                assertEquals(0, scalar(observer, count));
+                writer.append(sample, pattern, 5);
+                assertEquals(6, scalar(observer, count));
+                writer.flush();
+                assertEquals(7, scalar(observer, count));
+            }
+        }
+    }
+
     private static String publishDifference(Connection driver,String url,String batch) throws Exception {
         String[] args=task(driver,batch);
         String run=UUID.randomUUID().toString();

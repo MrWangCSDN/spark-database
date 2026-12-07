@@ -10,6 +10,9 @@ import org.apache.spark.sql.SparkSession;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.EOFException;
 import java.nio.file.Files;
@@ -70,12 +73,19 @@ class MetadataConnectionLifecycleTest {
         previousProperties.forEach((key,value)->{if(value==null)System.clearProperty(key);else System.setProperty(key,value);});
     }
 
-    @Test void publishesOnFreshConnectionAfterClosingMetadataScopesBeforeLongWork() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void publishesOnFreshConnectionAfterClosingMetadataScopesBeforeLongWork(int sampleLimit) throws Exception {
         // The startup connection deterministically gets EOF if publication reuses it.
+        setBatchSize("ignored-invalid-setting");
+        execute("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=" + sampleLimit);
+        execute("INSERT INTO PHASE_OLD VALUES('2','first'),('3','second')");
         SparkHandlerTable.main(arguments());
 
         assertEquals("3",value("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW"));
         assertEquals("1",value("SELECT MATCHED_COUNT FROM TSS_BCOMP_RESULT_NEW"));
+        assertEquals("2", value("SELECT ONLY_ORIGIN_COUNT FROM TSS_BCOMP_RESULT_NEW"));
+        assertEquals(Integer.toString(sampleLimit), value("SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW"));
         assertEquals(1,scenario.publications.get());
         assertTrue(scenario.sourceCounts.get()>=2,"Both source COUNTs must run");
         assertTrue(scenario.distributedReads.get()>0,"Real Spark JDBC tasks must read the sources");
@@ -89,7 +99,11 @@ class MetadataConnectionLifecycleTest {
         assertTrue(fullSampleMessages().isEmpty());
     }
 
-    @Test void fullRunUsesPublishedArchiveIdFromStoragePreparationThroughCompletion() throws Exception {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = {"500"})
+    void fullRunUsesPublishedArchiveIdFromStoragePreparationThroughCompletion(String batchSize) throws Exception {
+        if (batchSize != null) setBatchSize(batchSize);
         execute("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=-1");
         execute("INSERT INTO PHASE_OLD VALUES('2','sample-secret')");
         SparkHandlerTable.main(arguments());
@@ -101,10 +115,30 @@ class MetadataConnectionLifecycleTest {
         assertTrue(messages.stream().allMatch(m -> m.contains("fullSample runId=" + run + " ")));
         assertTrue(messages.get(0).contains("bcompIndex=1 "));
         assertTrue(messages.get(0).contains("table=TSS_BCOMP_FD_1"));
+        String expectedBatchSize = batchSize == null ? "100" : batchSize;
+        assertTrue(messages.stream().anyMatch(m -> m.contains("phase=STAGE_FULL state=START") && m.endsWith("batchSize=" + expectedBatchSize)));
         assertTrue(messages.stream().anyMatch(m -> m.contains("phase=STAGE_WINNER state=DONE") && m.contains("onlyOrigin=1 ")));
         assertTrue(messages.stream().anyMatch(m -> m.contains("phase=CLEANUP_STAGE state=DONE")));
         assertTrue(messages.get(messages.size()-1).contains("phase=COMPLETE state=DONE"));
         assertTrue(messages.stream().noneMatch(m -> m.contains("sample-secret") || m.contains("jdbc:")));
+    }
+
+    @Test void invalidFullSampleBatchSizeFailsBeforeWorkAndReportsControlledReason() throws Exception {
+        execute("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=-1");
+        setBatchSize("sensitive-invalid-value");
+        assertThrows(IllegalArgumentException.class, () -> SparkHandlerTable.main(arguments()));
+
+        assertEquals(0, scenario.sourceCounts.get());
+        assertEquals("4", value("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW"));
+        String reason = value("SELECT FTASK_REASON FROM TSS_BCOMP_TASK_NEW");
+        assertTrue(reason.contains("spark.compare.fullSampleBatchSize"));
+        assertTrue(reason.contains("10000"));
+        assertFalse(reason.contains("sensitive-invalid-value"));
+    }
+
+    private void setBatchSize(String value) {
+        String key = "spark.compare.fullSampleBatchSize";
+        previousProperties.put(key, System.setProperty(key, value));
     }
 
     @Test void invalidFullSampleTableReportsSameRunAndSafeStructureCheckInTaskAndLog() throws Exception {

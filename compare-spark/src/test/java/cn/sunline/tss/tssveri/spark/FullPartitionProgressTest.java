@@ -9,6 +9,8 @@ import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.sql.DriverManager;
 import java.sql.SQLException;
@@ -52,7 +54,9 @@ class FullPartitionProgressTest {
         assertTrue(messages.get(1).contains("partition=2 attempt=7 operation=COMPARE groupsCompared=1 matchedRows=980 committedRows=0"));
     }
 
-    @Test void failedBatchDoesNotIncludeUnconfirmedRowsOrLeakApplicationSqlOrData() throws Exception {
+    @ParameterizedTest
+    @ValueSource(ints = {60, 100})
+    void failedBatchDoesNotIncludeUnconfirmedRowsOrLeakApplicationSqlOrData(int batchSize) throws Exception {
         var progress=new FullPartitionProgress("run-failed",0,8);
         try(var c=DriverManager.getConnection("jdbc:h2:mem:stage_progress");var setup=c.createStatement()) {
             setup.execute("""
@@ -62,16 +66,16 @@ class FullPartitionProgressTest {
                 """);
             var row=SampleRow.of("secret-key","3",List.of("field"),new String[]{"secret-value"},null,List.of());
             SQLException failure;
-            try(var writer=new FullDifferenceStage.Writer(c,progress)) {
+            try(var writer=new FullDifferenceStage.Writer(c,progress,batchSize)) {
                 failure=assertThrows(SQLException.class,()->writer.append(row,null,200));
             }
             progress.failed(failure);
             try(var result=setup.executeQuery("SELECT COUNT(*) FROM TSS_BCOMP_FULL_STAGE_NEW")) {
-                result.next();assertEquals(100,result.getLong(1));
+                result.next();assertEquals(batchSize,result.getLong(1));
             }
         }
         assertTrue(messages.stream().anyMatch(text->text.contains("state=FAILED partition=0 attempt=8 operation=EXECUTE_BATCH")
-                && text.contains("committedRows=100") && text.contains("SQLSTATE=")));
+                && text.contains("committedRows="+batchSize+" ") && text.contains("SQLSTATE=")));
         for(String message:messages) {
             assertFalse(message.contains("secret-"));
             assertFalse(message.contains("INSERT"));
