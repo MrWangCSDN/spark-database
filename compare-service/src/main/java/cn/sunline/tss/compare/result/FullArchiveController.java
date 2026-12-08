@@ -4,13 +4,17 @@ import cn.sunline.tss.compare.api.*;
 import cn.sunline.tss.compare.storage.FullSampleStorageStatus;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.*;
 import org.springframework.web.bind.annotation.*;
 import java.util.*;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api/full-archives")
 public class FullArchiveController {
+    private static final Logger log=LoggerFactory.getLogger(FullArchiveController.class);
     private final FullArchiveRepository repository;
     private final RecordQueryService queries;
     private final RecordQueryController parser;
@@ -35,7 +39,21 @@ public class FullArchiveController {
         if(!Set.of("2","3","4","5").contains(type))throw invalid();
         if(patternId!=null&&(!"4".equals(type)||!patternId.matches("[a-f0-9]{64}")))throw invalid();
         if(filterId==null&&!"remaining".equals(view))throw invalid();
-        return repository.samples(runId,type,repository.effectiveFilter(runId,filterId,false),view,patternId,page,size,afterDiffNo);
+        long started=System.nanoTime();
+        long filterReady=0;
+        try {
+            String effective=repository.effectiveFilter(runId,filterId,false);
+            filterReady=System.nanoTime();
+            return repository.samples(runId,type,effective,view,patternId,page,size,afterDiffNo);
+        } finally {
+            long ended=System.nanoTime();
+            long elapsed=TimeUnit.NANOSECONDS.toMillis(ended-started);
+            if(elapsed>=1000) {
+                long filterMs=TimeUnit.NANOSECONDS.toMillis((filterReady==0 ? ended : filterReady)-started);
+                log.info("resultBrowseSlow endpoint=archive-differences page={} cursor={} view={} type={} pattern={} filterMs={} elapsedMs={}",
+                    page,afterDiffNo!=null,view,type,patternId!=null,filterMs,elapsed);
+            }
+        }
     }
     @GetMapping("/{runId}/duplicate-keys") DuplicateKeys.Groups duplicateGroups(@PathVariable String runId,
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,

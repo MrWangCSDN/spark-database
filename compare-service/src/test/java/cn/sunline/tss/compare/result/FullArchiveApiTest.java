@@ -4,6 +4,8 @@ import cn.sunline.tss.compare.api.ApiExceptionHandler;
 import cn.sunline.tss.compare.metadata.*;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.*;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.AbstractDataSource;
@@ -137,13 +139,7 @@ class FullArchiveApiTest {
     @Test void sparseDedicatedPagesSeekByLongIdWithoutRecountingOrJoiningAnUnchangedFilter() throws Exception {
         record("run2",300,"[\"amount\",\"name\"]");
         record("run2",2147483650L,"[\"amount\",\"name\"]");
-        try(var connection=source.getConnection()) {
-            cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,34);
-        }
-        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1,QUERY_CONTEXT_JSON=? WHERE RUN_ID='run2'",
-            "{\"version\":1,\"fields\":[{\"name\":\"amount\",\"comparisonType\":\"2\"},{\"name\":\"name\",\"comparisonType\":\"1\"}]}");
-        jdbc.update("INSERT INTO TSS_BCOMP_FD_34 SELECT * FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID='run2'");
-        jdbc.update("UPDATE TSS_BCOMP_FD_34 SET ORIGIN_ROW_JSON='[\"1\",\"a\"]',DESTINATION_ROW_JSON='[\"1.1\",\"b\"]'");
+        prepareDedicatedRun2();
         String filter=archives.effectiveFilter("run2",null,false);
         var queries=new ArrayList<String>();
         var observed=observedQueries(queries::add);
@@ -166,6 +162,53 @@ class FullArchiveApiTest {
             .param("afterDiffNo","2147483650")).andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(0))
             .andExpect(jsonPath("$.total").value(3));
         mvc.perform(get("/api/full-archives/run2/differences").param("type","4").param("afterDiffNo","-1")).andExpect(status().isBadRequest());
+    }
+
+    @ParameterizedTest @ValueSource(booleans={true,false})
+    void remainingGroupCanBypassFilterRowsOnlyWhenItCoversTheCategory(boolean wholeCategory) throws Exception {
+        record("run2",300,"[\"amount\",\"name\"]");
+        record("run2",2147483650L,"[\"name\",\"amount\"]");
+        if(!wholeCategory)record("run2",400,"[\"name\"]");
+        prepareDedicatedRun2();
+        String filter=archives.effectiveFilter("run2",null,false);
+        var queries=new ArrayList<String>();
+        var observed=observedQueries(queries::add);
+        // The filter hashes sorted field names independently of the original Spark pattern ID.
+        String remainingPattern=archives.patterns("run2",filter,"remaining").get(0).patternId();
+        assertThat(remainingPattern).isNotEqualTo("a".repeat(64));
+        var grouped=observed.samples("run2","4",filter,"remaining",remainingPattern,1,1,300L);
+        assertThat(grouped.total()).isEqualTo(3);
+        assertThat(grouped.items()).extracting(DailyResultRepository.Sample::sampleNo).containsExactly(2147483650L);
+        assertThat(grouped.items().get(0).detail().path("queryFields").toString()).isEqualTo("[\"amount\",\"name\"]");
+        assertThat(queries).filteredOn(sql->sql.contains("FROM TSS_BCOMP_FILTER_PATTERN_NEW")).hasSize(1);
+        var rowSql=queries.stream().filter(sql->sql.contains("TSS_BCOMP_FD_34")).findFirst().orElseThrow();
+        if(wholeCategory) {
+            assertThat(rowSql).contains("r.DIFF_NO>?").doesNotContain("TSS_BCOMP_FILTER_DETAIL_NEW","PATTERN_ID"," OFFSET ");
+        } else {
+            assertThat(rowSql).containsSubsequence("FROM (SELECT f.DIFF_NO FROM TSS_BCOMP_FILTER_DETAIL_NEW f",
+                "f.REMAINING_PATTERN_ID=?", "f.DIFF_NO>?", "ORDER BY f.DIFF_NO FETCH FIRST ? ROWS ONLY)",
+                "JOIN TSS_BCOMP_FD_34 r ON r.RUN_ID=? AND r.DIFF_NO=p.DIFF_NO").doesNotContain(" OFFSET ");
+        }
+        for(var dbType:MetadataDbType.values()) {
+            var repository=new FullArchiveRepository(source,new ObjectMapper(),MetadataSqlDialect.forType(dbType),CLOCK);
+            var third=repository.samples("run2","4",filter,"remaining",remainingPattern,2,1);
+            assertThat(third.items()).extracting(DailyResultRepository.Sample::sampleNo).containsExactly(2147483650L);
+        }
+        queries.clear();
+        var unknown=observed.samples("run2","4",filter,"remaining","f".repeat(64),0,10);
+        assertThat(unknown.total()).isZero();
+        assertThat(unknown.items()).isEmpty();
+        assertThat(queries).noneMatch(sql->sql.contains("TSS_BCOMP_FD_34"));
+    }
+
+    private void prepareDedicatedRun2() throws SQLException {
+        try(var connection=source.getConnection()) {
+            cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,34);
+        }
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1,QUERY_CONTEXT_JSON=? WHERE RUN_ID='run2'",
+            "{\"version\":1,\"fields\":[{\"name\":\"amount\",\"comparisonType\":\"2\"},{\"name\":\"name\",\"comparisonType\":\"1\"}]}");
+        jdbc.update("INSERT INTO TSS_BCOMP_FD_34 SELECT * FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID='run2'");
+        jdbc.update("UPDATE TSS_BCOMP_FD_34 SET ORIGIN_ROW_JSON='[\"1\",\"a\"]',DESTINATION_ROW_JSON='[\"1.1\",\"b\"]'");
     }
 
     @Test void queryContextCanReadTheArchiveSnapshotWhileCleanupRemovesTheOriginal() {

@@ -315,14 +315,15 @@ public class DailyResultRepository {
                 total=counts.get(0);
             } else total=switch(type) { case "2" -> summary.destinationSamples();case "3" -> summary.originSamples();case "5" -> summary.duplicateSamples();default -> summary.differentSamples(); };
             String sql="SELECT COMP_INDEX_STR,DETAIL_JSON,SAMPLE_NO FROM TSS_BCOMP_DTL_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND LINE_RESULT=?"
-                +(patternId==null?"":" AND PATTERN_ID=?")+" ORDER BY SAMPLE_NO";
-            var pageSql=dialect.page(sql,Math.multiplyExact(page,size),size);
+                +(patternId==null?"":" AND PATTERN_ID=?")+(afterDiffNo==null?"":" AND SAMPLE_NO>?")+" ORDER BY SAMPLE_NO";
+            var pageSql=afterDiffNo==null && page>0 ? dialect.page(sql,Math.multiplyExact(page,size),size) : dialect.limit(sql,size);
             RowMapper<Sample> mapper=(rs,n)->{
                 try { return new Sample(rs.getString(1),json.readTree(rs.getString(2)),rs.getLong(3)); }
                 catch(java.io.IOException e){ throw new java.sql.SQLException("差异样本格式错误",e); }
             };
             var pageParams=new ArrayList<Object>();pageParams.add(index);pageParams.add(date);pageParams.add(type);
             if(patternId!=null) pageParams.add(patternId);
+            if(afterDiffNo!=null) pageParams.add(afterDiffNo);
             pageParams.addAll(pageSql.parameters());
             List<Sample> rows=jdbc.query(pageSql.sql(),mapper,pageParams.toArray());
             return new Samples(summary,rows,page,size,total);

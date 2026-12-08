@@ -9,6 +9,8 @@ import cn.sunline.tss.compare.storage.FullSampleTables;
 import cn.sunline.tss.compare.storage.FullSampleStorageStatus;
 import com.fasterxml.jackson.databind.*;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.*;
@@ -16,6 +18,7 @@ import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.stereotype.Repository;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.springframework.util.StopWatch;
 import javax.sql.DataSource;
 import java.time.Clock;
 import java.util.*;
@@ -23,6 +26,7 @@ import java.util.*;
 /** Immutable published archives; all derived views are joined to a specific completed filter version. */
 @Repository
 public class FullArchiveRepository {
+    private static final Logger log=LoggerFactory.getLogger(FullArchiveRepository.class);
     private static final String ARCHIVE_BY_ID=" FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?";
     private static final int MAX_EXACT_PATTERNS=127;
     private final JdbcTemplate jdbc;
@@ -135,55 +139,97 @@ public class FullArchiveRepository {
     }
 
     public DailyResultRepository.Samples samples(String runId,String type,String filterId,String view,String patternId,long page,int size,Long afterDiffNo) {
-        return transaction.execute(status->{
-            var archive=find(runId);
-            var header=archive.summary();
-            FilterSummary snapshot=null;
-            if(archive.storageVersion()==1 && filterId!=null) {
-                var pinned=filters.pinned(runId,archive.recordTable(),header.bcompIndex(),filterId);
-                header=header.withCurrent(pinned);
-                snapshot=pinned.requireSummary();
-            } else requireFilter(runId,filterId);
-            boolean remaining=filterId!=null&&"remaining".equals(view);
-            boolean projectRemainingFields=remaining&&"4".equals(type);
-            // A COMPLETE snapshot covers every row of the immutable archive. With zero rule hits
-            // the original fields are also the remaining fields; use the stored projection directly.
-            boolean readOriginal=snapshot!=null && ("all".equals(view)
-                || remaining && snapshot.hitRowCount()==0 && patternId==null);
-            boolean joinFilter=filterId!=null && !readOriginal;
-            var sql=new StringBuilder(" FROM ").append(archive.recordTable()).append(" r");
-            var args=new ArrayList<Object>();
+        var timer=new StopWatch();
+        timer.start("snapshotMs");
+        try {
+            return transaction.execute(status->readSamplePage(runId,type,filterId,view,patternId,page,size,afterDiffNo,timer));
+        } finally {
+            timer.stop();
+            if(timer.getTotalTimeMillis()>=1000) {
+                var times=new StringJoiner(" ");
+                for(var phase:timer.getTaskInfo()) times.add(phase.getTaskName()+"="+phase.getTimeMillis());
+                log.info("resultBrowseSlow endpoint=archive-page page={} size={} cursor={} view={} type={} pattern={} {} elapsedMs={}",
+                    page,size,afterDiffNo!=null,view,type,patternId!=null,times,timer.getTotalTimeMillis());
+            }
+        }
+    }
+
+    private DailyResultRepository.Samples readSamplePage(String runId,String type,String filterId,String view,String patternId,
+                                                         long page,int size,Long afterDiffNo,StopWatch timer) {
+        var archive=find(runId);
+        var header=archive.summary();
+        FilterSummary snapshot=null;
+        if(archive.storageVersion()==1 && filterId!=null) {
+            var pinned=filters.pinned(runId,archive.recordTable(),header.bcompIndex(),filterId);
+            header=header.withCurrent(pinned);
+            snapshot=pinned.requireSummary();
+        } else requireFilter(runId,filterId);
+        timer.stop();
+        timer.start("totalMs");
+        boolean remaining=filterId!=null&&"remaining".equals(view);
+        boolean projectRemainingFields=remaining&&"4".equals(type);
+        Long savedTotal=null;
+        if(snapshot!=null && patternId==null) {
+            savedTotal=snapshot.sampleCount(type,view);
+        } else if(snapshot!=null && remaining) {
+            savedTotal=jdbc.queryForObject("SELECT COALESCE(MAX(DIFFERENT_COUNT),0) FROM TSS_BCOMP_FILTER_PATTERN_NEW WHERE FILTER_ID=? AND PATTERN_ID=?",Long.class,filterId,patternId);
+        }
+        // In a completed zero-hit version, a group covering the entire category cannot narrow the page.
+        boolean unchangedCategory=snapshot!=null && remaining && snapshot.hitRowCount()==0
+            && (patternId==null || savedTotal!=null && savedTotal>0 && savedTotal==snapshot.sampleCount(type,view));
+        boolean readOriginal=unchangedCategory || snapshot!=null && "all".equals(view);
+        boolean joinFilter=filterId!=null && !readOriginal;
+        // Remaining patterns belong to the filter version. An original/excluded pattern belongs to r.
+        boolean pageFromFilter=joinFilter && (remaining || patternId==null);
+        var sql=new StringBuilder();
+        var args=new ArrayList<Object>();
+        if(pageFromFilter) {
+            sql.append(" FROM TSS_BCOMP_FILTER_DETAIL_NEW f WHERE f.FILTER_ID=? AND f.LINE_RESULT=?");
+            args.add(filterId);
+        } else {
+            sql.append(" FROM ").append(archive.recordTable()).append(" r");
             if(joinFilter){sql.append(" JOIN TSS_BCOMP_FILTER_DETAIL_NEW f ON f.DIFF_NO=r.DIFF_NO AND f.LINE_RESULT=r.LINE_RESULT AND f.FILTER_ID=?");args.add(filterId);}
-            sql.append(" WHERE r.RUN_ID=? AND r.LINE_RESULT=?");args.add(runId);args.add(type);
-            if(joinFilter&&!"all".equals(view)){sql.append(" AND f.EXCLUDED_FLAG=?");args.add("excluded".equals(view)?"1":"0");}
-            if(patternId!=null){sql.append(remaining?" AND f.REMAINING_PATTERN_ID=?":" AND r.PATTERN_ID=?");args.add(patternId);}
-            long total;
-            if(snapshot!=null && patternId==null) {
-                total=snapshot.sampleCount(type,view);
-            } else if(snapshot!=null && remaining) {
-                total=jdbc.queryForObject("SELECT COALESCE(MAX(DIFFERENT_COUNT),0) FROM TSS_BCOMP_FILTER_PATTERN_NEW WHERE FILTER_ID=? AND PATTERN_ID=?",Long.class,filterId,patternId);
-            } else {
-                total=jdbc.queryForObject("SELECT COUNT(*)"+sql,Long.class,args.toArray());
+            sql.append(" WHERE r.RUN_ID=? AND r.LINE_RESULT=?");
+            args.add(runId);
+        }
+        args.add(type);
+        if(joinFilter&&!"all".equals(view)){sql.append(" AND f.EXCLUDED_FLAG=?");args.add("excluded".equals(view)?"1":"0");}
+        if(patternId!=null && !unchangedCategory){sql.append(remaining?" AND f.REMAINING_PATTERN_ID=?":" AND r.PATTERN_ID=?");args.add(patternId);}
+        long total=savedTotal!=null?savedTotal:jdbc.queryForObject("SELECT COUNT(*)"+sql,Long.class,args.toArray());
+        if(total==0)return new DailyResultRepository.Samples(header,List.of(),page,size,0);
+        timer.stop();
+        timer.start("rowsMs");
+        String pageKey=pageFromFilter?"f.DIFF_NO":"r.DIFF_NO";
+        if(afterDiffNo!=null) {
+            sql.append(" AND ").append(pageKey).append(">?");args.add(afterDiffNo);
+            if(joinFilter && !pageFromFilter){sql.append(" AND f.DIFF_NO>?");args.add(afterDiffNo);}
+        }
+        String projection=projectRemainingFields ? (joinFilter?",f.REMAINING_FIELDS_JSON":",r.FIELDS_JSON") : "";
+        String columns="r.COMP_INDEX_STR,r.DETAIL_JSON,r.DIFF_NO"+projection;
+        String select="SELECT "+(pageFromFilter?pageKey:columns)+sql+" ORDER BY "+pageKey;
+        var pageSql=afterDiffNo==null && page>0 ? dialect.page(select,Math.multiplyExact(page,size),size) : dialect.limit(select,size);
+        args.addAll(pageSql.parameters());
+        String rowsSql=pageSql.sql();
+        if(pageFromFilter) {
+            // Limit the index-only candidate set before looking up wide rows or retained-field JSON.
+            rowsSql="SELECT "+columns+" FROM ("+rowsSql+") p JOIN "+archive.recordTable()
+                +" r ON r.RUN_ID=? AND r.DIFF_NO=p.DIFF_NO AND r.LINE_RESULT=?";
+            args.add(runId);args.add(type);
+            if(projectRemainingFields) {
+                rowsSql+=" JOIN TSS_BCOMP_FILTER_DETAIL_NEW f ON f.FILTER_ID=? AND f.DIFF_NO=p.DIFF_NO";
+                args.add(filterId);
             }
-            if(total==0)return new DailyResultRepository.Samples(header,List.of(),page,size,0);
-            if(afterDiffNo!=null) {
-                sql.append(" AND r.DIFF_NO>?");args.add(afterDiffNo);
-                if(joinFilter){sql.append(" AND f.DIFF_NO>?");args.add(afterDiffNo);}
+            rowsSql+=" ORDER BY p.DIFF_NO";
+        }
+        List<DailyResultRepository.Sample> rows=jdbc.query(rowsSql,(rs,n)->{
+            JsonNode detail=read(rs.getString(2));
+            if(projectRemainingFields) {
+                var kept=fields(rs.getString(4));
+                detail=project(detail,joinFilter ? kept : List.copyOf(new TreeSet<>(kept)));
             }
-            String projection=projectRemainingFields ? (joinFilter?",f.REMAINING_FIELDS_JSON":",r.FIELDS_JSON") : "";
-            String select="SELECT r.COMP_INDEX_STR,r.DETAIL_JSON,r.DIFF_NO"+projection+sql+" ORDER BY r.DIFF_NO";
-            var pageSql=afterDiffNo==null && page>0 ? dialect.page(select,Math.multiplyExact(page,size),size) : dialect.limit(select,size);
-            args.addAll(pageSql.parameters());
-            List<DailyResultRepository.Sample> rows=jdbc.query(pageSql.sql(),(rs,n)->{
-                JsonNode detail=read(rs.getString(2));
-                if(projectRemainingFields) {
-                    var kept=fields(rs.getString(4));
-                    detail=project(detail,joinFilter ? kept : List.copyOf(new TreeSet<>(kept)));
-                }
-                return new DailyResultRepository.Sample(rs.getString(1),detail,rs.getLong(3));
-            },args.toArray());
-            return new DailyResultRepository.Samples(header,rows,page,size,total);
-        });
+            return new DailyResultRepository.Sample(rs.getString(1),detail,rs.getLong(3));
+        },args.toArray());
+        return new DailyResultRepository.Samples(header,rows,page,size,total);
     }
     private DuplicateKeys duplicateKeys(String run,String filter,String view) {
         var archive=find(run);requireFilter(run,filter);
@@ -206,8 +252,7 @@ public class FullArchiveRepository {
     }
 
     private JsonNode project(JsonNode original,List<String> remaining) {
-        if(!(original instanceof ObjectNode))throw corrupt();
-        ObjectNode detail=original.deepCopy();
+        if(!(original instanceof ObjectNode detail))throw corrupt();
         var output=json.createArrayNode();
         for(var field:original.path("fields"))if(remaining.contains(field.path("name").asText()))output.add(field);
         detail.set("fields",output);

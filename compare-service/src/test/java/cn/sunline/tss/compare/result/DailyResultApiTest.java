@@ -115,6 +115,40 @@ class DailyResultApiTest {
             .andExpect(jsonPath("$[0].collapsedPatternCount").value(2_999_999_999L));
     }
 
+    @Test void legacyFullSamplesSeekByLongSampleNumberWithinTheSelectedPattern() throws Exception {
+        String path="/api/results/1/20260920/differences";
+        String pattern="a".repeat(64), otherPattern="b".repeat(64);
+        long anchor=3_000_000_000L;
+        jdbc.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAIL_LIMIT=-1,MATCHED_COUNT=0,DIFFERENT_COUNT=5,DIFFERENT_SAMPLES=5");
+        jdbc.update("INSERT INTO TSS_BCOMP_FIELD_DIFF_NEW VALUES(1,'20260920','v1',?,'[\"a\"]',4,4,1)",pattern);
+        for (long offset : new long[]{0,2,3,7,11}) {
+            jdbc.update("""
+                INSERT INTO TSS_BCOMP_DTL_NEW(BCOMP_INDEX,RESULT_DATE,LINE_RESULT,SAMPLE_NO,COMP_INDEX_STR,DETAIL_JSON,PATTERN_ID)
+                VALUES(1,'20260920','4',?,'key','{}',?)
+                """,anchor+offset,offset==2?otherPattern:pattern);
+        }
+        mvc.perform(get(path).param("type","4").param("version","v1").param("size","1").param("afterDiffNo",String.valueOf(anchor)))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(anchor+2))
+            .andExpect(jsonPath("$.total").value(5));
+        var previousPage=get(path).param("type","4").param("version","v1").param("size","1")
+            .param("patternId",pattern).param("page","1").param("afterDiffNo",String.valueOf(anchor));
+        mvc.perform(previousPage)
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(anchor+3))
+            .andExpect(jsonPath("$.total").value(4));
+        mvc.perform(get(path).param("type","4").param("version","v1").param("size","1").param("patternId",pattern)
+            .param("page","2").param("afterDiffNo",String.valueOf(anchor+3)))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(anchor+7));
+        mvc.perform(previousPage)
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(anchor+3));
+        mvc.perform(get(path).param("type","4").param("version","v1").param("size","2").param("patternId",pattern)
+            .param("afterDiffNo",String.valueOf(anchor+2)))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[*].sampleNo").value(contains(anchor+3,anchor+7)));
+        mvc.perform(get(path).param("type","4").param("version","v1").param("size","1").param("page","1"))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.items[0].sampleNo").value(anchor+2));
+        mvc.perform(get(path).param("type","4").param("version","old").param("afterDiffNo",String.valueOf(anchor)))
+            .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("RESULT_REPLACED"));
+    }
+
     @Test void stageMaintenanceOnlyReclaimsRunsWhoseTaskHasFinishedOrDisappeared() {
         for(String batch:java.util.List.of("active","finished","missing")) {
             jdbc.update("INSERT INTO TSS_BCOMP_FULL_RUN_NEW VALUES(?,1,'20260920',?,'D','20000101000000')",batch,batch);
