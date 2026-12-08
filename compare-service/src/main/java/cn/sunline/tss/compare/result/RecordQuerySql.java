@@ -20,6 +20,7 @@ import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.TableFunction;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.function.UnaryOperator;
 import java.util.HashSet;
@@ -157,39 +158,52 @@ final class RecordQuerySql {
     record Lookup(List<Identifier> table, List<Identifier> keys, Set<String> differentColumns) {}
 
     // Compare identifiers using the business driver's casing, including quoted Axon result_q labels.
-    record Names(UnaryOperator<String> foldUnquoted, boolean mysql, String catalog, String schema) {
+    @FunctionalInterface
+    interface VisibleSchema {
+        String forTable(String storedName) throws SQLException, QueryFailure;
+    }
+
+    record Names(UnaryOperator<String> foldUnquoted, boolean mysql, String catalog, String schema,
+                 VisibleSchema searchPath) {
         String stored(Identifier id) { return id.quoted()?id.text():foldUnquoted.apply(id.text()); }
         String column(Identifier id) {
             String name=stored(id);
             return mysql?name.toLowerCase(Locale.ROOT):name;
         }
-        private List<String> qualifiedTable(List<Identifier> table) {
+        String schemaFor(String storedName) throws SQLException, QueryFailure {
+            return searchPath==null?schema:searchPath.forTable(storedName);
+        }
+
+        private List<String> qualifiedTable(List<Identifier> table) throws SQLException, QueryFailure {
             var parts=new ArrayList<>(table.stream().map(this::stored).toList());
-            if (parts.size()==1) parts.add(0,mysql?catalog:schema);
+            if (parts.size()==1) parts.add(0,mysql?catalog:schemaFor(parts.get(0)));
             if (!mysql && parts.size()==2) parts.add(0,catalog);
             return parts;
         }
     }
 
     static Lookup lookup(PlainSelect root, Side side, boolean origin, List<Field> keys,
-                         List<Field> differences, Names names) throws QueryFailure {
+                         List<Field> differences, Names names) throws QueryFailure, SQLException {
         var source=SingleTableSource.from(root,side.columns().size(),names);
         var table=new ArrayList<Identifier>();
         var columns=new ArrayList<Identifier>();
         if (side.explicitLookup()) {
             var keyNames=new HashSet<String>();
             keys.forEach(key -> keyNames.add(key.name()));
-            if (side.lookup()==null || !side.lookup().validFor(keyNames)) throw QueryFailure.mappingRequired();
+            if (side.lookup()==null || !side.lookup().validFor(keyNames)) throw new QueryFailure("LOOKUP_MAPPING_REQUIRED",
+                "本次核对保存的物理表回查映射不完整，请在核对配置中填写主表和全部核对键后重新核对");
             for (String part : side.lookup().table().split("\\."))
                 table.add(Identifier.parse(part));
             for (Field key : keys)
                 columns.add(Identifier.parse(side.lookup().keys().get(key.name())));
         } else {
-            if (source==null) throw QueryFailure.mappingRequired();
+            if (source==null) throw new QueryFailure("LOOKUP_MAPPING_REQUIRED",
+                "无法从本次核对 SQL 确定唯一物理主表，请配置物理表回查映射后重新核对");
             table.addAll(source.table());
             for (Field key : keys) {
                 var column=source.trace(side,origin,key,names,false);
-                if (column==null) throw QueryFailure.mappingRequired();
+                if (column==null) throw new QueryFailure("LOOKUP_MAPPING_REQUIRED",
+                    "核对键 "+key.name()+" 无法对应到主表的直接列，请配置物理表回查映射后重新核对");
                 columns.add(column);
             }
         }
@@ -197,7 +211,8 @@ final class RecordQuerySql {
         for (int i=0;i<keys.size();i++) {
             if (differences.contains(keys.get(i))) highlights.add(names.column(columns.get(i)));
         }
-        if (source!=null && names.qualifiedTable(source.table()).equals(names.qualifiedTable(table))) {
+        if (source!=null && (!side.explicitLookup()
+            || names.qualifiedTable(source.table()).equals(names.qualifiedTable(table)))) {
             for (Field diff : differences) {
                 if (diff.key()) continue;
                 try {
@@ -211,22 +226,24 @@ final class RecordQuerySql {
         return new Lookup(List.copyOf(table),List.copyOf(columns),Set.copyOf(highlights));
     }
 
-    /** A chain of projections from the frozen SELECT * to one physical table. */
+    /** Follow the FROM side of a projection only while its column ownership is unambiguous. */
     private record SingleTableSource(List<Identifier> table,List<PlainSelect> layers,int width) {
         static SingleTableSource from(PlainSelect root,int width,Names names) {
             var layers=new ArrayList<PlainSelect>();
             PlainSelect select=root;
             try {
-                while (!ambiguous(select)) {
+                while (empty(select.getWithItemsList()) && empty(select.getLateralViews()) && select.getOracleHierarchical()==null) {
                     var from=select.getFromItem();
                     if (from==null || aliasColumns(from.getAlias()) || from.getPivot()!=null || from.getUnPivot()!=null)
                         return null;
+                    boolean joined=!empty(select.getJoins());
+                    if (joined && !traceableMainTable(select,names)) return null;
                     var items=select.getSelectItems();
                     if (items==null || items.isEmpty()) return null;
                     for (var item : items) {
                         if (item.getExpression() instanceof AllColumns all && (items.size()!=1
                             || !empty(all.getExceptColumns()) || !empty(all.getReplaceExpressions())
-                            || (all instanceof AllTableColumns q && !refersTo(q.getTable(),from,names)))) return null;
+                            || (all instanceof AllTableColumns q ? !refersTo(q.getTable(),from,names) : joined))) return null;
                     }
                     layers.add(select);
                     if (from instanceof Table physical) return new SingleTableSource(tableName(physical),layers,width);
@@ -251,7 +268,9 @@ final class RecordQuerySql {
                 if (item==null) return null;
                 var expression=item.getExpression();
                 if (allowTransform) expression=highlightInput(expression);
-                if (!(expression instanceof Column column) || !refersTo(column.getTable(),layer.getFromItem(),names)) return null;
+                if (!(expression instanceof Column column)) return null;
+                if (!empty(layer.getJoins()) && (column.getTable()==null || column.getTable().getName()==null)) return null;
+                if (!refersTo(column.getTable(),layer.getFromItem(),names)) return null;
                 label=Identifier.parse(column.getColumnName());
                 position=-1; // Inner projections may be reordered or omit columns.
             }
@@ -284,9 +303,14 @@ final class RecordQuerySql {
         }
     }
 
-    private static boolean ambiguous(PlainSelect select) {
-        return !empty(select.getJoins()) || !empty(select.getWithItemsList())
-            || !empty(select.getLateralViews()) || select.getOracleHierarchical()!=null;
+    private static boolean traceableMainTable(PlainSelect select,Names names) throws QueryFailure {
+        if (!(select.getFromItem() instanceof Table main)) return false;
+        for (var join : select.getJoins()) {
+            // A RIGHT/FULL join can manufacture a NULL main key. A self join has two possible main roles.
+            if ((!join.isInnerJoin() && !join.isLeft()) || !(join.getRightItem() instanceof Table other)
+                || sameIdentifier(main.getName(),other.getName(),names)) return false;
+        }
+        return true;
     }
 
     private static List<Identifier> tableName(Table table) throws QueryFailure {

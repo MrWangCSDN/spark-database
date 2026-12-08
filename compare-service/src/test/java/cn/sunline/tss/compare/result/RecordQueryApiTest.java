@@ -266,6 +266,33 @@ class RecordQueryApiTest {
         }
     }
 
+    @Test void filteringJoinsTraceOnlyQualifiedKeysAndDifferencesOfTheMainTable() throws Exception {
+        for (String database : new String[]{"origin","dest"}) {
+            try (var connection=DriverManager.getConnection("jdbc:h2:"+dir.resolve(database),"sa","rotated");
+                 var statement=connection.createStatement()) {
+                statement.execute("CREATE TABLE scope_filter(active INTEGER,amount INTEGER)");
+                statement.execute("INSERT INTO scope_filter VALUES(1,77)");
+            }
+        }
+        String joined=" FROM records a LEFT JOIN scope_filter f ON a.active=f.active";
+        source("origin","(SELECT q.account AS business_code,q.seq,q.amount FROM (SELECT a.code AS account,a.seq,a.amount"+joined+") q) orig");
+        source("destination","(SELECT a.code AS business_code,a.seq,f.amount"+joined+") dest");
+        save();
+        query("4",14,false).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[1].rows[0][2]").value("77"));
+        query("4",14,true).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[0].columns[2].different").value(true))
+            .andExpect(jsonPath("$.sides[1].columns[2].different").value(false))
+            .andExpect(jsonPath("$.sides[0].rows[0][3]").value("physical origin"))
+            .andExpect(jsonPath("$.sides[1].rows[0][3]").value("physical dest"));
+        for (String seq : new String[]{"seq","f.active"}) {
+            source("origin","(SELECT a.code AS business_code,"+seq+" AS seq,a.amount"+joined+") orig");
+            save();
+            query("4",14,true).andExpect(jsonPath("$.sides[0].errorCode").value("LOOKUP_MAPPING_REQUIRED"))
+                .andExpect(jsonPath("$.sides[0].errorMessage",containsString("SEQ")));
+        }
+    }
+
     @Test void joinsNeedAnExplicitPhysicalMappingAndOneSideFailurePreservesTheOther() throws Exception {
         source("origin","(SELECT a.code AS business_code,a.seq,a.amount FROM records a JOIN records b ON a.code=b.code WHERE a.active=1 AND b.active=1) src");
         save();

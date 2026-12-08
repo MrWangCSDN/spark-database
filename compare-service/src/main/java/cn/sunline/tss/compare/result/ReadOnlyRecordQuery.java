@@ -147,7 +147,7 @@ final class ReadOnlyRecordQuery {
                 startReadOnly(connection,metadata,family,running);
                 String quote=metadata.getIdentifierQuoteString();
                 if (!"\"".equals(quote) && !"`".equals(quote)) throw readOnlyUnavailable();
-                var names=allFields?identifierNames(connection,metadata,family):null;
+                var names=allFields?identifierNames(connection,metadata,family,running):null;
                 var lookup=allFields?RecordQuerySql.lookup(root,source,origin,snapshot.keys(),differences,names):null;
                 Set<String> highlights=allFields?lookup.differentColumns():differences.stream()
                     .map(field -> source.column(field,origin).label()).collect(Collectors.toSet());
@@ -329,15 +329,15 @@ final class ReadOnlyRecordQuery {
         if (mysql && size>2) throw QueryFailure.mappingRequired();
 
         String catalog=names.catalog();
-        String schema=names.schema();
         String name=names.stored(identifiers.get(size-1));
+        String schema=size==1 && !mysql?names.schemaFor(name):null;
         if (size>=2) {
             String qualifier=names.stored(identifiers.get(size-2));
             if (mysql) catalog=qualifier;
             else schema=qualifier;
         }
         if (size==3 && !names.stored(identifiers.get(0)).equals(catalog)) throw QueryFailure.mappingRequired();
-        if (mysql?catalog==null:schema==null) throw QueryFailure.mappingRequired();
+        if (mysql?catalog==null:schema==null) throw physicalTableUnavailable();
         String schemaPattern=pattern(metadata,schema);
         String namePattern=pattern(metadata,name);
         int matches=0;
@@ -349,7 +349,7 @@ final class ReadOnlyRecordQuery {
                     && Set.of("TABLE","BASE TABLE","PARTITIONED TABLE").contains(tableType)) matches++;
             }
         }
-        if (matches!=1) throw QueryFailure.mappingRequired();
+        if (matches!=1) throw physicalTableUnavailable();
 
         var keys=new ArrayList<String>();
         for (var identifier : lookup.keys()) keys.add(names.column(identifier));
@@ -369,7 +369,8 @@ final class ReadOnlyRecordQuery {
         var actualKeys=new ArrayList<String>();
         for (int i=0;i<keys.size();i++) {
             var physicalColumn=physicalColumns.get(keys.get(i));
-            if (physicalColumn==null) throw QueryFailure.mappingRequired();
+            if (physicalColumn==null) throw new QueryFailure("LOOKUP_MAPPING_REQUIRED",
+                "已找到主表，但缺少业务键物理列 "+keys.get(i)+"，请检查此侧的主键列映射");
             values.get(i).requireCompatible(physicalColumn);
             actualKeys.add(physicalColumn.label());
         }
@@ -381,13 +382,52 @@ final class ReadOnlyRecordQuery {
         return mysql?name.toLowerCase(Locale.ROOT):name;
     }
 
-    private static Names identifierNames(Connection connection,DatabaseMetaData metadata,Family family)
+    private static QueryFailure physicalTableUnavailable() {
+        return new QueryFailure("LOOKUP_MAPPING_REQUIRED","在此连接指定的 schema 或搜索路径中未找到可回查的物理主表，请检查表名和 schema");
+    }
+
+    private static Names identifierNames(Connection connection,DatabaseMetaData metadata,Family family,RunningQuery running)
             throws SQLException {
         UnaryOperator<String> fold=UnaryOperator.identity();
         if (metadata.storesLowerCaseIdentifiers()) fold=name -> name.toLowerCase(Locale.ROOT);
         else if (metadata.storesUpperCaseIdentifiers()) fold=name -> name.toUpperCase(Locale.ROOT);
+        if (family==Family.POSTGRES) {
+            // An unqualified reference in the frozen SQL may resolve past current_schema().
+            var schemas=new HashMap<String,String>();
+            return new Names(fold,false,connection.getCatalog(),null,table -> {
+                if (!schemas.containsKey(table)) schemas.put(table,visibleSchema(connection,table,running));
+                return schemas.get(table);
+            });
+        }
         boolean mysql=family==Family.MYSQL;
-        return new Names(fold,mysql,connection.getCatalog(),mysql?null:connection.getSchema());
+        return new Names(fold,mysql,connection.getCatalog(),mysql?null:connection.getSchema(),null);
+    }
+
+    static String visibleSchema(Connection connection,String table,RunningQuery running) throws SQLException,QueryFailure {
+        running.check();
+        String sql="""
+            SELECT n.nspname, c.relkind
+              FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace
+             WHERE c.relname=? AND pg_catalog.pg_table_is_visible(c.oid)
+            """;
+        try (var statement=connection.prepareStatement(sql)) {
+            running.statement.set(statement);
+            try {
+                statement.setQueryTimeout(QUERY_SECONDS);
+                statement.setMaxRows(2);
+                statement.setString(1,table);
+                running.check();
+                try (var rows=statement.executeQuery()) {
+                    if (!rows.next()) return null;
+                    String schema=rows.getString(1);
+                    String kind=rows.getString(2);
+                    // A visible view shadows a table of the same name lower on the path.
+                    return ("r".equals(kind) || "p".equals(kind)) && !rows.next()?schema:null;
+                }
+            } finally {
+                running.statement.set(null);
+            }
+        }
     }
 
     private static String pattern(DatabaseMetaData metadata,String value) throws SQLException {
