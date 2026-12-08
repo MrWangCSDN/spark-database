@@ -27,8 +27,9 @@ public class DailyResultController {
     }
     @GetMapping
     DailyResultRepository.Results list(@RequestParam String date,@RequestParam(defaultValue="0") int page,@RequestParam(defaultValue="20") int size,
-            @RequestParam(required=false) String domain,@RequestParam(required=false) String configurationName,@RequestParam(required=false) String reviser) {
-        validate(date,page,size);return repository.list(date,page,size,domain,configurationName,reviser);
+            @RequestParam(required=false) String domain,@RequestParam(required=false) String configurationName,@RequestParam(required=false) String reviser,
+            @RequestParam(defaultValue="false") boolean summaryOnly) {
+        validate(date,page,size);return repository.list(date,page,size,domain,configurationName,reviser,summaryOnly);
     }
     @GetMapping("/export")
     ResponseEntity<org.springframework.core.io.Resource> export(@RequestParam(required=false) String date,@RequestParam(defaultValue="current") String mode,
@@ -43,7 +44,9 @@ public class DailyResultController {
             .body(body);
     }
     @GetMapping("/{index}/{date}")
-    DailyResultSummary exact(@PathVariable long index,@PathVariable String date) { validate(date,0,20);return repository.exact(index,date); }
+    DailyResultSummary exact(@PathVariable long index,@PathVariable String date,@RequestParam(defaultValue="false") boolean summaryOnly) {
+        validate(date,0,20);return repository.exact(index,date,summaryOnly);
+    }
     @GetMapping("/{index}/{date}/field-patterns")
     java.util.List<DailyResultRepository.FieldPatternResult> fieldPatterns(@PathVariable long index,@PathVariable String date,@RequestParam String version,@RequestParam(required=false) String filterId) {
         validate(date,0,20);

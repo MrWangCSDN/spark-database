@@ -148,7 +148,7 @@ export interface FilterSummary {
   ruleHits: Array<{ ruleId: string; name: string; matchedRows: number }>
 }
 export interface CurrentDifferenceView {
-  state: 'READY' | 'UNSUPPORTED' | 'FAILED'
+  state: 'READY' | 'UNSUPPORTED' | 'FAILED' | 'DEFERRED'
   runId: string
   tableName?: string | null
   ignoreSqlAllowed: boolean

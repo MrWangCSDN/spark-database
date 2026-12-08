@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { http, HttpResponse } from 'msw'
-import { screen, waitFor } from '@testing-library/react'
+import { act, screen, waitFor, within } from '@testing-library/react'
+import { QueryClient } from '@tanstack/react-query'
 import userEvent from '@testing-library/user-event'
 import { renderPage } from '../test/render'
 import { server } from '../test/server'
@@ -10,6 +11,79 @@ const emptyResults = {
   results: { items: [], total: 0, page: 0, size: 20 },
   connections: []
 }
+
+it('loads current differences per run while ordinary rows, ready counts and detail links stay visible', async () => {
+  const group = { originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat', objectCount: 4 }
+  const rows = ['slow', 'fast', 'ordinary', 'queued'].map((runId, index) => ({
+    ...group, bcompIndex: index + 1, configurationName: runId, runId, detailLimit: index === 2 ? 100 : -1,
+    originCount: 170, destinationCount: 180, onlyOriginCount: 40, onlyDestinationCount: 41, differentCount: 42,
+    current: index === 2 ? null : { state: 'DEFERRED', runId }
+  }))
+  const list = { results: { items: rows, total: rows.length, page: 0, size: 20 }, connections: [group] }
+  const ready = (runId: string) => ({ state: 'READY', runId, ignoreSqlAllowed: true,
+    summary: { filterId: 'filter-' + runId, archiveRunId: runId, remainingOnlyOriginCount: 2,
+      remainingOnlyDestinationCount: 3, remainingDifferentCount: 4, remainingDuplicateCount: 5 } })
+  let releaseSlow!: () => void, releaseFast!: () => void, releaseHeader!: () => void
+  const slow = new Promise<void>(resolve => { releaseSlow = resolve })
+  const fast = new Promise<void>(resolve => { releaseFast = resolve })
+  const header = new Promise<void>(resolve => { releaseHeader = resolve })
+  let slowCalls = 0, fastCalls = 0, queuedCalls = 0, listCalls = 0
+  server.use(
+    http.get('/api/results', async ({ request }) => {
+      expect(new URL(request.url).searchParams.get('summaryOnly')).toBe('true')
+      if (++listCalls > 1) await header
+      return HttpResponse.json(list)
+    }),
+    http.get('/api/full-archives/fast/current', async () => { fastCalls++; await fast; return HttpResponse.json(ready('fast')) }),
+    http.get('/api/full-archives/queued/current', () => { queuedCalls++; return HttpResponse.json(ready('queued')) }),
+    http.get('/api/full-archives/slow/current', async () => {
+      if (++slowCalls === 1) {
+        await slow
+        return HttpResponse.json({ state: 'FAILED', runId: 'slow', message: '当前规则统计超时' })
+      }
+      if (slowCalls > 2) return HttpResponse.json({ code: 'ARCHIVE_EXPIRED', message: '存档已过期' }, { status: 410 })
+      return HttpResponse.json(ready('slow'))
+    })
+  )
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const page = renderPage(<DailyResultsPage />, '/results?date=20260920', client)
+  const getRow = (name: string) => within(screen.getByText(name).closest('tr')!)
+  try {
+    await screen.findByText('ordinary')
+    expect(getRow('ordinary').getByText('42')).toBeVisible()
+    expect(getRow('slow').getByText('170')).toBeVisible()
+    expect(getRow('slow').getByRole('link', { name: '查看明细' })).toHaveAttribute('href', '/results/1/20260920')
+    expect(getRow('slow').getByText('正在读取差异统计')).toBeVisible()
+    expect(getRow('slow').queryByText('42')).not.toBeInTheDocument()
+    await waitFor(() => expect([fastCalls, slowCalls]).toEqual([1, 1]))
+    expect(queuedCalls).toBe(0)
+    expect(getRow('queued').getByText('正在读取差异统计')).toBeVisible()
+    releaseFast()
+    expect(await getRow('fast').findByText('4')).toBeVisible()
+    expect(await getRow('queued').findByText('4')).toBeVisible()
+    act(() => { void client.invalidateQueries({ queryKey: ['daily-results'] }) })
+    await waitFor(() => expect(listCalls).toBe(2))
+    expect(getRow('fast').getByText('4')).toBeVisible()
+    releaseSlow()
+    expect(await getRow('slow').findByText('当前规则统计超时')).toBeVisible()
+    expect(getRow('fast').getByText('4')).toBeVisible()
+    await userEvent.click(getRow('slow').getByRole('button', { name: '重试统计' }))
+    expect(await getRow('slow').findByText('4')).toBeVisible()
+    expect(slowCalls).toBe(2)
+    expect(fastCalls).toBe(1)
+    expect(listCalls).toBe(2)
+    await act(() => client.invalidateQueries({ queryKey: ['daily-current', 'slow'] }))
+    expect(await getRow('slow').findByText('存档已过期')).toBeVisible()
+    expect(getRow('slow').queryByText('4')).not.toBeInTheDocument()
+    expect(getRow('fast').getByText('4')).toBeVisible()
+  } finally {
+    releaseHeader()
+    releaseFast()
+    releaseSlow()
+    page.unmount()
+    client.clear()
+  }
+})
 
 describe('DailyResultsPage export', () => {
   const createObjectURL = vi.fn(() => 'blob:daily-result')

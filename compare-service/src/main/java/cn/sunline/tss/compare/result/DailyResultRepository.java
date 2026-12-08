@@ -6,6 +6,7 @@ import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataDbType;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
+import cn.sunline.tss.compare.storage.FullSampleTables;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.jdbc.core.*;
@@ -88,6 +89,9 @@ public class DailyResultRepository {
         return list(date,page,size,null,null,null);
     }
     public Results list(String date,int page,int size,String domain,String configurationName,String reviser) {
+        return list(date,page,size,domain,configurationName,reviser,false);
+    }
+    public Results list(String date,int page,int size,String domain,String configurationName,String reviser,boolean summaryOnly) {
         var where=new StringBuilder(" WHERE RESULT_DATE=?");
         var args=new ArrayList<Object>();args.add(date);
         if(domain!=null&&!domain.isBlank()) {
@@ -102,25 +106,61 @@ public class DailyResultRepository {
             String value=contains(reviser);args.add(value);args.add(value);
         }
         long total=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_RESULT_NEW"+where,Long.class,args.toArray());
-        var pageSql=dialect.page("SELECT * FROM TSS_BCOMP_RESULT_NEW"+where+" ORDER BY BCOMP_INDEX",(long)page*size,size);
+        var pageSql=dialect.page("SELECT "+SUMMARY_COLUMNS+" FROM TSS_BCOMP_RESULT_NEW"+where+" ORDER BY BCOMP_INDEX",(long)page*size,size);
         var pageArgs=new ArrayList<>(args);pageArgs.addAll(pageSql.parameters());
         var items=jdbc.query(pageSql.sql(),MAPPER,pageArgs.toArray());
         var groups=jdbc.query("SELECT ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,COUNT(*) FROM TSS_BCOMP_RESULT_NEW"+where+" GROUP BY ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME ORDER BY ORIGIN_DATABASE_ID,DESTINATION_DATABASE_ID",
             (rs,n)->new ConnectionGroup(rs.getObject(1,Long.class),rs.getString(2),rs.getObject(3,Long.class),rs.getString(4),rs.getLong(5)),args.toArray());
-        return new Results(new PageResult<>(items.stream().map(this::enrich).toList(),page,size,total),groups);
+        var summaries=summaryOnly ? summariesOnly(items) : items.stream().map(this::enrich).toList();
+        return new Results(new PageResult<>(summaries,page,size,total),groups);
+    }
+
+    private record ArchiveStatus(String publishedAt,boolean expired,int storageVersion) {}
+
+    /** Check archive retention and presence once for the whole page, without reading rules or wide record payloads. */
+    private List<DailyResultSummary> summariesOnly(List<DailyResultSummary> rows) {
+        var ids=rows.stream().filter(row->row.detailLimit()==-1).map(DailyResultSummary::runId).toList();
+        Map<String,ArchiveStatus> byRun=new HashMap<>();
+        if(!ids.isEmpty()) {
+            String placeholders=String.join(",",Collections.nCopies(ids.size(),"?"));
+            jdbc.query("SELECT RUN_ID,PUBLISHED_AT,DETAILS_EXPIRED,RECORD_STORAGE_VERSION FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID IN ("+placeholders+")",
+                rs->{byRun.put(rs.getString(1),new ArchiveStatus(rs.getString(2),"1".equals(rs.getString(3)),rs.getInt(4)));},ids.toArray());
+        }
+        String cutoff=DifferenceRetention.cutoff(clock);
+        return rows.stream().map(row->summaryOnly(row,byRun.get(row.runId()),cutoff)).toList();
+    }
+
+    private DailyResultSummary summaryOnly(DailyResultSummary row,ArchiveStatus archive,String cutoff) {
+        if(row.detailLimit()!=-1 || (archive==null && !row.archivePublished()))return enrich(row,row.archivePublished());
+        String run=row.runId();
+        if(archive==null)
+            return row.withCurrent(CurrentDifferenceView.failed(run,null,false,ApiException.notFound("ARCHIVE_NOT_FOUND","全量差异存档不存在")));
+        if("1".equals(row.detailsExpired()) || archive.expired() || DifferenceRetention.expired(archive.publishedAt(),cutoff))
+            return row.withCurrent(CurrentDifferenceView.failed(run,null,false,new ApiException(org.springframework.http.HttpStatus.GONE,
+                "ARCHIVE_EXPIRED","全量差异存档已超过七天保留期")));
+        if(archive.storageVersion()==0)
+            return row.withCurrent(CurrentDifferenceView.unsupported(run,FullSampleTables.recordTable(row.bcompIndex(),0),
+                "历史共享归档不支持专表实时统计，可查看原始明细或已保存的过滤版本"));
+        return row.withCurrent(CurrentDifferenceView.deferred(run));
     }
     private static String contains(String value) {
         return "%"+value.trim().toLowerCase(Locale.ROOT).replace("!","!!").replace("%","!%").replace("_","!_")+"%";
     }
-    public DailyResultSummary exact(long index,String date) { return enrich(find(index,date,false)); }
+    public DailyResultSummary exact(long index,String date) { return exact(index,date,false); }
+    public DailyResultSummary exact(long index,String date,boolean summaryOnly) {
+        var row=find(index,date,false);
+        return summaryOnly ? summariesOnly(List.of(row)).get(0) : enrich(row);
+    }
 
-    private DailyResultSummary enrich(DailyResultSummary header) {
-        header=effectiveSummary(header);
+    private DailyResultSummary enrich(DailyResultSummary header) {return enrich(header,hasPublishedArchive(header));}
+
+    private DailyResultSummary enrich(DailyResultSummary header,boolean hasArchive) {
+        if(!hasArchive && samplesExpired(header))header=header.expiredSamples();
         if(header.detailLimit()!=-1)return header;
         String run=header.runId();
         if("1".equals(header.detailsExpired()))
             return header.withCurrent(CurrentDifferenceView.unsupported(run,null,"归档明细已过期，仅保留核对时原始汇总"));
-        if(!header.archivePublished() && !archives.exists(run))
+        if(!hasArchive)
             return header.withCurrent(CurrentDifferenceView.unsupported(run,null,"历史明细不支持专表实时统计"));
         try {
             return header.withCurrent(archives.current(run,false));
@@ -130,8 +170,10 @@ public class DailyResultRepository {
     }
 
     private DailyResultSummary effectiveSummary(DailyResultSummary header) {
-        if(header.archivePublished() || (header.detailLimit()==-1 && archives.exists(header.runId())))return header;
-        return samplesExpired(header)?header.expiredSamples():header;
+        return !hasPublishedArchive(header) && samplesExpired(header)?header.expiredSamples():header;
+    }
+    private boolean hasPublishedArchive(DailyResultSummary header) {
+        return header.archivePublished() || (header.detailLimit()==-1 && archives.exists(header.runId()));
     }
 
     private boolean samplesExpired(DailyResultSummary summary) {

@@ -366,6 +366,75 @@ test('preserves zero-limit summary wording', async () => {
   expect(screen.queryByText(/过长字段值或过多字段仍可能截断展示/)).not.toBeInTheDocument()
 })
 
+test.each(['current', 'original'])('shows the daily header while loading %s differences and retries only the selected version', async mode => {
+  const full = { ...daily, detailLimit: -1, current: { state: 'DEFERRED', runId: daily.runId, ignoreSqlAllowed: true } }
+  let release = () => {}
+  const gate = new Promise<void>(resolve => { release = resolve })
+  const projectionRequests: boolean[] = [], samples: string[] = []
+  let headers = 0, probes = 0
+  server.use(
+    http.get('/api/results/1/20260920', ({ request }) => {
+      expect(new URL(request.url).searchParams.get('summaryOnly')).toBe('true')
+      headers++
+      return HttpResponse.json(full)
+    }),
+    http.get('/api/results/1/20260920/query-context', () => HttpResponse.json({ available: true, keys: [], originSql: 'select amount from balances' })),
+    http.get('/api/full-archives/v1', () => { probes++; return HttpResponse.json(full) }),
+    http.get('/api/full-archives/v1/current', async ({ request }) => {
+      projectionRequests.push(new URL(request.url).searchParams.get('original') === 'true')
+      if (projectionRequests.length === 1) {
+        await gate
+        return HttpResponse.json({ state: 'FAILED', runId: 'v1', errorCode: 'FILTER_STORAGE_FAILED', message: '读取专表超时' })
+      }
+      return HttpResponse.json({ state: 'READY', runId: 'v1', revision: 'r1', summary: {
+        filterId: 'version-one', archiveRunId: 'v1', remainingOnlyOriginCount: 2, remainingOnlyDestinationCount: 0, remainingDifferentCount: 0
+      } })
+    }),
+    http.get('/api/results/1/20260920/differences', ({ request }) => {
+      samples.push(new URL(request.url).searchParams.get('filterId') || 'raw')
+      return HttpResponse.json({ summary: full, items: [], total: 0, page: 0, size: 100 })
+    })
+  )
+  const user = userEvent.setup()
+  const view = renderPage(<DailyResultDetailPage />, '/results/1/20260920?mode=' + mode)
+  try {
+    expect(await screen.findByText('1,000,005')).toBeVisible()
+    expect(await screen.findByText('正在读取差异统计')).toBeVisible()
+    await user.click(await screen.findByRole('button', { name: '展开核对 SQL' }))
+    expect(screen.getByText('select amount from balances')).toBeVisible()
+    expect(screen.queryByRole('tablist', { name: '差异分类' })).not.toBeInTheDocument()
+    await act(async () => { release(); await gate })
+    expect(await screen.findByText('读取专表超时')).toBeVisible()
+    expect(samples).toEqual([])
+    await user.click(screen.getByRole('button', { name: '刷新结果' }))
+    expect(await screen.findByRole('tab', { name: /仅 sit 存在 2/ })).toBeVisible()
+    await waitFor(() => expect(samples).toEqual(['version-one']))
+    expect(projectionRequests).toEqual([mode === 'original', mode === 'original'])
+    expect(headers).toBe(1)
+    expect(probes).toBe(0)
+  } finally {
+    release()
+    view.unmount()
+  }
+})
+
+test.each([
+  { status: 404, code: 'ARCHIVE_NOT_FOUND', title: '全量归档已清理或不存在' },
+  { status: 410, code: 'ARCHIVE_EXPIRED', title: '全量归档已过期' }
+])('keeps the daily header if the archive disappears with HTTP $status during the deferred read', async ({ status, code, title }) => {
+  server.use(
+    http.get('/api/results/1/20260920', () => HttpResponse.json({ ...daily, detailLimit: -1,
+      current: { state: 'DEFERRED', runId: 'v1', ignoreSqlAllowed: true } })),
+    http.get('/api/results/1/20260920/query-context', () => HttpResponse.json({ available: false, keys: [] })),
+    http.get('/api/full-archives/v1/current', () => HttpResponse.json({ code, message: '归档明细不可用' }, { status }))
+  )
+  renderPage(<DailyResultDetailPage />, '/results/1/20260920')
+  expect(await screen.findByText(title)).toBeVisible()
+  expect(screen.getByText('1,000,005')).toBeVisible()
+  expect(screen.queryByRole('tablist', { name: '差异分类' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('link', { name: '查看该次全量存档' })).not.toBeInTheDocument()
+})
+
 test('uses detail wording for full-mode entries on the daily list', async () => {
   mock()
   server.use(http.get('/api/results', () => HttpResponse.json({ results: { items: [{ ...daily, detailLimit: -1 }], total: 1, page: 0, size: 20 }, connections: [{ ...daily, objectCount: 1 }] })))

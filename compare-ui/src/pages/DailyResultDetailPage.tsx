@@ -12,7 +12,7 @@ import { DuplicateKeyDetails } from './DuplicateKeyDetails'
 import { useSamplePagination } from './useSamplePagination'
 import { DailySampleGrid } from './DailySampleGrid'
 import { RecordQueryDialog } from './RecordQueryDialog'
-import { currentDifferenceMessage, currentDifferenceSummary, loadOriginalDifferences } from './currentDifferences'
+import { currentDifferenceMessage, currentDifferenceSummary, loadOriginalDifferences, useDailyCurrentDifferences } from './currentDifferences'
 
 const unavailableContext = '历史结果缺少回查快照，重新核对后可用。'
 const refreshableRecordErrors = new Set(['RESULT_REPLACED', 'RESULT_CHANGED', 'RESULT_EXPIRED', 'SAMPLE_NOT_FOUND', 'FILTER_NOT_FOUND'])
@@ -29,28 +29,33 @@ export function DailyResultDetailPage() {
   const recordAbort = useRef<AbortController | null>(null)
   const result = useQuery({
     queryKey: ['daily-result', identity],
-    queryFn: ({ signal }) => api<DailyResult>(`/api/results/${identity}`, { signal }),
+    queryFn: ({ signal }) => api<DailyResult>(`/api/results/${identity}?summaryOnly=true`, { signal }),
     refetchInterval: 15000, refetchOnMount: 'always', refetchOnWindowFocus: 'always'
   })
   const version = result.data?.runId
   const fullDetails = result.data?.detailLimit === -1
   const ordinaryExpired = !fullDetails && (result.data?.detailsExpired === '1' || !!version && expiredRun === `${identity}/${version}`)
   const originalMode = fullDetails && params.get('mode') === 'original'
-  const archiveError = result.data?.current?.errorCode
-  const archiveExpired = fullDetails && (result.data?.detailsExpired === '1' || archiveError === 'ARCHIVE_EXPIRED')
-  const archiveMissing = fullDetails && archiveError === 'ARCHIVE_NOT_FOUND'
-  const archiveUnavailable = archiveExpired || archiveMissing
+  const headerView = result.data?.current
+  const deferred = fullDetails && headerView?.state === 'DEFERRED'
+  const headerExpired = fullDetails && (result.data?.detailsExpired === '1' || headerView?.errorCode === 'ARCHIVE_EXPIRED')
+  const headerMissing = fullDetails && headerView?.errorCode === 'ARCHIVE_NOT_FOUND'
+  const current = useDailyCurrentDifferences(version, deferred && !originalMode && !headerExpired && !headerMissing)
   const original = useQuery({
     queryKey: ['archive-original', version],
     queryFn: ({ signal }) => loadOriginalDifferences(version!, signal),
-    enabled: !!version && originalMode && !archiveUnavailable && !!result.data?.current && result.data.current.state !== 'UNSUPPORTED',
+    enabled: !!version && originalMode && !headerExpired && !headerMissing && !!headerView && headerView.state !== 'UNSUPPORTED',
     retry: false
   })
-  const view = archiveUnavailable ? undefined : originalMode ? original.data : result.data?.current
-  const viewLoading = fullDetails && (originalMode ? original.isLoading : result.isLoading)
-  const selectedFilter = !(originalMode && original.isError) && version ? currentDifferenceSummary(view, version) : undefined
+  const view = originalMode ? original.data : deferred ? current.data : headerView
+  const viewError = originalMode ? original.error : deferred ? current.error : null
+  const archiveExpired = headerExpired || view?.errorCode === 'ARCHIVE_EXPIRED' || viewError instanceof RequestError && viewError.status === 410
+  const archiveMissing = headerMissing || view?.errorCode === 'ARCHIVE_NOT_FOUND' || viewError instanceof RequestError && viewError.status === 404
+  const archiveUnavailable = archiveExpired || archiveMissing
+  const viewLoading = fullDetails && (originalMode ? original.isLoading : deferred && current.isLoading)
+  const selectedFilter = !archiveUnavailable && !viewError && version ? currentDifferenceSummary(view, version) : undefined
   const filterId = selectedFilter?.filterId
-  const historicalOriginal = originalMode && !archiveUnavailable && (!result.data?.current || result.data.current.state === 'UNSUPPORTED' || original.data?.state === 'UNSUPPORTED')
+  const historicalOriginal = originalMode && !archiveUnavailable && !viewError && (!headerView || headerView.state === 'UNSUPPORTED' || original.data?.state === 'UNSUPPORTED')
   const canShowDifferences = !fullDetails || !archiveUnavailable && !viewLoading && (!!selectedFilter || historicalOriginal)
   const context = useQuery({
     queryKey: ['daily-query-context', identity, version],
@@ -70,12 +75,7 @@ export function DailyResultDetailPage() {
     },
     gcTime: 0
   })
-  const archiveConfirmed = !!version && !!currentDifferenceSummary(result.data?.current, version)
-  const archive = useQuery({
-    queryKey: ['full-archive', version],
-    queryFn: ({ signal }) => api<DailyResult>(`/api/full-archives/${encodeURIComponent(version!)}`, { signal }),
-    enabled: fullDetails && !!version && !archiveUnavailable && !archiveConfirmed, retry: false
-  })
+  const archiveConfirmed = !!version && headerView?.runId === version && (deferred || headerView.state === 'READY' || !!headerView.tableName)
   const patterns = useQuery({
     queryKey: ['daily-field-patterns', identity, version, filterId],
     queryFn: ({ signal }) => api<FieldPattern[]>(query(`/api/results/${identity}/field-patterns`, { version, filterId }), { signal }),
@@ -169,12 +169,15 @@ export function DailyResultDetailPage() {
     record.reset()
   }
 
-  async function refreshRecordData() {
+  async function refreshRecordData(refreshStatistics = false) {
     setRefreshingRecordData(true)
     try {
       const latest = await result.refetch()
-      if (latest.data?.runId === version) {
+      if (!latest.isError && latest.data?.runId === version) {
         await context.refetch()
+        if (refreshStatistics && latest.data?.current?.state === 'DEFERRED') {
+          await (originalMode ? original.refetch() : current.refetch())
+        }
         if (!fullDetails) await samples.refetch()
       }
     } finally {
@@ -197,7 +200,7 @@ export function DailyResultDetailPage() {
   }
   return <div className="page daily-result-page"><Link className="back-link" to={`/results?date=${item.resultDate}`}>← 返回每日结果</Link>
     <div className="page-heading compact"><div><span className="eyebrow">DAILY RESULT</span><h1>{item.configurationDisplayName || item.configurationName}</h1><p>核对日期 {item.resultDate} · 最近成功批次 {item.taskBatch} · 完成于 {formatTime(item.publishedAt)}</p>
-    </div>{fullDetails && !archiveUnavailable && (archiveConfirmed || archive.data?.runId === item.runId && !archive.isError) && <Link className="button ghost" to={`/full-archives/${encodeURIComponent(item.runId)}`}>查看该次全量存档</Link>}</div>
+    </div>{fullDetails && !archiveUnavailable && archiveConfirmed && <Link className="button ghost" to={`/full-archives/${encodeURIComponent(item.runId)}`}>查看该次全量存档</Link>}</div>
     {(item.sourceTableName || item.configurationDisplayName || item.configurationScope) && <section className="facts" aria-label="配置快照"><div><span>固定配置标识</span><strong>{item.configurationName}</strong></div><div><span>真实表名</span><strong>{item.sourceTableName || item.configurationName}</strong></div></section>}
     <section className="snapshot-sql" aria-label="核对 SQL 来源" key={version}>
       <h2>核对 SQL 来源</h2>
@@ -219,7 +222,7 @@ export function DailyResultDetailPage() {
       {!originalMode && canShowDifferences && view?.message && <span>{view.message}</span>}
     </div>}
     {archiveUnavailable && <ContentState state="empty" title={archiveExpired ? '全量归档已过期' : '全量归档已清理或不存在'}
-      description={item.current?.message || (archiveExpired ? '明细已按保留期限清理，全量汇总仍保留。' : '该次归档明细无法读取，仍可查看核对时汇总。')} />}
+      description={viewError?.message || (headerExpired || headerMissing ? headerView?.message : view?.message) || (archiveExpired ? '明细已按保留期限清理，全量汇总仍保留。' : '该次归档明细无法读取，仍可查看核对时汇总。')} />}
     {archiveUnavailable && originalMode && <section className="facts" aria-label="历史原始差异汇总">
       <div><span>核对时仅 {names.origin} 存在</span><strong>{item.onlyOriginCount.toLocaleString()}</strong></div>
       <div><span>核对时仅 {names.destination} 存在</span><strong>{item.onlyDestinationCount.toLocaleString()}</strong></div>
@@ -228,8 +231,8 @@ export function DailyResultDetailPage() {
     </section>}
     {fullDetails && !archiveUnavailable && !canShowDifferences && (viewLoading ? <ContentState state="loading" title="正在读取差异统计" />
       : <ContentState state={view?.state === 'UNSUPPORTED' ? 'empty' : 'error'} title={originalMode ? '原始差异读取失败' : '当前差异统计不可用'}
-        description={originalMode ? original.error?.message || view?.message || undefined : currentDifferenceMessage(item)}
-        action={view?.state !== 'UNSUPPORTED' && <button className="button ghost" onClick={() => void (originalMode ? original.refetch() : result.refetch())}>刷新结果</button>} />)}
+        description={viewError?.message || view?.message || (originalMode ? undefined : currentDifferenceMessage(item))}
+        action={view?.state !== 'UNSUPPORTED' && <button className="button ghost" onClick={() => void (originalMode ? original.refetch() : deferred ? current.refetch() : result.refetch())}>刷新结果</button>} />)}
     {canShowDifferences && <><div className="detail-tabs" role="tablist" aria-label="差异分类">{tabs.map(tab => <button key={tab.value} role="tab" aria-selected={type === tab.value} onClick={() => { setType(tab.value); changePage(0); setPatternId(null) }}>{tab.label} <span>{tab.count.toLocaleString()}</span></button>)}</div>
     <section className="detail-panel"><div className="section-heading"><div><h2>{fullDetails ? '差异明细' : type === '4' && !legacyFields ? '字段差异组合' : '差异样本'}</h2>
       {selectedFilter ? <p>{originalMode ? '原始差异' : '剩余差异'} {total.toLocaleString()} 行</p>
@@ -260,7 +263,7 @@ export function DailyResultDetailPage() {
       error={recordError} blocked={blockedRequest} isPending={!blockedRequest && record.isPending} onClose={closeRecord}
       onModeChange={runRecord}
       recovery={obsoleteRequest || expiredRequest || refreshableRecordErrors.has(errorCode)
-        ? { label: '刷新结果', onClick: () => { closeRecord(); void refreshRecordData() } }
+        ? { label: '刷新结果', onClick: () => { closeRecord(); void refreshRecordData(true) } }
         : recordError && !blockedRequest ? { label: '重试查询', onClick: () => runRecord(request) } : undefined} />}
   </div>
 }

@@ -49,6 +49,15 @@ class FullArchiveFlowTest {
             var draft=Map.of("name","tolerance","conditionSql","ABS(a.amount-b.amount)<=0.1","action","FIELD","fields",List.of("amount"),"enabled",true,"configurationIds",List.of(1));
             String rule=json.readTree(mvc.perform(post("/api/difference-rules").contentType("application/json").content(json.writeValueAsBytes(draft))).andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray()).path("ruleId").asText();
             jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET ORIGIN_COUNT=45,DESTINATION_COUNT=44,DIFFERENT_COUNT=44 WHERE RUN_ID='flow'");
+            publishDaily(jdbc);
+            mvc.perform(get("/api/results").param("date","19991231").param("summaryOnly","true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.results.items[0].current.state").value("DEFERRED"))
+                .andExpect(jsonPath("$.results.items[0].current.runId").value("flow"));
+            jdbc.update("UPDATE TSS_BCOMP_RESULT_NEW SET FULL_ARCHIVE_VERSION=1 WHERE RUN_ID='flow'");
+            mvc.perform(get("/api/results/1/19991231").param("summaryOnly","true")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.originCount").value(45)).andExpect(jsonPath("$.current.state").value("DEFERRED"))
+                .andExpect(jsonPath("$.current.summary").doesNotExist());
+            assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FILTER_RUN_NEW",Long.class)).isZero();
             String currentPath="/api/full-archives/flow/current";
             var current=json.readTree(mvc.perform(get(currentPath)).andExpect(status().isOk())
                 .andExpect(jsonPath("$.state").value("READY")).andExpect(jsonPath("$.summary.originalDifferentCount").value(2))
@@ -124,14 +133,16 @@ class FullArchiveFlowTest {
         }
     }
 
-    private static void verifyDaily(MockMvc mvc,JdbcTemplate jdbc,String selected,String revision) throws Exception {
+    private static void publishDaily(JdbcTemplate jdbc) {
         String columns="BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,"
             +"ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT";
         jdbc.update("INSERT INTO TSS_BCOMP_RESULT_NEW("+columns+") SELECT "+columns+" FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='flow'");
         jdbc.update("""
-            UPDATE TSS_BCOMP_RESULT_NEW SET FULL_ARCHIVE_VERSION=1,FIELD_COUNTS_VERSION=1,FIELD_COUNTS_SIZE=99,
+            UPDATE TSS_BCOMP_RESULT_NEW SET FIELD_COUNTS_VERSION=1,FIELD_COUNTS_SIZE=99,
             CONFIGURATION_NAME='same source',ORIGIN_DATABASE_NAME='A',DESTINATION_DATABASE_NAME='B'
             """);
+    }
+    private static void verifyDaily(MockMvc mvc,JdbcTemplate jdbc,String selected,String revision) throws Exception {
         mvc.perform(get("/api/results").param("date","19991231")).andExpect(status().isOk())
             .andExpect(jsonPath("$.results.items[0].current.summary.filterId").value(selected));
         mvc.perform(get("/api/results/1/19991231")).andExpect(status().isOk())

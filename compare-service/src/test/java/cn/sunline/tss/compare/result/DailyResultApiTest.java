@@ -68,6 +68,32 @@ class DailyResultApiTest {
         mvc.perform(get("/api/results/1/20260920/differences").param("type","3").param("version","old"))
             .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("RESULT_REPLACED"));
     }
+    @Test void summaryOnlyRespectsOrdinaryLegacyAndExpiredResults() throws Exception {
+        String detail="/api/results/1/20260920";
+        mvc.perform(get(detail).param("summaryOnly","true")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.current").doesNotExist()).andExpect(jsonPath("$.originSamples").value(1));
+        jdbc.update("UPDATE TSS_BCOMP_RESULT_NEW SET DETAIL_LIMIT=-1");
+        mvc.perform(get("/api/results").param("date","20260920").param("summaryOnly","true")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.results.items[0].current.state").value("UNSUPPORTED"));
+        jdbc.update("UPDATE TSS_BCOMP_RESULT_NEW SET FULL_ARCHIVE_VERSION=1");
+        String columns="BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_COUNT,DESTINATION_COUNT,"
+            +"MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT";
+        jdbc.update("INSERT INTO TSS_BCOMP_FULL_ARCHIVE_NEW("+columns+") SELECT "+columns+" FROM TSS_BCOMP_RESULT_NEW");
+        mvc.perform(get(detail).param("summaryOnly","true")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.current.state").value("UNSUPPORTED"))
+            .andExpect(jsonPath("$.current.tableName").value("TSS_BCOMP_FULL_RECORD_NEW"));
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET DETAILS_EXPIRED='1'");
+        mvc.perform(get(detail).param("summaryOnly","true")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.current.errorCode").value("ARCHIVE_EXPIRED"));
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET DETAILS_EXPIRED='0',PUBLISHED_AT='20260915235959'");
+        mvc.perform(get(detail).param("summaryOnly","true")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.current.errorCode").value("ARCHIVE_EXPIRED"));
+        jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW");
+        mvc.perform(get(detail).param("summaryOnly","true")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.current.errorCode").value("ARCHIVE_NOT_FOUND"));
+        mvc.perform(get("/api/results").param("date","20260920").param("summaryOnly","true")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.results.items[0].current.errorCode").value("ARCHIVE_NOT_FOUND"));
+    }
     @Test void filtersDailyResultsBeforeCountingGroupingAndPaging() throws Exception {
         jdbc.update("UPDATE TSS_BCOMP_RESULT_NEW SET CONFIGURATION_NAME='客户_%表',REVISER_NAME='王山河',REVISER_USERNAME='c-wangsh8' WHERE BCOMP_INDEX=1");
         jdbc.update("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,CONFIGURATION_MODULE,REVISER_NAME,REVISER_USERNAME,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT) VALUES(2,'20260920','v2','20260921','b2','D','贷款账户','loan','李四','lisi',3,'other-sit',4,'other-uat',1,1,1,0,0,0,0,0,0,0,'20260922120100')");

@@ -2,7 +2,7 @@ import { QueryClient, QueryObserver } from '@tanstack/react-query'
 import { expect, it } from 'vitest'
 import { refreshCurrentDifferences } from './currentDifferences'
 
-it.each(['daily-results', 'daily-result', 'full-archives', 'full-archive'])(
+it.each(['daily-results', 'daily-result', 'daily-current', 'full-archives', 'full-archive'])(
   'refreshes a first %s read that was already in flight when a rule changed',
   async key => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
