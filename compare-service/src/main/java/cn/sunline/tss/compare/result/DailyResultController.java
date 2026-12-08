@@ -1,6 +1,8 @@
 package cn.sunline.tss.compare.result;
 
 import cn.sunline.tss.compare.api.ApiException;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.*;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.web.bind.annotation.*;
@@ -8,10 +10,12 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.concurrent.TimeUnit;
 
 @RestController
 @RequestMapping("/api/results")
 public class DailyResultController {
+    private static final Logger log = LoggerFactory.getLogger(DailyResultController.class);
     private final DailyResultRepository repository;
     private final DailyResultExportService exportService;
     public DailyResultController(DailyResultRepository repository) {
@@ -42,7 +46,13 @@ public class DailyResultController {
     DailyResultSummary exact(@PathVariable long index,@PathVariable String date) { validate(date,0,20);return repository.exact(index,date); }
     @GetMapping("/{index}/{date}/field-patterns")
     java.util.List<DailyResultRepository.FieldPatternResult> fieldPatterns(@PathVariable long index,@PathVariable String date,@RequestParam String version,@RequestParam(required=false) String filterId) {
-        validate(date,0,20);return repository.fieldPatterns(index,date,version,filterId);
+        validate(date,0,20);
+        long started = System.nanoTime();
+        try {
+            return repository.fieldPatterns(index,date,version,filterId);
+        } finally {
+            logSlowRead(started,"field-patterns",index,date,0,false);
+        }
     }
     @GetMapping("/{index}/{date}/differences")
     DailyResultRepository.Samples samples(@PathVariable long index,@PathVariable String date,@RequestParam String type,@RequestParam String version,@RequestParam(required=false) String patternId,@RequestParam(required=false) String filterId,
@@ -51,7 +61,20 @@ public class DailyResultController {
         if(afterDiffNo!=null && afterDiffNo<0)throw ApiException.badRequest("INVALID_PAGE","样本分页游标不能为负数");
         if(!java.util.Set.of("2","3","4","5").contains(type)) throw ApiException.badRequest("INVALID_DIFFERENCE_TYPE","请选择有效差异类型");
         if(patternId!=null&&(!"4".equals(type)||!patternId.matches("[a-f0-9]{64}"))) throw ApiException.badRequest("INVALID_PATTERN","字段组合编号不合法");
-        return repository.samples(index,date,type,version,patternId,page,size,filterId,afterDiffNo);
+        long started = System.nanoTime();
+        try {
+            return repository.samples(index,date,type,version,patternId,page,size,filterId,afterDiffNo);
+        } finally {
+            logSlowRead(started,"differences",index,date,page,afterDiffNo!=null);
+        }
+    }
+
+    private static void logSlowRead(long started,String endpoint,long index,String date,long page,boolean cursor) {
+        long elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()-started);
+        if (elapsed >= 1000) {
+            log.info("resultBrowseSlow endpoint={} index={} date={} page={} cursor={} elapsedMs={}",
+                endpoint,index,date,page,cursor,elapsed);
+        }
     }
     @GetMapping("/{index}/{date}/duplicate-keys")
     DuplicateKeys.Groups duplicateGroups(@PathVariable long index,@PathVariable String date,@RequestParam String version,

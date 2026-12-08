@@ -23,7 +23,7 @@ import java.util.*;
 /** Immutable published archives; all derived views are joined to a specific completed filter version. */
 @Repository
 public class FullArchiveRepository {
-    private static final String ARCHIVE_BY_ID="SELECT * FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?";
+    private static final String ARCHIVE_BY_ID=" FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?";
     private static final int MAX_EXACT_PATTERNS=127;
     private final JdbcTemplate jdbc;
     private final ObjectMapper json;
@@ -109,7 +109,7 @@ public class FullArchiveRepository {
     }
 
     private Archive find(String runId) {
-        var rows=jdbc.query(ARCHIVE_BY_ID,this::archive,runId);
+        var rows=jdbc.query("SELECT "+DailyResultRepository.SUMMARY_COLUMNS+",RECORD_STORAGE_VERSION"+ARCHIVE_BY_ID,this::archive,runId);
         if(rows.isEmpty())throw missing();
         return rows.get(0);
     }
@@ -140,7 +140,7 @@ public class FullArchiveRepository {
             var header=archive.summary();
             FilterSummary snapshot=null;
             if(archive.storageVersion()==1 && filterId!=null) {
-                var pinned=filters.pinned(runId,archive.recordTable(),filterId);
+                var pinned=filters.pinned(runId,archive.recordTable(),header.bcompIndex(),filterId);
                 header=header.withCurrent(pinned);
                 snapshot=pinned.requireSummary();
             } else requireFilter(runId,filterId);
@@ -242,7 +242,7 @@ public class FullArchiveRepository {
     }
     private record ArchivedQuery(DailyResultRepository.QueryRun run,String table) {}
     private ArchivedQuery queryRunInside(String runId) {
-        var rows=queryJdbc.query(ARCHIVE_BY_ID,(rs,n)->{
+        var rows=queryJdbc.query("SELECT *"+ARCHIVE_BY_ID,(rs,n)->{
             var archive=archive(rs,n);
             return new ArchivedQuery(new DailyResultRepository.QueryRun(archive.summary(),
                 RecordQuerySnapshot.parse(json,rs.getString("QUERY_CONTEXT_JSON"))),archive.recordTable());

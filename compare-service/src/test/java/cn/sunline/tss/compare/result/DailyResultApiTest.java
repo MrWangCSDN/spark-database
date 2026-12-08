@@ -324,4 +324,14 @@ class DailyResultApiTest {
         mvc.perform(get("/api/results/1/20260920/differences").param("type","9").param("version","v1")).andExpect(status().isBadRequest());
         mvc.perform(get("/api/results/99/20260920")).andExpect(status().isNotFound());
     }
+
+    @Test void pinnedRequestsStillValidateThePublishedVersionAndItsArchive() throws Exception {
+        for(String route:java.util.List.of("field-patterns","differences","duplicate-keys","duplicate-keys/1")) {
+            var url="/api/results/1/20260920/"+route;
+            mvc.perform(get(url).param("version","v1").param("type","4").param("filterId","other-run-filter"))
+                .andExpect(status().isNotFound()).andExpect(jsonPath("$.code").value("FILTER_NOT_FOUND"));
+            mvc.perform(get(url).param("version","replaced").param("type","4").param("filterId","other-run-filter"))
+                .andExpect(status().isConflict()).andExpect(jsonPath("$.code").value("RESULT_REPLACED"));
+        }
+    }
 }

@@ -35,6 +35,15 @@ public class SavedFilters {
     private record Persisted(String filterId,String runId,String created,String completed,String rules,String counts,
                              long originalOrigin,long originalDestination,long originalDifferent,
                              long remainingOrigin,long remainingDestination,long remainingDifferent,long hits,long excluded,long originalDuplicate,long remainingDuplicate) {}
+    private record Pinned(Persisted row,String revision,boolean allowed) {}
+    private static final String SUMMARY_COLUMNS="""
+        FILTER_ID,ARCHIVE_RUN_ID,CREATED_AT,COMPLETED_AT,RULES_JSON,FIELD_COUNTS_JSON,
+        ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,
+        REMAINING_ONLY_ORIGIN_COUNT,REMAINING_ONLY_DESTINATION_COUNT,REMAINING_DIFFERENT_COUNT,HIT_ROW_COUNT,EXCLUDED_ROW_COUNT,
+        ORIGINAL_DUPLICATE_COUNT,REMAINING_DUPLICATE_COUNT
+        """;
+    private static final String COMPLETED_FILTER=" FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND STATE='COMPLETE'";
+    private static final String FULL_MODE_COUNT="SELECT COUNT(*) FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2' AND BCOMP_SAMPLE_LIMIT=-1";
     private static final Pattern REQUEST = Pattern.compile("[A-Za-z0-9_.:-]{1,64}");
     private final FilterStore store;
     private final DifferenceRules rules;
@@ -71,8 +80,7 @@ public class SavedFilters {
     public boolean isCurrentRevision(String runId,boolean original,String revision) {return selection(runId,original).revision().equals(revision);}
 
     private boolean fullMode(long configuration) {
-        return store.jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2' AND BCOMP_SAMPLE_LIMIT=-1",
-            Long.class,configuration)>0;
+        return store.jdbc.queryForObject(FULL_MODE_COUNT,Long.class,configuration)>0;
     }
 
     public CurrentDifferenceView current(String runId,boolean original) {
@@ -161,11 +169,11 @@ public class SavedFilters {
     }
 
     private Archive archive(String runId,boolean lock) {
-        var rows=store.jdbc.query("""
-            SELECT BCOMP_INDEX,QUERY_CONTEXT_JSON,PUBLISHED_AT,LAST_FILTER_ID,RECORD_STORAGE_VERSION,DETAILS_EXPIRED
-            FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?
-            """+(lock?" FOR UPDATE":""),(rs,n)->new Archive(rs.getLong(1),rs.getString(2),rs.getString(3),rs.getString(4),
-                FullSampleTables.recordTable(rs.getLong(1),rs.getInt(5)),rs.getInt(5),"1".equals(rs.getString(6))),runId);
+        // Only writers building a filter version need the frozen SQL and field context.
+        String sql="SELECT BCOMP_INDEX,PUBLISHED_AT,LAST_FILTER_ID,RECORD_STORAGE_VERSION,DETAILS_EXPIRED"
+            +(lock?",QUERY_CONTEXT_JSON":"")+" FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?"+(lock?" FOR UPDATE":"");
+        var rows=store.jdbc.query(sql,(rs,n)->new Archive(rs.getLong(1),lock?rs.getString("QUERY_CONTEXT_JSON"):null,
+            rs.getString(2),rs.getString(3),FullSampleTables.recordTable(rs.getLong(1),rs.getInt(4)),rs.getInt(4),"1".equals(rs.getString(5))),runId);
         if (rows.isEmpty()) throw ApiException.notFound("ARCHIVE_NOT_FOUND","全量差异存档不存在");
         var archive=rows.get(0);
         if (archive.expired() || archive.published().compareTo(store.cutoff())<0) throw new ApiException(HttpStatus.GONE,"ARCHIVE_EXPIRED","全量差异存档已超过七天保留期");
@@ -262,11 +270,16 @@ public class SavedFilters {
         return summary(filterId);
     }
 
-    public CurrentDifferenceView pinned(String runId,String table,String filterId) {
-        var rows=store.jdbc.query("SELECT REQUEST_ID,REQUEST_HASH FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND ARCHIVE_RUN_ID=? AND STATE='COMPLETE'",
-            (rs,n)->rs.getString(1).startsWith("!")?rs.getString(2):filterId,filterId,runId);
+    /** Called in the same read snapshot as the archive existence, expiry and storage checks. */
+    public CurrentDifferenceView pinned(String runId,String table,long configuration,String filterId) {
+        String sql="SELECT "+SUMMARY_COLUMNS+",REQUEST_ID,REQUEST_HASH,("+FULL_MODE_COUNT+") AS FULL_MODE_COUNT"
+            +COMPLETED_FILTER+" AND ARCHIVE_RUN_ID=?";
+        var rows=store.jdbc.query(sql,(rs,n)->new Pinned(persisted(rs),
+            rs.getString("REQUEST_ID").startsWith("!")?rs.getString("REQUEST_HASH"):filterId,rs.getLong("FULL_MODE_COUNT")>0),
+            configuration,filterId,runId);
         if(rows.isEmpty())throw missing();
-        return new CurrentDifferenceView("READY",runId,table,fullMode(archive(runId,false).configuration()),null,null,rows.get(0),summary(filterId));
+        var pinned=rows.get(0);
+        return new CurrentDifferenceView("READY",runId,table,pinned.allowed(),null,null,pinned.revision(),toSummary(pinned.row()));
     }
 
     FilterSummary latest(String runId) {
@@ -301,22 +314,19 @@ public class SavedFilters {
     }
 
     private FilterSummary summary(String id) {
-        var rows=store.jdbc.query("""
-            SELECT FILTER_ID,ARCHIVE_RUN_ID,CREATED_AT,COMPLETED_AT,RULES_JSON,FIELD_COUNTS_JSON,
-            ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,
-            REMAINING_ONLY_ORIGIN_COUNT,REMAINING_ONLY_DESTINATION_COUNT,REMAINING_DIFFERENT_COUNT,HIT_ROW_COUNT,EXCLUDED_ROW_COUNT,
-            ORIGINAL_DUPLICATE_COUNT,REMAINING_DUPLICATE_COUNT
-            FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=? AND STATE='COMPLETE'
-            """,(rs,n)->persisted(rs),id);
+        var rows=store.jdbc.query("SELECT "+SUMMARY_COLUMNS+COMPLETED_FILTER,(rs,n)->persisted(rs),id);
         if (rows.isEmpty()) throw missing();
-        Persisted p=rows.get(0);
+        return toSummary(rows.get(0));
+    }
+
+    private FilterSummary toSummary(Persisted p) {
         List<FilterRule> frozen;
         Map<String,Long> counts;
         try {
             frozen=store.json.readValue(p.rules(),new TypeReference<>(){});
             counts=store.json.readValue(p.counts(),new TypeReference<>(){});
         } catch (JsonProcessingException e) { throw FilterStore.corrupt("ARCHIVE_ROW_INVALID"); }
-        Map<String,Long> hits=p.hits()==0 || frozen.isEmpty() ? Map.of() : hitCounts.get(id);
+        Map<String,Long> hits=p.hits()==0 || frozen.isEmpty() ? Map.of() : hitCounts.get(p.filterId());
         var ruleHits=frozen.stream().map(r->new FilterSummary.RuleHit(r.ruleId(),r.name(),hits.getOrDefault(r.ruleId(),0L))).toList();
         return new FilterSummary(p.filterId(),p.runId(),"COMPLETE",p.created(),p.completed(),p.originalOrigin(),p.originalDestination(),p.originalDifferent(),
             p.remainingOrigin(),p.remainingDestination(),p.remainingDifferent(),p.originalDuplicate(),p.remainingDuplicate(),p.hits(),p.excluded(),counts,frozen,ruleHits);

@@ -34,6 +34,14 @@ public class DailyResultRepository {
     private final FullArchiveRepository archives;
     private final Clock clock;
     FullArchiveRepository archives(){return archives;}
+    static final String SUMMARY_COLUMNS="""
+        BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,CONFIGURATION_NAME,CONFIGURATION_MODULE,
+        REVISER_NAME,REVISER_USERNAME,ORIGIN_DATABASE_ID,ORIGIN_DATABASE_NAME,DESTINATION_DATABASE_ID,DESTINATION_DATABASE_NAME,
+        ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,
+        ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,DETAILS_EXPIRED,SOURCE_TABLE_NAME,
+        CONFIGURATION_DISPLAY_NAME,CONFIGURATION_SCOPE,DUPLICATE_ORIGIN_COUNT,DUPLICATE_DESTINATION_COUNT,
+        DUPLICATE_SAMPLES,FULL_ARCHIVE_VERSION
+        """;
     static final RowMapper<DailyResultSummary> MAPPER=(rs,n)->new DailyResultSummary(
         rs.getLong("BCOMP_INDEX"),rs.getString("RESULT_DATE"),rs.getString("RUN_ID"),rs.getString("TASK_BUSI_DATE"),
         rs.getString("TASK_BATCH"),rs.getString("TIME_NODE"),rs.getString("CONFIGURATION_NAME"),rs.getString("CONFIGURATION_MODULE"),
@@ -131,12 +139,19 @@ public class DailyResultRepository {
     }
 
     private String dailyFilter(long index,String date,String run,String requested) {
+        // Only an implicit filter may need to be materialized before the read transaction.
+        if(requested!=null)return requested;
         var header=find(index,date,false);
         requireVersion(header,run);
         if(header.archivePublished() || archives.exists(run))
-            return archives.effectiveFilter(run,requested,false);
-        if(requested!=null)throw ApiException.notFound("FILTER_NOT_FOUND","该结果没有对应的过滤版本");
+            return archives.effectiveFilter(run,null,false);
         return null;
+    }
+
+    private boolean hasArchiveForFilter(DailyResultSummary summary,String filter) {
+        if(summary.archivePublished() || archives.exists(summary.runId()))return true;
+        if(filter!=null)throw ApiException.notFound("FILTER_NOT_FOUND","该结果没有对应的过滤版本");
+        return false;
     }
 
     private record ExportResult(DailyResultSummary summary,int version,int fieldCountSize) {}
@@ -240,7 +255,7 @@ public class DailyResultRepository {
         return find(jdbc,index,date,lock);
     }
     private DailyResultSummary find(JdbcTemplate queries,long index,String date,boolean lock) {
-        var rows=queries.query("SELECT * FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=?"+(lock?" FOR UPDATE":""),MAPPER,index,date);
+        var rows=queries.query("SELECT "+SUMMARY_COLUMNS+" FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=?"+(lock?" FOR UPDATE":""),MAPPER,index,date);
         if(rows.isEmpty()) throw ApiException.notFound("RESULT_NOT_FOUND","该核对日期尚无成功发布的结果");
         return rows.get(0);
     }
@@ -248,10 +263,10 @@ public class DailyResultRepository {
     public List<FieldPatternResult> fieldPatterns(long index,String date,String version) {return fieldPatterns(index,date,version,null);}
     public List<FieldPatternResult> fieldPatterns(long index,String date,String version,String requested) {
         String filter=dailyFilter(index,date,version,requested);
-        return transaction.execute(status->{
-            var summary=find(index,date,true);
+        return sampleTransaction.execute(status->{
+            var summary=find(index,date,false);
             requireVersion(summary,version);
-            if(summary.archivePublished() || archives.exists(version))return archives.patterns(version,filter,"remaining");
+            if(hasArchiveForFilter(summary,filter))return archives.patterns(version,filter,"remaining");
             boolean expired=samplesExpired(summary);
             return jdbc.query("SELECT PATTERN_ID,FIELDS_JSON,DIFFERENT_COUNT,SAMPLE_COUNT,COLLAPSED_PATTERN_COUNT FROM TSS_BCOMP_FIELD_DIFF_NEW WHERE BCOMP_INDEX=? AND RESULT_DATE=? AND RUN_ID=? ORDER BY CASE WHEN PATTERN_ID='__OTHER__' THEN 1 ELSE 0 END,DIFFERENT_COUNT DESC,PATTERN_ID ASC",
                 (rs,n)->new FieldPatternResult(rs.getString(1),parseFields(rs.getString(2)),rs.getLong(3),expired?0:rs.getLong(4),rs.getLong(5)),index,date,version);
@@ -288,7 +303,7 @@ public class DailyResultRepository {
         return sampleTransaction.execute(status->{
             var summary=find(index,date,false);
             requireVersion(summary,version);
-            if(summary.archivePublished() || archives.exists(version))return archives.samples(version,type,filter,"remaining",patternId,page,size,afterDiffNo);
+            if(hasArchiveForFilter(summary,filter))return archives.samples(version,type,filter,"remaining",patternId,page,size,afterDiffNo);
             summary=effectiveSummary(summary);
             if("1".equals(summary.detailsExpired()))return new Samples(summary,List.of(),page,size,0);
             if(patternId!=null && !"4".equals(type)) throw ApiException.badRequest("INVALID_PATTERN","只有字段差异支持组合筛选");
@@ -331,7 +346,7 @@ public class DailyResultRepository {
         String filter=dailyFilter(index,date,run,requested);
         return transaction.execute(tx->{
             var summary=find(index,date,true);requireVersion(summary,run);
-            if(summary.archivePublished() || archives.exists(run))return archives.duplicateGroups(run,filter,"remaining",page,size);
+            if(hasArchiveForFilter(summary,filter))return archives.duplicateGroups(run,filter,"remaining",page,size);
             if(samplesExpired(summary))return new DuplicateKeys.Groups(List.of(),page,size,0,null);
             return DuplicateKeys.daily(jdbc,dialect,json,index,date).groups(page,size);
         });
@@ -341,7 +356,7 @@ public class DailyResultRepository {
         String filter=dailyFilter(index,date,run,requested);
         return transaction.execute(tx->{
             var summary=find(index,date,true);requireVersion(summary,run);
-            if(summary.archivePublished() || archives.exists(run))return archives.duplicateDetail(run,filter,"remaining",ref,originPage,destinationPage,size);
+            if(hasArchiveForFilter(summary,filter))return archives.duplicateDetail(run,filter,"remaining",ref,originPage,destinationPage,size);
             requireUnexpired(summary);
             return DuplicateKeys.daily(jdbc,dialect,json,index,date).detail(ref,originPage,destinationPage,size);
         });

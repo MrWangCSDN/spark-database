@@ -123,6 +123,8 @@ class FullArchiveApiTest {
             connection.setAutoCommit(false);
             writer.executeUpdate("UPDATE TSS_BCOMP_RESULT_NEW SET RUN_ID='pending' WHERE RUN_ID='run2'");
             try {
+                assertThat(daily.fieldPatterns(34,"20261117","run2"))
+                    .extracting(DailyResultRepository.FieldPatternResult::patternId).containsExactly("a".repeat(64));
                 var result=daily.samples(34,"20261117","4","run2",null,0,1);
                 assertThat(result.summary().runId()).isEqualTo("run2");
                 assertThat(result.items()).extracting(DailyResultRepository.Sample::sampleNo).containsExactly(1L);
@@ -149,6 +151,13 @@ class FullArchiveApiTest {
         assertThat(next.total()).isEqualTo(3);
         assertThat(next.items()).extracting(DailyResultRepository.Sample::sampleNo).containsExactly(2147483650L);
         assertThat(next.items().get(0).detail().path("queryFields").toString()).isEqualTo("[\"amount\",\"name\"]");
+        assertThat(queries).noneMatch(sql->sql.contains("QUERY_CONTEXT_JSON") || sql.contains("SELECT *"));
+        assertThat(queries).filteredOn(sql->sql.contains("FROM TSS_BCOMP_FULL_ARCHIVE_NEW")).hasSize(1);
+        assertThat(queries).filteredOn(sql->sql.contains("FROM TSS_BCOMP_FILTER_RUN_NEW")).hasSize(1);
+        var revision=jdbc.queryForObject("SELECT REQUEST_HASH FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",String.class,filter);
+        assertThat(next.summary().current().revision()).isEqualTo(revision);
+        assertThat(next.summary().current().ignoreSqlAllowed()).isFalse();
+        assertThat(next.summary().current().summary().filterId()).isEqualTo(filter);
         assertThat(queries).filteredOn(sql->sql.contains("TSS_BCOMP_FD_34")).singleElement().satisfies(sql->
             assertThat(sql).contains("r.DIFF_NO>?").doesNotContain("COUNT("," OFFSET ","JOIN TSS_BCOMP_FILTER_DETAIL_NEW"));
         assertThat(observed.samples("run2","4",filter,"remaining",null,1,1).items())
