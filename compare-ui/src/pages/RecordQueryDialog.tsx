@@ -15,7 +15,7 @@ export function RecordQueryDialog({ request, names, isPending, data, error, bloc
   blocked: boolean
   archive?: boolean
   recovery?: RecoveryAction
-  onModeChange: (allFields: boolean) => void
+  onModeChange: (request: RecordQueryRequest) => void
   onClose: () => void
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null)
@@ -32,6 +32,11 @@ export function RecordQueryDialog({ request, names, isPending, data, error, bloc
     }
   }, [])
 
+  function changeColumns(mode: 'sample' | 'sql' | 'physical') {
+    onModeChange({ ...request, allFields: mode === 'physical', queryAllColumns: mode === 'sql' || undefined })
+  }
+  const missingDifferenceNote = request.queryAllColumns ? '本条样本没有可标记的核对差异字段。'
+    : request.allFields ? '此侧未定位到对应的物理差异列，可取消勾选查看核对字段。' : undefined
   const visibleSides: RecordQuerySide[] = request.type === '3' ? ['origin'] : request.type === '2' ? ['destination'] : ['origin', 'destination']
   return <dialog className="record-query-dialog record-query-results-dialog" ref={dialogRef} aria-labelledby={titleId} aria-describedby={descriptionId}
     onCancel={event => { event.preventDefault(); onClose() }}>
@@ -43,9 +48,12 @@ export function RecordQueryDialog({ request, names, isPending, data, error, bloc
       <button type="button" className="button ghost small" onClick={onClose}>关闭</button>
     </header>
     <div className="record-query-toolbar">
+      <label><input type="checkbox" checked={request.queryAllColumns === true} disabled={blocked || isPending}
+        onChange={event => changeColumns(event.target.checked ? 'sql' : 'sample')} />核对 SQL 全部字段</label>
       <label><input type="checkbox" checked={request.allFields} disabled={blocked || isPending}
-        onChange={event => onModeChange(event.target.checked)} />主表全部物理字段</label>
-      <span>{request.allFields ? '包含原 SQL 未投影的列' : request.type === '4' ? '显示主键与差异字段' : '显示主键与核对字段'}</span>
+        onChange={event => changeColumns(event.target.checked ? 'physical' : 'sample')} />主表全部物理字段</label>
+      <span>{request.queryAllColumns ? '按 SQL 的列顺序展示，保留别名和计算结果' : request.allFields ? '包含原 SQL 未投影的列'
+        : request.type === '4' ? '显示主键与差异字段' : '显示主键与核对字段'}</span>
       {data && <time dateTime={data.queriedAt}>查询于 {new Date(data.queriedAt).toLocaleString('zh-CN', { hour12: false })}</time>}
     </div>
     <div className="record-query-body" aria-busy={isPending}>
@@ -53,15 +61,16 @@ export function RecordQueryDialog({ request, names, isPending, data, error, bloc
       {error && <ContentState state="error" title="记录回查失败" description={error}
         action={recovery && <button type="button" className="button ghost small" onClick={recovery.onClick}>{recovery.label}</button>} />}
       {data && <div className={visibleSides.length === 2 ? 'record-query-sides dual' : 'record-query-sides'}>
-        {visibleSides.map(side => <RecordQueryResultPanel key={side} name={names[side]} side={side} physicalDifferences={data.allFields && request.type === '4'}
+        {visibleSides.map(side => <RecordQueryResultPanel key={side} name={names[side]} side={side}
+          missingDifferenceNote={request.type === '4' ? missingDifferenceNote : undefined}
           result={data.sides.find(item => item.side === side)} />)}
       </div>}
     </div>
   </dialog>
 }
 
-function RecordQueryResultPanel({ name, side, result, physicalDifferences }: {
-  name: string; side: RecordQuerySide; result?: RecordQuerySideResult; physicalDifferences: boolean
+function RecordQueryResultPanel({ name, side, result, missingDifferenceNote }: {
+  name: string; side: RecordQuerySide; result?: RecordQuerySideResult; missingDifferenceNote?: string
 }) {
   const titleId = useId()
   return <section className="record-query-side" aria-labelledby={titleId}>
@@ -72,8 +81,8 @@ function RecordQueryResultPanel({ name, side, result, physicalDifferences }: {
     {!result || result.errorCode
       ? <ContentState state="error" title="数据库查询失败" description={result?.errorMessage || '未取得该侧的查询结果。'} />
       : <>
-        {physicalDifferences && result.rows.length > 0 && result.columns.length > 0 && !result.columns.some(column => column.different) &&
-          <p className="record-query-note">此侧未定位到对应的物理差异列，可取消勾选查看核对字段。</p>}
+        {missingDifferenceNote && result.rows.length > 0 && result.columns.length > 0 && !result.columns.some(column => column.different) &&
+          <p className="record-query-note">{missingDifferenceNote}</p>}
         {!!result.columns.length && <div className="table-wrap record-query-grid" role="region" aria-label="查询结果" tabIndex={0}>
           {result.rows.length === 1 && !result.hasMore
             ? <table className="record-query-fields">

@@ -3,7 +3,7 @@ package cn.sunline.tss.compare.result;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.List;
 
-record RecordQueryResponse(String queriedAt, boolean allFields, List<Side> sides) {
+record RecordQueryResponse(String queriedAt, boolean allFields, boolean queryAllColumns, List<Side> sides) {
     record Parameter(String type, String value) {}
     record Column(String name, String type, boolean different) {}
 

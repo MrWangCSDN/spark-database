@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { ConfigurationDetail } from '../src/api/types'
+import type { ConfigurationDetail, RecordQueryRequest } from '../src/api/types'
 
 const resultPath = '/api/results/8/20261129'
 const summary = {
@@ -10,8 +10,8 @@ const summary = {
   differentCount: 2, detailLimit: -1, originSamples: 2, destinationSamples: 2, differentSamples: 2,
   publishedAt: '20261130120000', detailsExpired: '0'
 }
-const originSql = "SELECT * FROM (SELECT ID, BRANCH, BALANCE FROM acct.customer WHERE business_date = '20261129') t"
-const destinationSql = "SELECT * FROM (SELECT ID, BRANCH, BALANCE FROM acct.customer_v2 WHERE business_date = '20261129') t"
+const originSql = "SELECT * FROM (SELECT ID, BRANCH, BALANCE, ROUND(FEE, 2) AS BOOKED_FEE FROM acct.customer WHERE business_date = '20261129') t"
+const destinationSql = originSql.replace('acct.customer ', 'acct.customer_v2 ')
 const originQuery = 'SELECT s.ID, s.BRANCH, s.BALANCE FROM (SELECT ID, BRANCH, BALANCE FROM acct.customer) s WHERE s.ID = ? AND s.BRANCH IS NULL'
 const physicalQuery = 'SELECT t.* FROM acct.customer t WHERE t.CUSTOMER_ID = ? AND t.BRANCH_CODE IS NULL'
 const keys = [{ name: 'ID', label: '客户号' }, { name: 'BRANCH', label: '分行' }]
@@ -24,16 +24,19 @@ const record = (sampleNo: number, id: string) => ({
     truncated: false
   }
 })
-const recordSide = (side: 'origin' | 'destination', allFields: boolean, type = '4') => ({
+const recordSide = (side: 'origin' | 'destination', allFields: boolean, type = '4', queryAllColumns = false) => ({
   side, databaseId: side === 'origin' ? 1 : 2, databaseName: side === 'origin' ? 'SIT' : 'UAT',
-  sql: allFields ? physicalQuery : originQuery,
-  parameters: [{ type: 'VARCHAR', value: ' C002 ' }],
+  sql: queryAllColumns ? `SELECT s.* FROM (${side === 'origin' ? originSql : destinationSql}) s WHERE s.ID = ? AND s.BRANCH IS NULL`
+    : allFields ? physicalQuery : originQuery,
+  parameters: [{ type: 'VARCHAR', value: side === 'origin' ? ' C002 ' : 'C002' }],
   columns: [
     { name: 'ID', type: 'VARCHAR' }, { name: 'BRANCH', type: 'VARCHAR' },
     { name: allFields ? 'ACCT_BAL' : 'BALANCE', type: 'DECIMAL', different: type === '4' },
-    ...(allFields ? [{ name: 'INTERNAL_NOTE', type: 'VARCHAR' }] : [])
+    ...(allFields ? [{ name: 'INTERNAL_NOTE', type: 'VARCHAR' }] : []),
+    ...(queryAllColumns ? [{ name: 'BOOKED_FEE', type: 'DECIMAL' }] : [])
   ],
-  rows: [[side === 'origin' ? 'C002' : 'C003', null, side === 'origin' ? '100' : '200', ...(allFields ? ['原 SQL 未投影的物理列'] : [])]],
+  rows: [[side === 'origin' ? ' C002 ' : 'C002', null, side === 'origin' ? '100' : '200',
+    ...(allFields ? ['原 SQL 未投影的物理列'] : []), ...(queryAllColumns ? ['9.25'] : [])]],
   hasMore: false, truncated: false, errorCode: null, errorMessage: null
 })
 
@@ -65,7 +68,7 @@ async function mockResult(page: Page, options: { legacy?: boolean; expired?: boo
     } })
     if (url.pathname === `${resultPath}/field-patterns`) return route.fulfill({ json: [] })
     if (url.pathname === `${resultPath}/record-query`) {
-      const body = route.request().postDataJSON() as { version: string; type: string; sampleNo: number; allFields: boolean }
+      const body = route.request().postDataJSON() as RecordQueryRequest
       bodies.push(body)
       expect(route.request().method()).toBe('POST')
       if (options.replace && body.version === 'v1') {
@@ -73,7 +76,8 @@ async function mockResult(page: Page, options: { legacy?: boolean; expired?: boo
         return route.fulfill({ status: 409, json: { code: 'RESULT_REPLACED', message: '当天结果已更新，请刷新后查看' } })
       }
       await new Promise(resolve => setTimeout(resolve, 180))
-      const origin = recordSide('origin', body.allFields, body.type), destination = recordSide('destination', body.allFields, body.type)
+      const origin = recordSide('origin', body.allFields, body.type, body.queryAllColumns)
+      const destination = recordSide('destination', body.allFields, body.type, body.queryAllColumns)
       const failed = { ...destination, columns: [], rows: [], errorCode: 'QUERY_TIMEOUT', errorMessage: '目标数据库查询超时' }
       await route.fulfill({ json: {
         queriedAt: '2026-11-30T04:00:00Z', allFields: body.allFields,
@@ -111,6 +115,10 @@ test('pairs frozen key names with their values and sends the selected sample num
   await expect(dialog.locator('mark')).toHaveCount(0)
   await expect(dialog.getByRole('cell', { name: 'NULL' })).toBeVisible()
   await expect(dialog.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toHaveCount(0)
+  await dialog.getByRole('checkbox', { name: '核对 SQL 全部字段' }).check()
+  await expect(dialog.getByRole('cell', { name: '9.25' })).toBeVisible()
+  await expect(dialog.getByRole('region', { name: /UAT/ })).toHaveCount(0)
+  await expect(dialog.getByText('本条样本没有可标记的核对差异字段。')).toHaveCount(0)
   await allFields.check()
   await expect(dialog.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
   await expect(dialog.getByRole('cell', { name: '原 SQL 未投影的物理列' })).toBeVisible()
@@ -124,33 +132,74 @@ test('pairs frozen key names with their values and sends the selected sample num
   await expect(dialog).toHaveCount(0)
   await expect(row.getByRole('button', { name: 'DB 查询' })).toBeFocused()
   await row.getByRole('button', { name: 'DB 查询' }).click()
-  await expect(dialog.getByRole('checkbox')).not.toBeChecked()
+  await expect(allFields).not.toBeChecked()
+  await expect(dialog.getByRole('checkbox', { name: '核对 SQL 全部字段' })).not.toBeChecked()
   await expect(dialog.getByRole('cell', { name: '100' })).toBeVisible()
   expect(bodies).toEqual([
     { version: 'v1', type: '3', sampleNo: 19, allFields: false },
+    { version: 'v1', type: '3', sampleNo: 19, allFields: false, queryAllColumns: true },
     { version: 'v1', type: '3', sampleNo: 19, allFields: true },
     { version: 'v1', type: '3', sampleNo: 19, allFields: false }
   ])
 })
 
+test('switches directly between keyed SQL output, physical columns and the sample fields', async ({ page }, testInfo) => {
+  const bodies = await mockResult(page)
+  await page.getByRole('tab', { name: /主键相同、字段不同/ }).click()
+  await page.getByRole('button', { name: 'DB 查询' }).nth(1).click()
+  const dialog = page.getByRole('dialog')
+  const projected = dialog.getByRole('checkbox', { name: '核对 SQL 全部字段' })
+  const physical = dialog.getByRole('checkbox', { name: '主表全部物理字段' })
+  await expect(dialog.getByRole('rowheader', { name: /BOOKED_FEE/ })).toHaveCount(0)
+  await projected.check()
+  await expect(physical).not.toBeChecked()
+  for (const [sideName, balance] of [['SIT', '100'], ['UAT', '200']]) {
+    const side = dialog.getByRole('region', { name: new RegExp(sideName) })
+    await expect(side.getByRole('rowheader')).toHaveText(['IDVARCHAR', 'BRANCHVARCHAR', 'BALANCEDECIMAL核对差异', 'BOOKED_FEEDECIMAL'])
+    await expect(side.getByRole('cell', { name: '9.25' })).toBeVisible()
+    await expect(side.locator('mark')).toHaveText([balance])
+    await expect(side.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toHaveCount(0)
+  }
+  await dialog.screenshot({ path: testInfo.outputPath('sql-all-columns.png'), animations: 'disabled' })
+  await physical.check()
+  await expect(projected).not.toBeChecked()
+  await expect(dialog.getByRole('cell', { name: '原 SQL 未投影的物理列' })).toHaveCount(2)
+  await expect(dialog.getByRole('rowheader', { name: /BOOKED_FEE/ })).toHaveCount(0)
+  await projected.check()
+  await expect(dialog.getByRole('cell', { name: '9.25' })).toHaveCount(2)
+  await projected.uncheck()
+  await expect(dialog.getByRole('rowheader', { name: /BALANCE/ })).toHaveCount(2)
+  await expect(dialog.getByRole('rowheader', { name: /BOOKED_FEE|INTERNAL_NOTE/ })).toHaveCount(0)
+  const sample = { version: 'v1', type: '4', sampleNo: 19, allFields: false }
+  const sqlOutput = { ...sample, queryAllColumns: true }
+  expect(bodies).toEqual([sample, sqlOutput, { ...sample, allFields: true }, sqlOutput, sample])
+})
+
 for (const theme of ['light', 'dark']) {
   test(`emphasizes the entire difference field and each database value in ${theme} theme`, async ({ page }, testInfo) => {
-    await page.setViewportSize({ width: 1240, height: 560 })
+    await page.setViewportSize({ width: 1240, height: 615 })
     await mockResult(page)
-    await page.route('**/record-query', route => route.fulfill({ json: {
-      queriedAt: '2026-11-30T04:00:00Z', allFields: false,
-      sides: (['origin', 'destination'] as const).map(side => ({
-        ...recordSide(side, false),
-        columns: [{ name: 'lglpern_cd', type: 'varchar' }, { name: 'loan_duebill_cd', type: 'varchar' },
-          { name: 'crn_perds', type: 'int8' }, { name: 'repymtddln_nxt_pnamt', type: 'numeric', different: true }],
-        rows: [['0000', 'DEMO-00821', '1', side === 'origin' ? '0' : '1']]
-      }))
-    } }))
+    await page.route('**/record-query', route => {
+      const { queryAllColumns } = route.request().postDataJSON() as RecordQueryRequest
+      return route.fulfill({ json: {
+        queriedAt: '2026-11-30T04:00:00Z', allFields: false, queryAllColumns: !!queryAllColumns,
+        sides: (['origin', 'destination'] as const).map(side => ({
+          ...recordSide(side, false),
+          columns: [...(queryAllColumns ? [{ name: 'ac_act_acd_int', type: 'numeric' }] : []),
+            { name: 'lglpern_cd', type: 'varchar' }, { name: 'loan_duebill_cd', type: 'varchar' },
+            { name: 'crn_perds', type: 'int8' }, { name: 'crn_sb_perds', type: 'int8' },
+            { name: 'repymtddln_nxt_pnamt', type: 'numeric', different: true }],
+          rows: [[...(queryAllColumns ? ['12.37500'] : []), '0000', 'DEMO-00821', '1', '1000', side === 'origin' ? '0' : '1']]
+        }))
+      } })
+    })
     await page.getByLabel('主题').selectOption(theme)
     await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
     await page.getByRole('tab', { name: /主键相同、字段不同/ }).click()
     await page.getByRole('button', { name: 'DB 查询' }).nth(1).click()
     const dialog = page.getByRole('dialog', { name: 'DB 查询' })
+    await dialog.getByRole('checkbox', { name: '核对 SQL 全部字段' }).check()
+    await expect(dialog.getByRole('cell', { name: '12.37500', exact: true })).toHaveCount(2)
     for (const [name, value] of [['SIT', '0'], ['UAT', '1']]) {
       const side = dialog.getByRole('region', { name: new RegExp(name) })
       const row = side.getByRole('row').filter({ has: page.getByRole('rowheader', { name: /repymtddln_nxt_pnamt.*核对差异/ }) })
@@ -352,7 +401,8 @@ test('refreshes a replaced result and queries again with the new version', async
   await page.getByRole('button', { name: 'DB 查询' }).nth(1).click()
   const dialog = page.getByRole('dialog')
   await expect(dialog.getByRole('alert')).toContainText('当天结果已更新，请刷新后查看')
-  await expect(dialog.getByRole('checkbox')).toBeDisabled()
+  await expect(dialog.getByRole('checkbox', { name: '核对 SQL 全部字段' })).toBeDisabled()
+  await expect(dialog.getByRole('checkbox', { name: '主表全部物理字段' })).toBeDisabled()
   await dialog.getByRole('button', { name: '刷新结果' }).click()
   await expect(dialog).toHaveCount(0)
   await page.getByRole('button', { name: 'DB 查询' }).nth(1).click()
@@ -372,7 +422,8 @@ test('invalidates an open query when the summary refresh observes a different ve
   await page.clock.fastForward(15000)
   await expect(dialog.getByRole('alert')).toContainText('当天结果已更新')
   await expect(dialog.getByRole('cell', { name: '100' })).toHaveCount(0)
-  await expect(dialog.getByRole('checkbox')).toBeDisabled()
+  await expect(dialog.getByRole('checkbox', { name: '核对 SQL 全部字段' })).toBeDisabled()
+  await expect(dialog.getByRole('checkbox', { name: '主表全部物理字段' })).toBeDisabled()
   expect(bodies).toEqual([{ version: 'v1', type: '3', sampleNo: 19, allFields: false }])
 })
 

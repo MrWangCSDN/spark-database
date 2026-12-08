@@ -94,7 +94,7 @@ export interface SampleQueryContext {
   originSql?: string | null; destinationSql?: string | null
 }
 export interface RecordQueryRequest {
-  version: string; type: SampleDifferenceType; sampleNo: number; allFields: boolean; filterId?: string
+  version: string; type: SampleDifferenceType; sampleNo: number; allFields: boolean; queryAllColumns?: boolean; filterId?: string
 }
 export interface RecordQueryParameter { type: string; value: string | null }
 export interface RecordQueryColumn { name: string; type: string; different?: boolean }
@@ -105,7 +105,7 @@ export interface RecordQuerySideResult {
   errorCode?: string | null; errorMessage?: string | null
 }
 export interface RecordQueryResult {
-  queriedAt: string; allFields: boolean; sides: RecordQuerySideResult[]
+  queriedAt: string; allFields: boolean; queryAllColumns?: boolean; sides: RecordQuerySideResult[]
 }
 export interface FieldPattern {
   patternId: string; fields: string[]; differentCount: number; sampleCount: number; collapsedPatternCount: number

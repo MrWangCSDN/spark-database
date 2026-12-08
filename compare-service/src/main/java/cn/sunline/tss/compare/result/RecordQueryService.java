@@ -54,9 +54,7 @@ final class RecordQueryService implements AutoCloseable {
         this.totalTimeoutNanos=totalTimeout.toNanos();
     }
 
-    record Request(String version,String type,long sampleNo,boolean allFields,String filterId) {
-        Request(String version,String type,long sampleNo,boolean allFields){this(version,type,sampleNo,allFields,null);}
-    }
+    record Request(String version,String type,long sampleNo,ReadOnlyRecordQuery.FieldScope scope,String filterId) {}
     record Key(String name,String label) {}
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record Context(boolean available,String unavailableReason,List<Key> keys,String originSql,String destinationSql) {}
@@ -103,7 +101,7 @@ final class RecordQueryService implements AutoCloseable {
                 var job=new Job(target,new RunningQuery(queryDeadline),new CompletableFuture<>());
                 queries.execute(()-> {
                     try {
-                        job.result().complete(runner.run(target,data.context(),data.sample(),request.type(),request.allFields(),job.running()));
+                        job.result().complete(runner.run(target,data.context(),data.sample(),request.type(),request.scope(),job.running()));
                     } finally {
                         slots.release();
                     }
@@ -114,7 +112,8 @@ final class RecordQueryService implements AutoCloseable {
             var sides=new ArrayList<RecordQueryResponse.Side>(jobs.size());
             for (var job:jobs) sides.add(await(job,queryDeadline));
             readMetadata(deadline,check);
-            return new RecordQueryResponse(queriedAt,request.allFields(),List.copyOf(sides));
+            return new RecordQueryResponse(queriedAt,request.scope()==ReadOnlyRecordQuery.FieldScope.PHYSICAL,
+                request.scope()==ReadOnlyRecordQuery.FieldScope.QUERY,List.copyOf(sides));
         } catch (RejectedExecutionException error) {
             throw busy();
         } finally {

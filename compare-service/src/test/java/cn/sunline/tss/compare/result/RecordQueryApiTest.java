@@ -47,6 +47,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.HexFormat;
 import java.util.UUID;
 
+import static org.hamcrest.Matchers.contains;
 import static org.hamcrest.Matchers.containsString;
 import static org.springframework.http.MediaType.APPLICATION_JSON;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
@@ -160,6 +161,9 @@ class RecordQueryApiTest {
                 .andExpect(jsonPath("$.sides[0].columns[3].name").value("HIDDEN_NOTE"))
                 .andExpect(jsonPath("$.sides[0].columns[0].different").value(true))
                 .andExpect(jsonPath("$.sides[0].columns[2].different").value(false));
+            mvc.perform(post(path).contentType(APPLICATION_JSON).content(body+",\"queryAllColumns\":true}")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sides[0].columns[*].name").value(contains("BUSINESS_CODE","SEQ","AMOUNT")))
+                .andExpect(jsonPath("$.sides[0].columns[*].different").value(contains(true,false,false)));
             mvc.perform(post(path).contentType(APPLICATION_JSON).content(body.replace("selection","missing")+"}")).andExpect(status().isNotFound());
         }
         metadata.update("UPDATE TSS_BCOMP_FILTER_DETAIL_NEW SET EXCLUDED_FLAG='1',REMAINING_FIELDS_JSON='[]'");
@@ -217,6 +221,72 @@ class RecordQueryApiTest {
             .andExpect(jsonPath("$.sides[0].rows[0][3]").value("physical origin"))
             .andExpect(jsonPath("$.sides[0].rows.length()").value(2))
             .andExpect(jsonPath("$.sides[1].rows[0][3]").value("physical dest"));
+    }
+
+    @ParameterizedTest @ValueSource(strings={RESULT+"/record-query","/api/full-archives/v1/record-query"})
+    void allSqlColumnsReturnEachSidesFrozenOutputIncludingUnconfiguredJoinedColumns(String path) throws Exception {
+        String inner="SELECT r.code AS business_code,r.seq,r.amount+f.delta AS amount,f.delta AS extra "
+            +"FROM records r JOIN (SELECT 2 AS delta) f ON r.active=1";
+        source("origin","(SELECT q.business_code,q.seq,q.amount,q.extra FROM ("+inner+") q) orig");
+        source("destination","(SELECT q.extra,q.amount AS \"NetAmount\",q.seq,q.business_code FROM ("+inner+") q) dest");
+        freezeSqlOutputColumns("origin","origin");
+        freezeSqlOutputColumns("destination","dest");
+        var fields=snapshot.path("fields");
+        ((ObjectNode)fields.get(0)).put("destinationPosition",4);
+        ((ObjectNode)fields.get(1)).put("destinationPosition",3);
+        ((ObjectNode)fields.get(2)).put("destinationPosition",2);
+        save();
+        if (path.startsWith("/api/full-archives")) publishArchive();
+        mvc.perform(post(path).contentType(APPLICATION_JSON).content("""
+            {"version":"v1","type":"4","sampleNo":14,"queryAllColumns":true}
+            """)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.queryAllColumns").value(true))
+            .andExpect(jsonPath("$.allFields").value(false))
+            .andExpect(jsonPath("$.sides.length()").value(2))
+            .andExpect(jsonPath("$.sides[0].columns[*].name").value(contains("BUSINESS_CODE","SEQ","AMOUNT","EXTRA")))
+            .andExpect(jsonPath("$.sides[0].columns[*].different").value(contains(false,false,true,false)))
+            .andExpect(jsonPath("$.sides[0].rows.length()").value(1))
+            .andExpect(jsonPath("$.sides[0].rows[0]").value(contains(" old ","1.230","13","2")))
+            .andExpect(jsonPath("$.sides[1].columns[*].name").value(contains("EXTRA","NetAmount","SEQ","BUSINESS_CODE")))
+            .andExpect(jsonPath("$.sides[1].columns[*].different").value(contains(false,true,false,false)))
+            .andExpect(jsonPath("$.sides[1].rows.length()").value(1))
+            .andExpect(jsonPath("$.sides[1].rows[0]").value(contains("2","24","1.230","old")));
+    }
+
+    private void freezeSqlOutputColumns(String side,String database) throws Exception {
+        var frozen=(ObjectNode)snapshot.path(side);
+        try (var connection=DriverManager.getConnection("jdbc:h2:"+dir.resolve(database),"sa","rotated");
+             var statement=connection.createStatement();
+             var empty=statement.executeQuery(frozen.path("sql").textValue()+" WHERE 1=0")) {
+            var columns=frozen.putArray("columns");
+            var schema=empty.getMetaData();
+            for (int i=1;i<=schema.getColumnCount();i++) {
+                columns.addObject().put("label",schema.getColumnLabel(i)).put("jdbcType",schema.getColumnType(i))
+                    .put("typeName",schema.getColumnTypeName(i));
+            }
+        }
+    }
+
+    @Test void starProjectionKeepsPublishedColumnsAndReportsADroppedColumnPerSide() throws Exception {
+        source("origin","(SELECT * FROM records WHERE active=1) src");
+        freezeSqlOutputColumns("origin","origin");
+        save();
+        String body="""
+            {"version":"v1","type":"4","sampleNo":14,"queryAllColumns":true}
+            """;
+        try (var connection=DriverManager.getConnection("jdbc:h2:"+dir.resolve("origin"),"sa","rotated");
+             var statement=connection.createStatement()) {
+            statement.execute("ALTER TABLE records ADD COLUMN added_after_comparison INT");
+        }
+        mvc.perform(post(RESULT+"/record-query").contentType(APPLICATION_JSON).content(body)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[0].columns[*].name").value(contains("CODE","SEQ","AMOUNT","HIDDEN_NOTE","ACTIVE")));
+        try (var connection=DriverManager.getConnection("jdbc:h2:"+dir.resolve("origin"),"sa","rotated");
+             var statement=connection.createStatement()) {
+            statement.execute("ALTER TABLE records DROP COLUMN hidden_note");
+        }
+        mvc.perform(post(RESULT+"/record-query").contentType(APPLICATION_JSON).content(body)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[0].errorCode").value("QUERY_SQL_UNSUPPORTED"))
+            .andExpect(jsonPath("$.sides[1].rows[0][2]").value("22"));
     }
 
     @Test void axonWrappedFrozenSqlResolvesCompositeKeysAndHighlightsThePhysicalDifference() throws Exception {
@@ -314,6 +384,15 @@ class RecordQueryApiTest {
             .andExpect(jsonPath("$.sides[0].sql",containsString("IS NULL")))
             .andExpect(jsonPath("$.sides[0].rows[0][2]").value("33"))
             .andExpect(jsonPath("$.sides[0].rows.length()").value(1));
+        mvc.perform(post(RESULT+"/record-query").contentType(APPLICATION_JSON).content("""
+            {"version":"v1","type":"3","sampleNo":13,"allFields":false,"queryAllColumns":true}
+            """)).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides.length()").value(1))
+            .andExpect(jsonPath("$.sides[0].sql",containsString("IS NULL")))
+            .andExpect(jsonPath("$.sides[0].parameters.length()").value(1))
+            .andExpect(jsonPath("$.sides[0].rows.length()").value(1))
+            .andExpect(jsonPath("$.sides[0].rows[0][2]").value("33"))
+            .andExpect(jsonPath("$.sides[0].columns[*].different").value(contains(false,false,false)));
         ((ObjectNode)snapshot.path("origin").path("columns").get(1)).put("jdbcType",2014).put("typeName","TIMESTAMP WITH TIME ZONE");
         save();
         query("3",13,false).andExpect(status().isOk()).andExpect(jsonPath("$.sides[0].errorCode").value("KEY_TYPE_UNSUPPORTED"));
@@ -350,6 +429,8 @@ class RecordQueryApiTest {
             "{\"version\":\"v1\",\"type\":3,\"sampleNo\":13}",
             "{\"version\":\"v1\",\"type\":\"3\",\"sampleNo\":13.0}",
             "{\"version\":\"v1\",\"type\":\"3\",\"sampleNo\":13,\"allFields\":\"false\"}",
+            "{\"version\":\"v1\",\"type\":\"3\",\"sampleNo\":13,\"queryAllColumns\":\"true\"}",
+            "{\"version\":\"v1\",\"type\":\"3\",\"sampleNo\":13,\"allFields\":true,\"queryAllColumns\":true}",
             "{\"version\":\"v1\",\"type\":\"3\",\"sampleNo\":0}"}) {
             mvc.perform(post(RESULT+"/record-query").contentType(APPLICATION_JSON).content(body))
                 .andExpect(status().isBadRequest());

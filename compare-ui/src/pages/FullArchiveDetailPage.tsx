@@ -311,7 +311,7 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
       {type !== '5' && samples.data && !samples.isError && <Pagination page={page} size={samples.data.size} total={samples.data.total} onChange={next => changePage(next, samples.data)} />}
     </section>
     {request && !refreshing && <RecordQueryDialog request={request} names={names} archive isPending={record.isPending} data={blocked ? undefined : record.data}
-      error={record.error?.message} blocked={blocked} onClose={closeRecord} onModeChange={allFields => runRecord({ ...request, allFields })}
+      error={record.error?.message} blocked={blocked} onClose={closeRecord} onModeChange={runRecord}
       recovery={archiveErrors.has(errorCode(record.error))
         ? { label: '刷新存档', onClick: () => { closeRecord(); refreshDifferences(); void context.refetch() } }
         : record.error && !blocked ? { label: '重试查询', onClick: () => runRecord(request) } : undefined} />}

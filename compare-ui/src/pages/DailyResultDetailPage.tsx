@@ -257,7 +257,7 @@ export function DailyResultDetailPage() {
     </section></>}
     {request && item.detailsExpired !== '1' && !archiveUnavailable && !viewLoading && <RecordQueryDialog request={request} names={names} data={blockedRequest ? undefined : record.data}
       error={recordError} blocked={blockedRequest} isPending={!blockedRequest && record.isPending} onClose={closeRecord}
-      onModeChange={allFields => runRecord({ ...request, allFields })}
+      onModeChange={runRecord}
       recovery={obsoleteRequest || expiredRequest || refreshableRecordErrors.has(errorCode)
         ? { label: '刷新结果', onClick: () => { closeRecord(); void refreshRecordData() } }
         : recordError && !blockedRequest ? { label: '重试查询', onClick: () => runRecord(request) } : undefined} />}

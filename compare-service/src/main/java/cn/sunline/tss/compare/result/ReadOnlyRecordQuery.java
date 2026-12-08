@@ -45,6 +45,8 @@ final class ReadOnlyRecordQuery {
     private static final List<Column> NO_COLUMNS = List.of();
     private static final List<List<String>> NO_ROWS = List.of();
 
+    enum FieldScope { SUMMARY, QUERY, PHYSICAL }
+
     enum Family {
         POSTGRES, MYSQL, ORACLE, H2;
 
@@ -105,10 +107,10 @@ final class ReadOnlyRecordQuery {
     }
 
     Side run(QueryTarget target,RecordQuerySnapshot snapshot,RecordQuerySnapshot.Sample sample,
-             String type,boolean allFields,RunningQuery running) {
+             String type,FieldScope scope,RunningQuery running) {
         try {
             running.check();
-            return query(target,snapshot,sample,type,allFields,running);
+            return query(target,snapshot,sample,type,scope,running);
         } catch (QueryFailure failure) {
             return running.failed(target,failure);
         } catch (SQLTimeoutException failure) {
@@ -118,6 +120,10 @@ final class ReadOnlyRecordQuery {
             if (running.timedOut() || "57014".equals(state) || "HYT00".equals(state) || failure.getErrorCode()==1013
                 || failure.getErrorCode()==3024)
                 return running.failed(target,QueryFailure.timeout());
+            if (scope==FieldScope.QUERY && ("42703".equals(state) || "42S22".equals(state)
+                || "42122".equals(state) || failure.getErrorCode()==904))
+                return running.failed(target,new QueryFailure("QUERY_SQL_UNSUPPORTED",
+                    "核对 SQL 找不到本次核对保存的字段，请检查字段名与别名是否已变更"));
             return running.failed(target,queryFailed());
         } catch (Exception failure) {
             return running.failed(target,running.timedOut()?QueryFailure.timeout():queryFailed());
@@ -125,11 +131,12 @@ final class ReadOnlyRecordQuery {
     }
 
     private Side query(QueryTarget target,RecordQuerySnapshot snapshot,RecordQuerySnapshot.Sample sample,
-                       String type,boolean allFields,RunningQuery running) throws Exception {
+                       String type,FieldScope scope,RunningQuery running) throws Exception {
         boolean origin = target.origin();
         var source = origin?snapshot.origin():snapshot.destination();
         var root = RecordQuerySql.validate(source);
-        var projection = allFields?List.<RecordQuerySnapshot.Field>of():projection(snapshot,source,origin,sample,type);
+        boolean physical=scope==FieldScope.PHYSICAL;
+        var projection=physical?List.<String>of():projection(snapshot,source,origin,sample,type,scope);
         var differences = "4".equals(type) && sample.queryFields()!=null
             ? snapshot.fields().stream().filter(field -> sample.queryFields().contains(field.name())).toList()
             : List.<RecordQuerySnapshot.Field>of();
@@ -147,9 +154,9 @@ final class ReadOnlyRecordQuery {
                 startReadOnly(connection,metadata,family,running);
                 String quote=metadata.getIdentifierQuoteString();
                 if (!"\"".equals(quote) && !"`".equals(quote)) throw readOnlyUnavailable();
-                var names=allFields?identifierNames(connection,metadata,family,running):null;
-                var lookup=allFields?RecordQuerySql.lookup(root,source,origin,snapshot.keys(),differences,names):null;
-                Set<String> highlights=allFields?lookup.differentColumns():differences.stream()
+                var names=physical?identifierNames(connection,metadata,family,running):null;
+                var lookup=physical?RecordQuerySql.lookup(root,source,origin,snapshot.keys(),differences,names):null;
+                Set<String> highlights=physical?lookup.differentColumns():differences.stream()
                     .map(field -> source.column(field,origin).label()).collect(Collectors.toSet());
                 var sql=buildQuery(metadata,names,quote,source,origin,projection,lookup,sample,values);
                 var parameters=values.stream().filter(value -> value.raw()!=null).map(RecordQueryKey::parameter).toList();
@@ -167,7 +174,7 @@ final class ReadOnlyRecordQuery {
                         configure(prepared,values,transport.fetchedRows());
                         running.check();
                         try (var rows=prepared.executeQuery()) {
-                            return collect(target,running,rows,transport,highlights,allFields && family==Family.MYSQL);
+                            return collect(target,running,rows,transport,highlights,physical && family==Family.MYSQL);
                         }
                     } finally {
                         running.statement.set(null);
@@ -213,25 +220,32 @@ final class ReadOnlyRecordQuery {
         }
     }
 
-    private static List<RecordQuerySnapshot.Field> projection(RecordQuerySnapshot snapshot,RecordQuerySnapshot.Side side,
-            boolean origin,RecordQuerySnapshot.Sample sample,String type) throws QueryFailure {
-        var fields = snapshot.fields();
-        if ("4".equals(type)) {
-            if (sample.queryFields()==null)
-                throw new QueryFailure("QUERY_FIELDS_UNAVAILABLE","此样本缺少完整的差异字段，仍可查询主表物理字段");
-            fields=fields.stream().filter(field -> field.key() || sample.queryFields().contains(field.name())).toList();
+    private static List<String> projection(RecordQuerySnapshot snapshot,RecordQuerySnapshot.Side side,
+            boolean origin,RecordQuerySnapshot.Sample sample,String type,FieldScope scope) throws QueryFailure {
+        List<String> selected;
+        if (scope==FieldScope.QUERY) {
+            // Each side freezes its complete JDBC output in SQL order, including unconfigured columns.
+            selected=side.columns().stream().map(RecordQuerySnapshot.Column::label).toList();
+        } else {
+            var fields=snapshot.fields();
+            if ("4".equals(type)) {
+                if (sample.queryFields()==null)
+                    throw new QueryFailure("QUERY_FIELDS_UNAVAILABLE","此样本缺少完整的差异字段，仍可查询全部字段");
+                fields=fields.stream().filter(field -> field.key() || sample.queryFields().contains(field.name())).toList();
+            }
+            selected=fields.stream().map(field -> side.column(field,origin).label()).toList();
         }
-        if (fields.size()>MAX_COLUMNS) throw tooManyColumns();
+        if (selected.size()>MAX_COLUMNS) throw tooManyColumns();
         var duplicateLabels = new HashSet<String>();
         var allLabels = new HashSet<String>();
         for (var column : side.columns()) {
             if (!allLabels.add(column.label())) duplicateLabels.add(column.label());
         }
-        for (var field : fields) {
-            if (duplicateLabels.contains(side.column(field,origin).label()))
+        for (var label : selected) {
+            if (duplicateLabels.contains(label))
                 throw new QueryFailure("QUERY_SQL_UNSUPPORTED","本次核对SQL的字段别名存在歧义");
         }
-        return fields;
+        return selected;
     }
 
     private static Connection open(Database database) throws Exception {
@@ -296,13 +310,13 @@ final class ReadOnlyRecordQuery {
 
     private static String buildQuery(DatabaseMetaData metadata,Names names,String quote,
                                      RecordQuerySnapshot.Side side,boolean origin,
-                                     List<RecordQuerySnapshot.Field> projection,RecordQuerySql.Lookup lookup,
+                                     List<String> projection,RecordQuerySql.Lookup lookup,
                                      RecordQuerySnapshot.Sample sample,List<RecordQueryKey> values) throws SQLException,QueryFailure {
         String select;
         String from;
         List<String> keyColumns;
         if (lookup==null) {
-            select=String.join(",",projection.stream().map(field -> qualified(quote,side.column(field,origin).label())).toList());
+            select=String.join(",",projection.stream().map(label -> qualified(quote,label)).toList());
             from="("+side.sql()+")";
             keyColumns=sample.keys().stream().map(key -> side.column(key.field(),origin).label()).toList();
         } else {

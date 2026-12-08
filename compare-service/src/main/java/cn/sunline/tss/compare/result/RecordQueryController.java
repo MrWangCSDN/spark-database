@@ -14,7 +14,7 @@ import java.util.Set;
 @RequestMapping("/api/results/{index}/{date}")
 final class RecordQueryController {
     private static final int MAX_BODY_BYTES = 4096;
-    private static final Set<String> MEMBERS = Set.of("version","type","sampleNo","allFields","filterId");
+    private static final Set<String> MEMBERS = Set.of("version","type","sampleNo","allFields","queryAllColumns","filterId");
     private static final Set<String> TYPES = Set.of("2","3","4");
     private final RecordQueryService service;
     private final ObjectMapper json;
@@ -54,11 +54,18 @@ final class RecordQueryController {
             String type=RecordQuerySnapshot.requiredText(root,"type");
             var number=root.path("sampleNo");
             var all=root.path("allFields");
+            var queryAll=root.path("queryAllColumns");
             if (!TYPES.contains(type) || !number.isIntegralNumber() || !number.canConvertToLong()
-                || number.longValue()<=0 || (!all.isMissingNode() && !all.isBoolean())) throw invalid();
+                || number.longValue()<=0 || (!all.isMissingNode() && !all.isBoolean())
+                || (!queryAll.isMissingNode() && !queryAll.isBoolean())) throw invalid();
+            if (all.booleanValue() && queryAll.booleanValue())
+                throw ApiException.badRequest("INVALID_RECORD_QUERY","核对 SQL 全部字段与主表物理字段只能选择一种");
+            var scope=ReadOnlyRecordQuery.FieldScope.SUMMARY;
+            if (all.booleanValue()) scope=ReadOnlyRecordQuery.FieldScope.PHYSICAL;
+            if (queryAll.booleanValue()) scope=ReadOnlyRecordQuery.FieldScope.QUERY;
             String filter=root.has("filterId") ? RecordQuerySnapshot.requiredText(root,"filterId") : null;
             if(filter!=null && (filter.isBlank() || filter.length()>36))throw invalid();
-            return new RecordQueryService.Request(version,type,number.longValue(),all.booleanValue(),filter);
+            return new RecordQueryService.Request(version,type,number.longValue(),scope,filter);
         } catch (IOException | IllegalArgumentException error) {
             throw invalid();
         }
