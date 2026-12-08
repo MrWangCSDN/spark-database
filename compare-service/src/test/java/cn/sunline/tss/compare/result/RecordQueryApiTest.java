@@ -323,9 +323,50 @@ class RecordQueryApiTest {
             .andExpect(jsonPath("$.sides[1].columns[4].different").value(true));
     }
 
+    @ParameterizedTest @ValueSource(strings={RESULT+"/record-query","/api/full-archives/v1/record-query"})
+    void physicalModeHighlightsRawTruncatedAmountAndReadsEveryColumnByCompositeUniqueKey(String path) throws Exception {
+        String sql="""
+            (SELECT result_q.account AS business_code, result_q.seq, result_q.payable AS amount
+             FROM (SELECT kd.code AS account, kd.seq,
+                          CAST(TRUNC(CAST(kd.raw_amount AS NUMERIC(27,7)),5) AS NUMERIC(27,5)) AS payable
+                   FROM records kd) result_q) wrapped
+            """.strip();
+        for (String side : new String[]{"origin","destination"}) {
+            String database=side.equals("origin")?"origin":"dest";
+            try (var connection=DriverManager.getConnection("jdbc:h2:"+dir.resolve(database),"sa","rotated");
+                 var statement=connection.createStatement()) {
+                statement.execute("DELETE FROM records WHERE active=0");
+                statement.execute("ALTER TABLE records ADD raw_amount NUMERIC(27,7)");
+                statement.execute("UPDATE records SET raw_amount=amount+0.1234567");
+                statement.execute("CREATE UNIQUE INDEX records_code_seq ON records(code,seq)");
+                statement.execute("INSERT INTO records SELECT code,seq+1,amount,hidden_note,active,raw_amount FROM records WHERE code IS NOT NULL");
+            }
+            source(side,sql);
+            freezeSqlOutputColumns(side,database);
+        }
+        save();
+        if (path.startsWith("/api/full-archives")) publishArchive();
+        String body="{\"version\":\"v1\",\"type\":\"4\",\"sampleNo\":14";
+        mvc.perform(post(path).contentType(APPLICATION_JSON).content(body+",\"queryAllColumns\":true}"))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[0].rows[0][2]").value("11.12345"))
+            .andExpect(jsonPath("$.sides[1].rows[0][2]").value("22.12345"));
+        var physical=mvc.perform(post(path).contentType(APPLICATION_JSON).content(body+",\"allFields\":true}"))
+            .andExpect(status().isOk());
+        for (int i=0;i<2;i++) {
+            String sidePath="$.sides["+i+"]";
+            physical.andExpect(jsonPath(sidePath+".rows.length()").value(1))
+                .andExpect(jsonPath(sidePath+".columns[*].name").value(contains("CODE","SEQ","AMOUNT","HIDDEN_NOTE","ACTIVE","RAW_AMOUNT")))
+                .andExpect(jsonPath(sidePath+".rows[0][3]").value(i==0?"physical origin":"physical dest"))
+                .andExpect(jsonPath(sidePath+".rows[0][5]").value(i==0?"11.1234567":"22.1234567"))
+                .andExpect(jsonPath(sidePath+".columns[*].different").value(contains(false,false,false,false,false,true)));
+        }
+    }
+
     @Test void nestedAmbiguousOrTransformedKeyCannotBeUsedForPhysicalLookup() throws Exception {
         for (String inner : new String[]{
             "SELECT LOWER(k.code) AS account,k.seq,k.amount FROM records k",
+            "SELECT k.code AS account,TRUNC(k.seq,1) AS seq,k.amount FROM records k",
             "SELECT k.code AS account,k.seq,k.amount FROM records k JOIN records b ON k.code=b.code",
             "SELECT k.code AS account,k.hidden_note AS account,k.seq,k.amount FROM records k",
             "SELECT k.*,k.code AS account FROM records k"}) {
@@ -333,6 +374,16 @@ class RecordQueryApiTest {
             save();
             query("3",13,true).andExpect(status().isOk())
                 .andExpect(jsonPath("$.sides[0].errorCode").value("LOOKUP_MAPPING_REQUIRED"));
+        }
+    }
+
+    @Test void physicalModeDoesNotAttributeMultiColumnCalculationsToOneAmount() throws Exception {
+        for (String value : new String[]{"TRUNC(r.amount,r.active)","TRUNC(r.amount+r.active,2)"}) {
+            source("origin","(SELECT r.code AS business_code,r.seq,"+value+" AS amount FROM records r) src");
+            save();
+            query("4",14,true).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sides[0].columns[*].different").value(contains(false,false,false,false,false)))
+                .andExpect(jsonPath("$.sides[1].columns[2].different").value(true));
         }
     }
 

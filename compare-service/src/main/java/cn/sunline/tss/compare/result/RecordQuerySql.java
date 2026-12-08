@@ -294,7 +294,8 @@ final class RecordQuerySql {
         // Normalised amounts still describe one physical field. Never unwrap a transform for a key predicate.
         private static Expression highlightInput(Expression expression) {
             if (expression instanceof CastExpression cast) return highlightInput(cast.getLeftExpression());
-            if (expression instanceof Function f && "ROUND".equalsIgnoreCase(f.getName()) && f.getParameters()!=null) {
+            if (expression instanceof Function f && f.getParameters()!=null
+                && ("ROUND".equalsIgnoreCase(f.getName()) || "TRUNC".equalsIgnoreCase(f.getName()))) {
                 var args=f.getParameters();
                 if (args.size()==1 || args.size()==2 && args.get(1) instanceof LongValue)
                     return highlightInput(args.get(0));

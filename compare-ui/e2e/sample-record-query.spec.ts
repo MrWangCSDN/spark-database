@@ -10,9 +10,9 @@ const summary = {
   differentCount: 2, detailLimit: -1, originSamples: 2, destinationSamples: 2, differentSamples: 2,
   publishedAt: '20261130120000', detailsExpired: '0'
 }
-const originSql = "SELECT * FROM (SELECT ID, BRANCH, BALANCE, ROUND(FEE, 2) AS BOOKED_FEE FROM acct.customer WHERE business_date = '20261129') t"
+const originSql = "SELECT * FROM (SELECT CUSTOMER_ID AS ID, BRANCH_CODE AS BRANCH, ACCT_BAL AS BALANCE, ROUND(FEE, 2) AS BOOKED_FEE FROM acct.customer WHERE business_date = '20261129') t"
 const destinationSql = originSql.replace('acct.customer ', 'acct.customer_v2 ')
-const originQuery = 'SELECT s.ID, s.BRANCH, s.BALANCE FROM (SELECT ID, BRANCH, BALANCE FROM acct.customer) s WHERE s.ID = ? AND s.BRANCH IS NULL'
+const originQuery = `SELECT s.ID, s.BRANCH, s.BALANCE FROM (${originSql}) s WHERE s.ID = ? AND s.BRANCH IS NULL`
 const physicalQuery = 'SELECT t.* FROM acct.customer t WHERE t.CUSTOMER_ID = ? AND t.BRANCH_CODE IS NULL'
 const keys = [{ name: 'ID', label: '客户号' }, { name: 'BRANCH', label: '分行' }]
 const record = (sampleNo: number, id: string) => ({
@@ -27,16 +27,16 @@ const record = (sampleNo: number, id: string) => ({
 const recordSide = (side: 'origin' | 'destination', allFields: boolean, type = '4', queryAllColumns = false) => ({
   side, databaseId: side === 'origin' ? 1 : 2, databaseName: side === 'origin' ? 'SIT' : 'UAT',
   sql: queryAllColumns ? `SELECT s.* FROM (${side === 'origin' ? originSql : destinationSql}) s WHERE s.ID = ? AND s.BRANCH IS NULL`
-    : allFields ? physicalQuery : originQuery,
+    : (allFields ? physicalQuery : originQuery).replace('acct.customer ', side === 'origin' ? 'acct.customer ' : 'acct.customer_v2 '),
   parameters: [{ type: 'VARCHAR', value: side === 'origin' ? ' C002 ' : 'C002' }],
   columns: [
-    { name: 'ID', type: 'VARCHAR' }, { name: 'BRANCH', type: 'VARCHAR' },
+    { name: allFields ? 'CUSTOMER_ID' : 'ID', type: 'VARCHAR' }, { name: allFields ? 'BRANCH_CODE' : 'BRANCH', type: 'VARCHAR' },
     { name: allFields ? 'ACCT_BAL' : 'BALANCE', type: 'DECIMAL', different: type === '4' },
-    ...(allFields ? [{ name: 'INTERNAL_NOTE', type: 'VARCHAR' }] : []),
+    ...(allFields ? [{ name: 'FEE', type: 'DECIMAL' }, { name: 'BUSINESS_DATE', type: 'VARCHAR' }, { name: 'INTERNAL_NOTE', type: 'VARCHAR' }] : []),
     ...(queryAllColumns ? [{ name: 'BOOKED_FEE', type: 'DECIMAL' }] : [])
   ],
   rows: [[side === 'origin' ? ' C002 ' : 'C002', null, side === 'origin' ? '100' : '200',
-    ...(allFields ? ['原 SQL 未投影的物理列'] : []), ...(queryAllColumns ? ['9.25'] : [])]],
+    ...(allFields ? ['9.254', '20261129', '原 SQL 未投影的物理列'] : []), ...(queryAllColumns ? ['9.25'] : [])]],
   hasMore: false, truncated: false, errorCode: null, errorMessage: null
 })
 
@@ -163,8 +163,16 @@ test('switches directly between keyed SQL output, physical columns and the sampl
   await dialog.screenshot({ path: testInfo.outputPath('sql-all-columns.png'), animations: 'disabled' })
   await physical.check()
   await expect(projected).not.toBeChecked()
-  await expect(dialog.getByRole('cell', { name: '原 SQL 未投影的物理列' })).toHaveCount(2)
-  await expect(dialog.getByRole('rowheader', { name: /BOOKED_FEE/ })).toHaveCount(0)
+  for (const [sideName, balance] of [['SIT', '100'], ['UAT', '200']]) {
+    const side = dialog.getByRole('region', { name: new RegExp(sideName) })
+    await expect(side.getByRole('rowheader')).toHaveText([
+      'CUSTOMER_IDVARCHAR', 'BRANCH_CODEVARCHAR', 'ACCT_BALDECIMAL核对差异', 'FEEDECIMAL', 'BUSINESS_DATEVARCHAR', 'INTERNAL_NOTEVARCHAR'
+    ])
+    await expect(side.locator('mark')).toHaveText([balance])
+    await expect(side.getByRole('cell', { name: '9.254', exact: true })).toBeVisible()
+    await expect(side.getByRole('cell', { name: '原 SQL 未投影的物理列' })).toBeVisible()
+  }
+  await dialog.screenshot({ path: testInfo.outputPath('physical-all-columns.png'), animations: 'disabled' })
   await projected.check()
   await expect(dialog.getByRole('cell', { name: '9.25' })).toHaveCount(2)
   await projected.uncheck()

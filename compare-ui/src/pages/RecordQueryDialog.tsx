@@ -52,7 +52,7 @@ export function RecordQueryDialog({ request, names, isPending, data, error, bloc
         onChange={event => changeColumns(event.target.checked ? 'sql' : 'sample')} />核对 SQL 全部字段</label>
       <label><input type="checkbox" checked={request.allFields} disabled={blocked || isPending}
         onChange={event => changeColumns(event.target.checked ? 'physical' : 'sample')} />主表全部物理字段</label>
-      <span>{request.queryAllColumns ? '按 SQL 的列顺序展示，保留别名和计算结果' : request.allFields ? '包含原 SQL 未投影的列'
+      <span>{request.queryAllColumns ? '按 SQL 的列顺序展示，保留别名和计算结果' : request.allFields ? '按本条核对键读取数据库主表的全部列和原始值'
         : request.type === '4' ? '显示主键与差异字段' : '显示主键与核对字段'}</span>
       {data && <time dateTime={data.queriedAt}>查询于 {new Date(data.queriedAt).toLocaleString('zh-CN', { hour12: false })}</time>}
     </div>
