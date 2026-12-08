@@ -7,6 +7,7 @@ import com.fasterxml.jackson.core.JsonFactory;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.*;
+import jakarta.annotation.PreDestroy;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -24,25 +25,36 @@ import java.time.format.DateTimeFormatter;
 import java.util.*;
 
 @Component
-class FilterStore {
+class FilterStore implements AutoCloseable {
     final JdbcTemplate jdbc;
     final TransactionTemplate tx;
     final TransactionTemplate reads;
     final MetadataSqlDialect dialect;
     final Clock clock;
+    final int rowThreads;
+    final FilterBuildScheduler builds;
     // Raw archive strings must survive intact, including text beyond Jackson's default string limit.
     final ObjectMapper json = new ObjectMapper(JsonFactory.builder().streamReadConstraints(
             StreamReadConstraints.builder().maxStringLength(Integer.MAX_VALUE).build()).build())
         .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS, DeserializationFeature.FAIL_ON_READING_DUP_TREE_KEY);
     private static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyyMMddHHmmss", Locale.ROOT);
 
-    @Autowired FilterStore(DataSource ds, MetadataSqlDialect dialect, @Value("${compare.jdbc-query-timeout-seconds:30}") int timeout) {
-        this(ds, dialect, Clock.systemDefaultZone());
+    @Autowired FilterStore(DataSource ds, MetadataSqlDialect dialect, @Value("${compare.jdbc-query-timeout-seconds:30}") int timeout,
+                           @Value("${compare.filter.row-threads:2}") int rowThreads,
+                           @Value("${compare.filter.max-concurrent-runs:2}") int maxConcurrentRuns) {
+        this(ds, dialect, Clock.systemDefaultZone(), rowThreads, maxConcurrentRuns);
         jdbc.setQueryTimeout(timeout);
     }
     FilterStore(DataSource ds, MetadataSqlDialect dialect, Clock clock) {
+        this(ds, dialect, clock, 2, 2);
+    }
+    FilterStore(DataSource ds, MetadataSqlDialect dialect, Clock clock, int rowThreads, int maxConcurrentRuns) {
+        if (rowThreads < 1) throw new IllegalArgumentException("BD_FILTER_ROW_THREADS must be a positive integer");
+        if (maxConcurrentRuns < 1) throw new IllegalArgumentException("BD_FILTER_MAX_CONCURRENT_RUNS must be a positive integer");
         this.clock = clock;
         this.dialect = dialect;
+        this.rowThreads = rowThreads;
+        this.builds = new FilterBuildScheduler(maxConcurrentRuns);
         jdbc = new JdbcTemplate(ds);
         var manager = new DataSourceTransactionManager(ds);
         tx = new TransactionTemplate(manager);
@@ -51,6 +63,9 @@ class FilterStore {
         reads.setReadOnly(true);
         reads.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
     }
+
+    @Override @PreDestroy
+    public void close() { builds.close(); }
 
     String now() { return LocalDateTime.now(clock).format(TIME); }
     String cutoff() { return FullArchiveCleanup.cutoff(clock); }

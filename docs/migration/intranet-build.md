@@ -267,6 +267,22 @@ BD_FULL_SAMPLE_BATCH_SIZE=500
 
 如果全量任务在 `READ_FULL_SAMPLE_BATCH_SIZE` 阶段提示 `spark.compare.fullSampleBatchSize` 取值无效，请检查 `bd.env` 里的 `BD_FULL_SAMPLE_BATCH_SIZE`。
 
+## 全量存档的规则过滤并发
+
+BD 读取已保存的全量差异，在应用服务内执行规则。部署新版 BD 后即可处理已有存档。可以在部署目录的 `config/bd.env` 调整以下两个正整数，重启 BD 生效。
+
+```bash
+BD_FILTER_ROW_THREADS=2
+BD_FILTER_MAX_CONCURRENT_RUNS=2
+```
+
+- `BD_FILTER_ROW_THREADS` 默认 2，是每个归档同时计算差异行的最大线程数。设为 1 时串行计算。每次读取最多 128 行，规则判断完后由该归档的事务线程统一批量写库。整版成功后，页面和报表才可读取。
+- `BD_FILTER_MAX_CONCURRENT_RUNS` 默认 2，是一个 BD 服务实例可同时构建版本的归档数。自动计算、手动应用和批量应用共用这个上限。同一运行的构建依次执行，已完成的当前规则版本可直接读取。
+
+例如同时给 5 个归档应用规则，默认最多有 2 个归档在计算，每个归档最多使用 2 个行计算线程。每个归档只占用一个构建事务的数据库连接。每日结果页面可同时请求两份统计；单次导出每日报表依次准备各归档，每个归档内部使用上述行计算设置。
+
+在 BD 部署目录执行 `grep 'phase=FILTER_SCAN' logs/bd-console.log | tail -20`，按 `runId` 和 `filterId` 查同一次构建。`readMs`、`computeMs`、`writeMs` 分别表示累计读取专表、计算规则及归并结果、写入派生明细和组合统计的毫秒数。单次运行的计算线程数主要影响 `computeMs`。
+
 ## 排查全量样本比对
 
 同时更新 BD 服务和与集群版本对应的 Spark 作业 JAR 后，新运行的全量样本任务会输出以下日志。本次日志改动无需执行数据库脚本或修改配置。阶段和进度使用 INFO 级别。

@@ -15,6 +15,7 @@ import org.springframework.util.ConcurrentLruCache;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.regex.Pattern;
 
 @Service
@@ -97,18 +98,18 @@ public class SavedFilters {
                 // User request IDs cannot contain !, and batch-derived IDs start with ~.
                 String key="!"+selected.revision().substring(0,63);
                 var summary=store.reads.execute(tx->cached(runId,key,selected.revision()));
-                if(summary==null) summary=store.tx.execute(tx->{
+                if(summary==null) summary=FilterBuildScheduler.await(store.builds.submit(runId,()->store.tx.execute(tx->{
                     Archive locked=archive(runId,true);
                     var prior=cached(runId,key,selected.revision());
                     return prior!=null ? prior : materialize(runId,locked,key,selected.revision(),selected.rules(),false);
-                });
+                })));
                 // A rule edit may commit while the FD scan is running. Validate in a fresh MVCC snapshot.
                 if(isCurrentRevision(runId,original,selected.revision()))
                     return new CurrentDifferenceView("READY",runId,table,allowed,allowed?null:"当前配置未开启全量保存，仅显示原始专表差异",null,selected.revision(),summary);
             }
             throw ApiException.conflict("FILTER_REVISION_CHANGED","忽略规则已更新，请刷新后重试");
         } catch(ApiException error) {
-            if(error.status()==HttpStatus.NOT_FOUND || error.status()==HttpStatus.GONE) throw error;
+            if(error.status()==HttpStatus.NOT_FOUND || error.status()==HttpStatus.GONE || error.status()==HttpStatus.SERVICE_UNAVAILABLE) throw error;
             return CurrentDifferenceView.failed(runId,table,allowed,error);
         } catch(DataAccessException error) {
             return CurrentDifferenceView.failed(runId,table,allowed,ApiException.internal("FILTER_STORAGE_FAILED","无法读取全量差异专表或过滤版本",error));
@@ -138,7 +139,7 @@ public class SavedFilters {
         request(input.requestId());
         var selected=ids(input.ruleIds()).stream().sorted().toList();
         String hash=FilterStore.hash(store.encode(List.of(runId,selected)));
-        return publish(runId,input.requestId(),hash,selected,null);
+        return FilterBuildScheduler.await(publish(runId,input.requestId(),hash,selected,null));
     }
 
     BatchResult batch(Batch input) {
@@ -148,16 +149,17 @@ public class SavedFilters {
         String hash=FilterStore.hash(store.encode(List.of(archives.stream().sorted().toList(),selected)));
         RequestIdentity identity=RequestIdentity.of(input.requestId());
         isFirstVersion(identity,hash);
+        var builds=archives.stream().map(run->publish(run,identity.key(run),hash,selected,identity)).toList();
         List<BatchItem> items=new ArrayList<>();
         long completed=0,skipped=0,failed=0;
-        for (String archive:archives) {
-            String key=identity.key(archive);
+        for (int i=0;i<archives.size();i++) {
+            String archive=archives.get(i);
             try {
-                FilterSummary summary=publish(archive,key,hash,selected,identity);
+                FilterSummary summary=FilterBuildScheduler.await(builds.get(i));
                 if (summary==null) {skipped++; items.add(new BatchItem(archive,"SKIPPED",null,null,"没有适用规则"));}
                 else {completed++; items.add(new BatchItem(archive,"COMPLETE",summary.filterId(),null,null));}
             } catch (ApiException e) {
-                if (e.code().equals("FILTER_REQUEST_CONFLICT")) throw e;
+                if (e.code().equals("FILTER_REQUEST_CONFLICT") || e.status()==HttpStatus.SERVICE_UNAVAILABLE) throw e;
                 failed++;
                 items.add(new BatchItem(archive,"FAILED",null,e.code(),e.getMessage()));
             } catch (DataAccessException e) {
@@ -196,14 +198,36 @@ public class SavedFilters {
     }
 
     private boolean isFirstVersion(RequestIdentity identity,String hash) {
+        return isFirstVersion(identity,hash,null);
+    }
+
+    private boolean isFirstVersion(RequestIdentity identity,String hash,String excludeFilter) {
+        String sql="SELECT DISTINCT REQUEST_HASH FROM TSS_BCOMP_FILTER_RUN_NEW WHERE (REQUEST_ID=? OR REQUEST_ID LIKE ?)";
+        var args=new ArrayList<Object>();args.add(identity.externalId());args.add(identity.prefix()+"%");
+        if(excludeFilter!=null) {sql+=" AND FILTER_ID<>?";args.add(excludeFilter);}
         var previous=store.jdbc.queryForList(
-            "SELECT DISTINCT REQUEST_HASH FROM TSS_BCOMP_FILTER_RUN_NEW WHERE REQUEST_ID=? OR REQUEST_ID LIKE ?",
-            String.class,identity.externalId(),identity.prefix()+"%");
+            sql,String.class,args.toArray());
         if (previous.stream().anyMatch(value->!value.equals(hash))) throw conflict();
         return previous.isEmpty();
     }
 
-    private FilterSummary publish(String runId,String key,String hash,List<String> selected,RequestIdentity batch) {
+    private CompletableFuture<FilterSummary> publish(String runId,String key,String hash,List<String> selected,RequestIdentity batch) {
+        try {
+            var cached=store.reads.execute(tx->{
+                Prior previous=prior(key,batch,runId);
+                if(previous==null)return null;
+                archive(runId,false);
+                return replay(previous,hash);
+            });
+            if(cached!=null)return CompletableFuture.completedFuture(cached);
+            return store.builds.submit(runId,()->writeVersion(runId,key,hash,selected,batch));
+        } catch(RuntimeException error) {
+            if(error instanceof ApiException api && api.status()==HttpStatus.SERVICE_UNAVAILABLE)throw api;
+            return CompletableFuture.failedFuture(error);
+        }
+    }
+
+    private FilterSummary writeVersion(String runId,String key,String hash,List<String> selected,RequestIdentity batch) {
         try {
             return store.tx.execute(tx->build(runId,key,hash,selected,batch));
         } catch (DuplicateKeyException duplicate) {
@@ -247,8 +271,12 @@ public class SavedFilters {
             if(batch!=null)return null;
             throw DifferenceRules.requiresFull();
         }
-        String storedKey=first ? identity.externalId() : key;
-        return materialize(runId,archive,storedKey,hash,applicable,true);
+        var result=materialize(runId,archive,key,hash,applicable,true);
+        // Compete for the external ID only at publication. The usual winner is already visible by now.
+        // If updates actually race, writeVersion rechecks the committed owner after rollback.
+        if(batch!=null && first && isFirstVersion(batch,hash,result.filterId()))
+            store.jdbc.update("UPDATE TSS_BCOMP_FILTER_RUN_NEW SET REQUEST_ID=? WHERE FILTER_ID=?",batch.externalId(),result.filterId());
+        return result;
     }
 
     private FilterSummary materialize(String runId,Archive archive,String storedKey,String hash,List<FilterRule> applicable,boolean manual) {

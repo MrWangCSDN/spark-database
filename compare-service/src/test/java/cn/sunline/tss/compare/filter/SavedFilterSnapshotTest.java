@@ -138,15 +138,17 @@ class SavedFilterSnapshotTest {
     }
 
     @Test void conflictRecoveryRechecksArchiveAfterRollbackBeforeReplaying(){
+        String contested=RuleApiTest.id();
         var reader=beforeQuery("FOR UPDATE",()->{
+            // A different publisher wins after the initial read misses, before this writer locks the archive.
+            fixture.apply(contested,List.of(rule),201);
             fixture.jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20260101000000' WHERE RUN_ID=?",fixture.runId);
-            // Supply the real H2 unique-key exception to take the post-rollback recovery path.
             try(var c=fixture.jdbc.getDataSource().getConnection();var ps=c.prepareStatement(
-                "INSERT INTO TSS_BCOMP_FILTER_BIND_NEW(RULE_ID,BCOMP_INDEX) VALUES(?,1)")){
-                ps.setString(1,rule);ps.executeUpdate();
+                "UPDATE TSS_BCOMP_FILTER_RUN_NEW SET REQUEST_ID=? WHERE FILTER_ID=?")){
+                ps.setString(1,contested);ps.setString(2,filter);ps.executeUpdate();
             }
         });
-        assertThatThrownBy(()->reader.apply(fixture.runId,new SavedFilters.Apply(request,List.of(rule))))
+        assertThatThrownBy(()->reader.apply(fixture.runId,new SavedFilters.Apply(contested,List.of(rule))))
             .isInstanceOfSatisfying(ApiException.class,e->assertThat(e.code()).isEqualTo("ARCHIVE_EXPIRED"));
     }
 }
