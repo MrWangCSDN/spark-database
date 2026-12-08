@@ -239,7 +239,7 @@ export function DailyResultDetailPage() {
       {type === '5' && (ordinaryExpired || total === 0 || !fullDetails && saved === 0)
         && <ContentState state="empty" title={ordinaryExpired ? '重复键样本已过期' : total === 0 ? '该分类没有差异' : '没有已保存的重复键样本'} />}
       {type === '5' && !ordinaryExpired && total > 0 && (fullDetails || saved > 0) && <DuplicateKeyDetails key={JSON.stringify([identity, item.runId, filterId])} base={`/api/results/${identity}`}
-        names={names} version={item.runId} filterId={filterId} />}
+        names={names} version={item.runId} filterId={filterId} decimalFields={context.data?.decimalFields} />}
       {type === '4' && patterns.isLoading && <ContentState state="loading" title="正在读取字段组合" />}
       {type === '4' && patterns.isError && <ContentState state="error" title="字段组合读取失败" description={patterns.error.message} action={<button className="button ghost" onClick={() => { void result.refetch(); void patterns.refetch() }}>刷新结果</button>} />}
       {type === '4' && legacyFields && <div className="notice" role="status">此结果没有字段组合汇总，请重新执行核对以查看各组合的精确数量。下方仍可查看旧版差异样本。</div>}
@@ -252,6 +252,7 @@ export function DailyResultDetailPage() {
       {showSamples && samples.isError && <ContentState state="error" title={fullDetails ? '明细读取失败' : '样本读取失败'} description={samples.error.message} action={<button className="button ghost" onClick={() => { void result.refetch(); void samples.refetch() }}>刷新结果</button>} />}
       {showSamples && samples.data && !samples.data.items.length && <ContentState state="empty" title={fullDetails ? '没有已保存的明细' : '没有已保存的样本'} description={emptyDescription} />}
       {showSamples && item.detailsExpired !== '1' && !!samples.data?.items.length && <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields}
+        decimalFields={samples.data.summary.runId === item.runId ? context.data?.decimalFields : undefined}
         queryDisabledReason={queryDisabledReason} onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false, filterId })} />}
       {showSamples && item.detailsExpired !== '1' && samples.data && <Pagination page={page} size={100} total={samples.data.total} onChange={next => changePage(next, samples.data)} />}
     </section></>}

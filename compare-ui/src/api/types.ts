@@ -92,6 +92,7 @@ export type DifferenceCategory = SampleDifferenceType | '5'
 export interface SampleQueryContext {
   available: boolean; unavailableReason?: string | null; keys: SampleKeyField[];
   originSql?: string | null; destinationSql?: string | null
+  decimalFields?: Record<RecordQuerySide, string[]>
 }
 export interface RecordQueryRequest {
   version: string; type: SampleDifferenceType; sampleNo: number; allFields: boolean; queryAllColumns?: boolean; filterId?: string

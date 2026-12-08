@@ -299,12 +299,13 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
       </>}
       {type === '5' && rowCount(categories[3]) === 0 && <ContentState state="empty" title={view === 'excluded' ? '该分类没有被排除的行' : '该分类没有差异'} />}
       {type === '5' && rowCount(categories[3]) > 0 && <DuplicateKeyDetails key={JSON.stringify([item.runId, access.filterId, access.view])} base={base} names={names}
-        filterId={access.filterId} view={access.view} />}
+        filterId={access.filterId} view={access.view} decimalFields={context.data?.decimalFields} />}
       {type !== '5' && samples.isLoading && <ContentState state="loading" title="正在读取差异明细" />}
       {type !== '5' && samples.isError && <ContentState state="error" title="差异明细读取失败" description={samples.error.message}
         action={<button className="button ghost small" onClick={refreshDifferences}>刷新存档</button>} />}
       {type !== '5' && samples.isSuccess && !samples.isError && (samples.data.items.length
         ? <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields}
+          decimalFields={samples.data.summary.runId === item.runId ? context.data?.decimalFields : undefined}
           queryDisabledReason={contextReason || (samples.data.summary.runId !== item.runId ? '明细版本与归档不一致' : undefined)}
           onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false, filterId: filter?.filterId })} />
         : <ContentState state="empty" title={view === 'excluded' ? '该分类没有被排除的行' : '该分类没有差异'} />)}

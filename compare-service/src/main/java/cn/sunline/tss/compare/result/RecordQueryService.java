@@ -56,8 +56,9 @@ final class RecordQueryService implements AutoCloseable {
 
     record Request(String version,String type,long sampleNo,ReadOnlyRecordQuery.FieldScope scope,String filterId) {}
     record Key(String name,String label) {}
+    record DecimalFields(List<String> origin,List<String> destination) {}
     @JsonInclude(JsonInclude.Include.NON_NULL)
-    record Context(boolean available,String unavailableReason,List<Key> keys,String originSql,String destinationSql) {}
+    record Context(boolean available,String unavailableReason,List<Key> keys,String originSql,String destinationSql,DecimalFields decimalFields) {}
 
     Context context(long index,String date,String version) {
         return context(repository.queryRun(index,date,version));
@@ -67,10 +68,11 @@ final class RecordQueryService implements AutoCloseable {
 
     private Context context(DailyResultRepository.QueryRun run) {
         var context=run.context();
-        if (context==null) return new Context(false,RecordQuerySnapshot.unavailableReason(),List.of(),null,null);
+        if (context==null) return new Context(false,RecordQuerySnapshot.unavailableReason(),List.of(),null,null,null);
         var keys=context.keys().stream().map(field -> new Key(field.name(),field.label())).toList();
         boolean expired="1".equals(run.summary().detailsExpired());
-        return new Context(!expired,expired?"此结果的差异样本已过期":null,keys,context.origin().sql(),context.destination().sql());
+        var decimals=new DecimalFields(context.decimalFields(true),context.decimalFields(false));
+        return new Context(!expired,expired?"此结果的差异样本已过期":null,keys,context.origin().sql(),context.destination().sql(),decimals);
     }
 
     RecordQueryResponse query(long index,String date,Request request) {

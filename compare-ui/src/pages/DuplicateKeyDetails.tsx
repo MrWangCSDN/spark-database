@@ -1,10 +1,11 @@
 import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { api, query } from '../api/client'
-import type { DailySample, PageResult, SampleKey } from '../api/types'
+import type { DailySample, PageResult, SampleKey, SampleQueryContext } from '../api/types'
 import { ContentState } from '../components/ContentState'
 import { Pagination } from '../components/Pagination'
 import type { DatabaseLabels } from '../database/labels'
+import { sampleFieldFormatter, SampleValue } from './sampleFieldValues'
 
 interface DuplicateGroup {
   keyRef: number
@@ -26,13 +27,14 @@ interface Props {
   version?: string
   filterId?: string
   view?: string
+  decimalFields?: SampleQueryContext['decimalFields']
 }
 
 function keyLabel(group: DuplicateGroup) {
   return group.keys?.map(key => `${key.name}=${key.value}`).join('，') || group.businessKey
 }
 
-export function DuplicateKeyDetails({ base, names, version, filterId, view }: Props) {
+export function DuplicateKeyDetails({ base, names, version, filterId, view, decimalFields }: Props) {
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState<number | null>(null)
   const groups = useQuery({
@@ -58,11 +60,11 @@ export function DuplicateKeyDetails({ base, names, version, filterId, view }: Pr
     </tr>)}</tbody></table></div>
     <Pagination page={page} size={data.size} total={data.total} onChange={next => { setPage(next); setSelected(null) }} />
     <DuplicateMembersTable key={current.keyRef} base={base} names={names} group={current}
-      version={version} filterId={data.filterId ?? filterId} view={view} />
+      version={version} filterId={data.filterId ?? filterId} view={view} decimalFields={decimalFields} />
   </>
 }
 
-function DuplicateMembersTable({ base, names, version, filterId, view, group }: Props & { group: DuplicateGroup }) {
+function DuplicateMembersTable({ base, names, version, filterId, view, group, decimalFields }: Props & { group: DuplicateGroup }) {
   const [originPage, setOriginPage] = useState(0)
   const [destinationPage, setDestinationPage] = useState(0)
   const members = useQuery({
@@ -77,6 +79,7 @@ function DuplicateMembersTable({ base, names, version, filterId, view, group }: 
   const data = members.data
   if (!data) return null
   const sides = ['origin', 'destination'] as const
+  const format = sampleFieldFormatter(decimalFields)
   const fields = new Map<string, string>()
   for (const side of sides) for (const row of data[side].items) {
     for (const field of row.detail.fields) fields.set(field.name, field.label || field.name)
@@ -88,8 +91,9 @@ function DuplicateMembersTable({ base, names, version, filterId, view, group }: 
         {sides.map(side => <td key={side} className="break-value">{data[side].items.length === 0 ? '无样本' :
           <ul>{data[side].items.map(row => {
             const field = row.detail.fields.find(value => value.name === name)
-            const value = side === 'origin' ? field?.originValue : field?.destinationValue
-            return <li key={row.sampleNo}>{field == null ? '未展示' : value == null ? 'NULL' : value === '' ? '空字符串' : value}</li>
+            if (!field) return <li key={row.sampleNo}>未展示</li>
+            const column = side === 'origin' ? 'originValue' : 'destinationValue'
+            return <li key={row.sampleNo}><SampleValue value={format(field, row.detail.truncated)[column]} saved={field[column]} emptyLabel="空字符串" /></li>
           })}</ul>}</td>)}</tr>)}</tbody></table></div>
     {sides.some(side => data[side].items.some(row => row.detail.truncated)) && <p>本页部分样本的字段或值已截断。</p>}
     {sides.map(side => <div key={side} role="group" aria-label={`${names[side]} 样本分页`}>

@@ -1,11 +1,8 @@
-import type { DailySamples, SampleKey } from '../api/types'
+import type { DailySamples, SampleKey, SampleQueryContext } from '../api/types'
+import { sampleFieldFormatter, SampleValue } from './sampleFieldValues'
 
 type Field = DailySamples['items'][number]['detail']['fields'][number]
 type Column = { name: string; label: string }
-
-function displayValue(value: string | null) {
-  return value === null ? 'NULL' : value === '' ? '（空字符串）' : value
-}
 
 function columnsFor(samples: DailySamples, patternFields?: string[]): Column[] {
   const labels = new Map<string, string>()
@@ -21,16 +18,18 @@ function SampleKeyList({ keys }: { keys: SampleKey[] }) {
     const label = field.label?.trim() || field.name
     return <div key={field.name}>
       <dt>{label}{label !== field.name && <small className="mono">{field.name}</small>}</dt>
-      <dd className="mono">{displayValue(field.value)}</dd>
+      <dd className="mono"><SampleValue value={field.value} /></dd>
     </div>
   })}</dl>
 }
 
-export function DailySampleGrid({ samples, type, originName, destinationName, patternFields, queryDisabledReason, onQuery }: {
+export function DailySampleGrid({ samples, type, originName, destinationName, patternFields, decimalFields, queryDisabledReason, onQuery }: {
   samples: DailySamples; type: string; originName: string; destinationName: string; patternFields?: string[]
+  decimalFields?: SampleQueryContext['decimalFields']
   queryDisabledReason?: string; onQuery?: (sampleNo: number) => void
 }) {
   const columns = columnsFor(samples, patternFields)
+  const format = sampleFieldFormatter(decimalFields)
   const fullFieldDifferences = samples.summary.detailLimit === -1 && type === '4'
   return <div className="table-wrap daily-sample-grid" role="region" aria-label={samples.summary.detailLimit === -1 ? '差异明细宽表' : '差异样本宽表'} tabIndex={0}>
     {type === '4' && <div className="sample-compare-legend"><span>{originName} → {destinationName}</span><small>底色标记不同字段</small></div>}
@@ -48,11 +47,17 @@ export function DailySampleGrid({ samples, type, originName, destinationName, pa
         {row.detail.truncated && <small className="sample-truncated">展示已截断</small>}
       </td>{columns.map(column => {
         const field = fields.get(column.name)
-        const missing = fullFieldDifferences && row.detail.truncated ? '未展示（已截断）'
-          : fullFieldDifferences && !patternFields ? '无差异' : '未保存'
-        return <td key={column.name} className={`break-value${type === '4' && field ? ' sample-diff-cell' : ''}`}>{!field ? missing : type === '4'
-          ? <div className="sample-value-pair"><span className="sample-origin-value"><span className="sr-only">{originName} </span>{displayValue(field.originValue)}</span><span className="sample-compare-arrow" aria-hidden="true">→</span><span className="sample-destination-value"><span className="sr-only">{destinationName} </span>{displayValue(field.destinationValue)}</span></div>
-          : displayValue(type === '3' ? field.originValue : field.destinationValue)}</td>
+        if (!field) {
+          const missing = fullFieldDifferences && row.detail.truncated ? '未展示（已截断）'
+            : fullFieldDifferences && !patternFields ? '无差异' : '未保存'
+          return <td key={column.name} className="break-value">{missing}</td>
+        }
+        const values = format(field, row.detail.truncated)
+        const origin = <SampleValue value={values.originValue} saved={field.originValue} />
+        const destination = <SampleValue value={values.destinationValue} saved={field.destinationValue} />
+        return <td key={column.name} className={`break-value${type === '4' ? ' sample-diff-cell' : ''}`}>{type === '4'
+          ? <div className="sample-value-pair"><span className="sample-origin-value"><span className="sr-only">{originName} </span>{origin}</span><span className="sample-compare-arrow" aria-hidden="true">→</span><span className="sample-destination-value"><span className="sr-only">{destinationName} </span>{destination}</span></div>
+          : type === '3' ? origin : destination}</td>
       })}{onQuery && <td className="sample-query-action">
         <button type="button" className="button ghost small" disabled={!!disabledReason} title={disabledReason}
           onClick={() => { if (validSampleNo) onQuery(sampleNo) }}>DB 查询</button>

@@ -193,6 +193,24 @@ class RecordQueryApiTest {
             .andExpect(jsonPath("$.items[0].detail.keys[0].value").value("old"));
     }
 
+    @Test void decimalDisplayFieldsFollowEachSidesFrozenProjectionAndExcludeKeys() throws Exception {
+        source("origin","(SELECT code AS business_code,seq,CAST(amount AS DECIMAL(24,2)) AS left_amount,'1.00' AS ref FROM records) src");
+        source("destination","(SELECT CAST(amount AS NUMERIC(24,2)) AS right_ref,code AS business_code,seq,'1.00' AS amount FROM records) src");
+        freezeSqlOutputColumns("origin","origin");
+        freezeSqlOutputColumns("destination","dest");
+        var fields=snapshot.withArray("fields");
+        for(int i=0;i<3;i++) ((ObjectNode)fields.get(i)).put("destinationPosition",i+2);
+        fields.addObject().put("name","REFERENCE").put("label","参考值").put("key",false).put("comparisonType","1")
+            .put("originPosition",4).put("destinationPosition",1);
+        save();
+        publishArchive();
+        for (String path : new String[]{RESULT+"/query-context","/api/full-archives/v1/query-context"}) {
+            mvc.perform(get(path).param("version","v1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.decimalFields.origin").value(contains("AMOUNT")))
+                .andExpect(jsonPath("$.decimalFields.destination").value(contains("REFERENCE")));
+        }
+    }
+
     @Test void usesRawTextTypedNumericsAndOnlyTheSelectedSide() throws Exception {
         metadata.update("DELETE FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID=20");
         query("3",13,false).andExpect(status().isOk()).andExpect(jsonPath("$.sides.length()").value(1))
@@ -456,6 +474,7 @@ class RecordQueryApiTest {
         metadata.update("UPDATE TSS_BCOMP_RESULT_NEW SET QUERY_CONTEXT_JSON=NULL");
         mvc.perform(get(RESULT+"/query-context").param("version","v1"))
             .andExpect(status().isOk()).andExpect(jsonPath("$.available").value(false))
+            .andExpect(jsonPath("$.decimalFields").doesNotExist())
             .andExpect(jsonPath("$.unavailableReason",containsString("重新核对")));
         query("3",13,false).andExpect(status().isUnprocessableEntity()).andExpect(jsonPath("$.code").value("KEY_LOOKUP_UNAVAILABLE"));
         save();

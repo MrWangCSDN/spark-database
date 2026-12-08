@@ -8,6 +8,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -34,6 +35,14 @@ record RecordQuerySnapshot(List<Field> fields, Side origin, Side destination) {
 
     List<Field> keys() {
         return fields.stream().filter(Field::key).toList();
+    }
+
+    List<String> decimalFields(boolean originSide) {
+        Side side = originSide ? origin : destination;
+        return fields.stream().filter(field -> !field.key()).filter(field -> {
+            int type = side.column(field, originSide).jdbcType();
+            return type == Types.DECIMAL || type == Types.NUMERIC;
+        }).map(Field::name).toList();
     }
 
     static RecordQuerySnapshot parse(ObjectMapper json, String text) {

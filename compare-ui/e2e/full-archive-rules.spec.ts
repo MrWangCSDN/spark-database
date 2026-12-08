@@ -97,7 +97,8 @@ async function mockArchive(page: Page) {
     }
     if (url.pathname === `${archivePath}/query-context`) {
       expect(url.searchParams.get('version')).toBe(runId)
-      return route.fulfill({ json: { available: true, keys: [{ name: 'id' }], originSql: config.tableSql.origSql, destinationSql: config.tableSql.destSql } })
+      return route.fulfill({ json: { available: true, keys: [{ name: 'id' }], originSql: config.tableSql.origSql, destinationSql: config.tableSql.destSql,
+        decimalFields: { origin: ['amount'], destination: ['amount'] } } })
     }
     if (url.pathname === `${archivePath}/record-query`) {
       records.push(route.request().postDataJSON())
@@ -153,6 +154,8 @@ test('archive applies current rules by default and pins details, query, export, 
   await page.getByRole('dialog').getByRole('button', { name: '关闭', exact: true }).click()
   await page.getByRole('button', { name: '已排除', exact: true }).click()
   await expect(grid.getByText('excluded-row')).toBeVisible()
+  await expect(grid.getByTitle('2.0', { exact: true })).toHaveText('2')
+  await expect(grid.getByRole('cell', { name: /SIT 2.*UAT 2\.1/ })).toBeVisible()
   await expect(page.getByRole('tab', { name: '仅 SIT 存在 1' })).toBeVisible()
   await expect(page.getByRole('tab', { name: '仅 UAT 存在 0' })).toBeVisible()
   await expect(page.getByRole('tab', { name: '主键相同、字段不同 2' })).toBeVisible()
@@ -166,6 +169,9 @@ test('archive applies current rules by default and pins details, query, export, 
   await page.getByLabel('查看版本').selectOption(laterFilterId)
   await expect(grid.getByRole('columnheader', { name: 'amount' })).toHaveCount(0)
   await expect.poll(() => mock.differences.at(-1)?.get('filterId')).toBe(laterFilterId)
+  await page.getByRole('tab', { name: /仅 SIT 存在/ }).click()
+  await expect(grid.getByText('origin-only')).toBeVisible()
+  await expect(grid.getByTitle('2.0', { exact: true })).toHaveText('2')
 })
 
 test('archive keeps its filtered rows available and can recover the historical shared table status', async ({ page }, testInfo) => {

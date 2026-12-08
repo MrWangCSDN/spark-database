@@ -256,6 +256,34 @@ test('distinguishes unchanged fields from truncated values across mixed full-mod
   expect(screen.queryByText('未保存')).not.toBeInTheDocument()
 })
 
+test('renders stored decimal differences at full precision and preserves keys, text, truncated and scale-only differences', () => {
+  const fields = [
+    { name: 'amount', originValue: '0.00', destinationValue: '1.00' },
+    { name: 'precise', originValue: '900719925474099312345.000001200', destinationValue: '-0.0100' },
+    { name: 'code', originValue: '001.00', destinationValue: '001.20' },
+    { name: 'mixed', originValue: '23.4500', destinationValue: '26.700' },
+    { name: 'scale', originValue: '4.00', destinationValue: '4.0' }
+  ]
+  const key = { name: 'id', value: '800.00', originRawValue: '800.00', destinationRawValue: '800.00' }
+  renderPage(<DailySampleGrid type="4" originName="sit" destinationName="uat" decimalFields={{
+    origin: ['amount', 'precise', 'mixed', 'scale'], destination: ['amount', 'precise', 'scale']
+  }} samples={{
+    summary: daily, page: 0, size: 100, total: 2,
+    items: [
+      { businessKey: '800', detail: { keys: [key], fields, truncated: false } },
+      { businessKey: 'clipped', detail: { fields: [fields[0]], truncated: true } }
+    ]
+  }} />)
+  const grid = within(screen.getByRole('region', { name: '差异样本宽表' }))
+  const [, row, clipped] = grid.getAllByRole('row')
+  expect(within(row).getByText('800.00')).toBeVisible()
+  for (const value of ['0', '1', '900719925474099312345.0000012', '-0.01', '001.00', '001.20', '23.45', '26.700', '4.00', '4.0'])
+    expect(within(row).getByText(value)).toBeVisible()
+  expect(within(row).getByText('1')).toHaveAttribute('title', '1.00')
+  expect(within(clipped).getByText('0.00')).toBeVisible()
+  expect(within(clipped).getByText('1.00')).toBeVisible()
+})
+
 test('browses all full-mode field differences including overflow and keeps group shortcuts', async () => {
   const full = { ...daily, detailLimit: -1, onlyOriginCount: 1, originSamples: 1, onlyDestinationCount: 1, destinationSamples: 1, differentCount: 20101, differentSamples: 20101 }
   const requests: string[] = []
@@ -388,11 +416,14 @@ test('按完整键显示两侧原始行数，并按字段分别列出已保存�
     keys: [{ name: 'account', value: 'A' }, { name: 'currency', value: '01' }],
     duplicateOriginCount: 2, duplicateDestinationCount: 3, originSamples: 1, destinationSamples: 2 }
   const row = (sampleNo: number, originValue: string | null, destinationValue: string | null) => ({
-    sampleNo, detail: { fields: [{ name: 'amount', label: '金额', originValue, destinationValue }] }
+    sampleNo, detail: { fields: [{ name: 'amount', label: '金额', originValue, destinationValue }], truncated: false }
   })
   server.use(
     http.get('/api/results/1/20260920', () => HttpResponse.json({
       ...daily, duplicateOriginCount: 2, duplicateDestinationCount: 3, duplicateSamples: 3, detailLimit: 3
+    })),
+    http.get('/api/results/1/20260920/query-context', () => HttpResponse.json({
+      available: true, keys: [], decimalFields: { origin: ['amount'], destination: [] }
     })),
     http.get('/api/results/1/20260920/duplicate-keys', ({ request }) => {
       expect(new URL(request.url).searchParams.get('version')).toBe('v1')
@@ -414,7 +445,8 @@ test('按完整键显示两侧原始行数，并按字段分别列出已保存�
   const fields = await screen.findByRole('region', { name: '重复键字段样本' })
   const amounts = within(fields).getByRole('row', { name: /金额/ })
   const [left, right] = within(amounts).getAllByRole('cell')
-  expect(within(left).getAllByRole('listitem').map(item => item.textContent)).toEqual(['1.30'])
+  expect(within(left).getAllByRole('listitem').map(item => item.textContent)).toEqual(['1.3'])
+  expect(within(left).getByTitle('1.30')).toHaveTextContent('1.3')
   expect(within(right).getAllByRole('listitem').map(item => item.textContent)).toEqual(['2.00', 'NULL'])
   expect(within(fields).queryByRole('button', { name: /DB 查询/ })).toBeNull()
 })
