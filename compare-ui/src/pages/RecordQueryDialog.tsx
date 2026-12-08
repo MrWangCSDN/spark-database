@@ -78,9 +78,9 @@ function RecordQueryResultPanel({ name, side, result, physicalDifferences }: {
           {result.rows.length === 1 && !result.hasMore
             ? <table className="record-query-fields">
               <thead><tr><th scope="col">字段</th><th scope="col">值</th></tr></thead>
-              <tbody>{result.columns.map((column, index) => <tr key={index}>
+              <tbody>{result.columns.map((column, index) => <tr key={index} data-different={column.different || undefined}>
                 <th scope="row" data-different={column.different || undefined}><ColumnLabel column={column} /></th>
-                <td className="mono record-query-value" data-different={column.different || undefined}>{displayValue(result.rows[0][index])}</td>
+                <ValueCell value={result.rows[0][index]} different={column.different} />
               </tr>)}</tbody>
             </table>
             : <table>
@@ -89,7 +89,7 @@ function RecordQueryResultPanel({ name, side, result, physicalDifferences }: {
               </th>)}</tr></thead>
               <tbody>{result.rows.map((row, index) => <tr key={index}>
                 <th scope="row">{index + 1}</th>
-                {row.map((value, column) => <td key={column} className="mono record-query-value" data-different={result.columns[column].different || undefined}>{displayValue(value)}</td>)}
+                {row.map((value, column) => <ValueCell key={column} value={value} different={result.columns[column].different} />)}
               </tr>)}</tbody>
             </table>}
         </div>}
@@ -101,6 +101,13 @@ function RecordQueryResultPanel({ name, side, result, physicalDifferences }: {
 
 function ColumnLabel({ column }: { column: RecordQueryColumn }) {
   return <>{column.name}<small>{column.type}{column.different && <span className="record-diff-label">核对差异</span>}</small></>
+}
+
+function ValueCell({ value, different }: { value: string | null; different?: boolean }) {
+  const content = displayValue(value)
+  return <td className="mono record-query-value" data-different={different || undefined}>
+    {different ? <mark className="record-diff-value">{content}</mark> : content}
+  </td>
 }
 
 function displayValue(value: string | null) {

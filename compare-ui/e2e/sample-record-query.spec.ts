@@ -108,6 +108,7 @@ test('pairs frozen key names with their values and sends the selected sample num
   await expect(dialog.getByRole('region', { name: /UAT/ })).toHaveCount(0)
   await expect(dialog.getByRole('rowheader', { name: /ID.*VARCHAR/ })).toBeVisible()
   await expect(dialog.getByText('核对差异', { exact: true })).toHaveCount(0)
+  await expect(dialog.locator('mark')).toHaveCount(0)
   await expect(dialog.getByRole('cell', { name: 'NULL' })).toBeVisible()
   await expect(dialog.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toHaveCount(0)
   await allFields.check()
@@ -131,6 +132,60 @@ test('pairs frozen key names with their values and sends the selected sample num
     { version: 'v1', type: '3', sampleNo: 19, allFields: false }
   ])
 })
+
+for (const theme of ['light', 'dark']) {
+  test(`emphasizes the entire difference field and each database value in ${theme} theme`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width: 1240, height: 560 })
+    await mockResult(page)
+    await page.route('**/record-query', route => route.fulfill({ json: {
+      queriedAt: '2026-11-30T04:00:00Z', allFields: false,
+      sides: (['origin', 'destination'] as const).map(side => ({
+        ...recordSide(side, false),
+        columns: [{ name: 'lglpern_cd', type: 'varchar' }, { name: 'loan_duebill_cd', type: 'varchar' },
+          { name: 'crn_perds', type: 'int8' }, { name: 'repymtddln_nxt_pnamt', type: 'numeric', different: true }],
+        rows: [['0000', 'DEMO-00821', '1', side === 'origin' ? '0' : '1']]
+      }))
+    } }))
+    await page.getByLabel('主题').selectOption(theme)
+    await expect(page.locator('html')).toHaveAttribute('data-theme', theme)
+    await page.getByRole('tab', { name: /主键相同、字段不同/ }).click()
+    await page.getByRole('button', { name: 'DB 查询' }).nth(1).click()
+    const dialog = page.getByRole('dialog', { name: 'DB 查询' })
+    for (const [name, value] of [['SIT', '0'], ['UAT', '1']]) {
+      const side = dialog.getByRole('region', { name: new RegExp(name) })
+      const row = side.getByRole('row').filter({ has: page.getByRole('rowheader', { name: /repymtddln_nxt_pnamt.*核对差异/ }) })
+      await expect(row).toHaveAttribute('data-different', 'true')
+      const valueCell = row.getByRole('cell', { name: value, exact: true })
+      const mark = valueCell.locator('mark')
+      await expect(mark).toBeVisible()
+      await expect(mark).toHaveText(value)
+      await expect(side.locator('tbody mark')).toHaveCount(1)
+      const fill = await valueCell.evaluate(cell => getComputedStyle(cell).backgroundColor)
+      expect(fill).not.toBe('rgba(0, 0, 0, 0)')
+      await expect(row.getByRole('rowheader')).toHaveCSS('background-color', fill)
+      const neutralCell = side.getByRole('cell', { name: 'DEMO-00821' })
+      await expect(neutralCell).not.toHaveCSS('background-color', fill)
+      await expect(mark).not.toHaveCSS('background-color', fill)
+      const contrast = await mark.evaluate(element => {
+        const style = getComputedStyle(element)
+        const context = document.createElement('canvas').getContext('2d')!
+        function luminance(color: string) {
+          context.fillStyle = color
+          context.fillRect(0, 0, 1, 1)
+          const [r, g, b] = Array.from(context.getImageData(0, 0, 1, 1).data, value => {
+            const channel = value / 255
+            return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
+          })
+          return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+        const text = luminance(style.color), background = luminance(style.backgroundColor)
+        return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05)
+      })
+      expect(contrast).toBeGreaterThanOrEqual(4.5)
+    }
+    await dialog.screenshot({ path: testInfo.outputPath(`record-query-diff-${theme}.png`), animations: 'disabled' })
+  })
+}
 
 test('queries only the target for target-only differences and preserves the other side on failure', async ({ page }, testInfo) => {
   const bodies = await mockResult(page, { partialFailure: true })
@@ -169,7 +224,7 @@ test('sizes the dialog to the viewport and chooses the layout independently for 
     return route.fulfill({ json: { queriedAt: '2026-11-30T04:00:00Z', allFields,
       sides: allFields
         ? [{ ...origin, rows: [] }, { ...destination, hasMore: true, columns: destination.columns.map(column => ({ ...column, different: false })) }]
-        : [origin, { ...destination, rows: [...destination.rows, ['C004', '', '150.50']] }]
+        : [origin, { ...destination, rows: [...destination.rows, ['C004', '', '150.50'], ['C005', 'B1', null], ['C006', 'B2', '']] }]
     } })
   })
   await page.getByRole('tab', { name: /主键相同、字段不同/ }).click()
@@ -185,8 +240,13 @@ test('sizes the dialog to the viewport and chooses the layout independently for 
   await expect(origin.getByRole('cell', { name: '100' })).toHaveAttribute('data-different', 'true')
   await expect(destination.getByRole('columnheader', { name: /BALANCE.*核对差异/ })).toBeVisible()
   for (const value of ['200', '150.50']) {
-    await expect(destination.getByRole('cell', { name: value })).toHaveAttribute('data-different', 'true')
+    const cell = destination.getByRole('cell', { name: value })
+    await expect(cell).toHaveAttribute('data-different', 'true')
+    await expect(cell.locator('mark')).toHaveText(value)
   }
+  await expect(destination.getByRole('row', { name: /C005/ }).locator('mark')).toHaveText('NULL')
+  await expect(destination.getByRole('row', { name: /C006/ }).locator('mark')).toHaveText('（空字符串）')
+  await expect(destination.locator('tbody tr[data-different], td:not([data-different]) mark')).toHaveCount(0)
   const background = (value: string) => destination.getByRole('cell', { name: value })
     .evaluate(cell => getComputedStyle(cell).backgroundColor)
   expect(await background('150.50')).toBe(await background('200'))
