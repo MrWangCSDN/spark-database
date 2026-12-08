@@ -5,7 +5,7 @@ import cn.sunline.tss.compare.result.DailyResultRepository.QueryTarget;
 import cn.sunline.tss.compare.result.RecordQueryResponse.Column;
 import cn.sunline.tss.compare.result.RecordQueryResponse.Parameter;
 import cn.sunline.tss.compare.result.RecordQueryResponse.Side;
-import cn.sunline.tss.compare.result.RecordQuerySql.Identifier;
+import cn.sunline.tss.compare.result.RecordQuerySql.Names;
 
 import com.fasterxml.jackson.core.io.JsonStringEncoder;
 import org.springframework.stereotype.Component;
@@ -31,6 +31,8 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
+import java.util.function.UnaryOperator;
+import java.util.stream.Collectors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -128,7 +130,9 @@ final class ReadOnlyRecordQuery {
         var source = origin?snapshot.origin():snapshot.destination();
         var root = RecordQuerySql.validate(source);
         var projection = allFields?List.<RecordQuerySnapshot.Field>of():projection(snapshot,source,origin,sample,type);
-        var lookup = allFields?RecordQuerySql.lookup(root,source,origin,snapshot.keys()):null;
+        var differences = "4".equals(type) && sample.queryFields()!=null
+            ? snapshot.fields().stream().filter(field -> sample.queryFields().contains(field.name())).toList()
+            : List.<RecordQuerySnapshot.Field>of();
         var values = new ArrayList<RecordQueryKey>();
         for (var key : sample.keys()) {
             values.add(RecordQueryKey.from(source.column(key.field(),origin), origin?key.originRawValue():key.destinationRawValue()));
@@ -143,7 +147,11 @@ final class ReadOnlyRecordQuery {
                 startReadOnly(connection,metadata,family,running);
                 String quote=metadata.getIdentifierQuoteString();
                 if (!"\"".equals(quote) && !"`".equals(quote)) throw readOnlyUnavailable();
-                var sql=buildQuery(connection,metadata,family,quote,source,origin,projection,lookup,sample,values);
+                var names=allFields?identifierNames(connection,metadata,family):null;
+                var lookup=allFields?RecordQuerySql.lookup(root,source,origin,snapshot.keys(),differences,names):null;
+                Set<String> highlights=allFields?lookup.differentColumns():differences.stream()
+                    .map(field -> source.column(field,origin).label()).collect(Collectors.toSet());
+                var sql=buildQuery(metadata,names,quote,source,origin,projection,lookup,sample,values);
                 var parameters=values.stream().filter(value -> value.raw()!=null).map(RecordQueryKey::parameter).toList();
                 if (responseBytes(target,sql,parameters)>MAX_SIDE_BYTES)
                     throw new QueryFailure("QUERY_SQL_UNSUPPORTED","回查SQL或参数超过大小上限");
@@ -159,7 +167,7 @@ final class ReadOnlyRecordQuery {
                         configure(prepared,values,transport.fetchedRows());
                         running.check();
                         try (var rows=prepared.executeQuery()) {
-                            return collect(target,running,rows,transport);
+                            return collect(target,running,rows,transport,highlights,allFields && family==Family.MYSQL);
                         }
                     } finally {
                         running.statement.set(null);
@@ -286,7 +294,7 @@ final class ReadOnlyRecordQuery {
         }
     }
 
-    private static String buildQuery(Connection connection,DatabaseMetaData metadata,Family family,String quote,
+    private static String buildQuery(DatabaseMetaData metadata,Names names,String quote,
                                      RecordQuerySnapshot.Side side,boolean origin,
                                      List<RecordQuerySnapshot.Field> projection,RecordQuerySql.Lookup lookup,
                                      RecordQuerySnapshot.Sample sample,List<RecordQueryKey> values) throws SQLException,QueryFailure {
@@ -298,7 +306,7 @@ final class ReadOnlyRecordQuery {
             from="("+side.sql()+")";
             keyColumns=sample.keys().stream().map(key -> side.column(key.field(),origin).label()).toList();
         } else {
-            var physical = resolvePhysicalTable(connection,metadata,family,lookup,values,quote);
+            var physical = resolvePhysicalTable(metadata,names,lookup,values,quote);
             select=ROW_ALIAS+".*";
             from=physical.sql();
             keyColumns=physical.keys();
@@ -313,22 +321,22 @@ final class ReadOnlyRecordQuery {
 
     private record PhysicalTable(String sql,List<String> keys) {}
 
-    private static PhysicalTable resolvePhysicalTable(Connection connection,DatabaseMetaData metadata,Family family,
+    private static PhysicalTable resolvePhysicalTable(DatabaseMetaData metadata,Names names,
             RecordQuerySql.Lookup lookup,List<RecordQueryKey> values,String quote) throws SQLException,QueryFailure {
-        boolean mysql=family==Family.MYSQL;
+        boolean mysql=names.mysql();
         var identifiers=lookup.table();
         int size=identifiers.size();
         if (mysql && size>2) throw QueryFailure.mappingRequired();
 
-        String catalog=connection.getCatalog();
-        String schema=mysql?null:connection.getSchema();
-        String name=fold(metadata,identifiers.get(size-1));
+        String catalog=names.catalog();
+        String schema=names.schema();
+        String name=names.stored(identifiers.get(size-1));
         if (size>=2) {
-            String qualifier=fold(metadata,identifiers.get(size-2));
+            String qualifier=names.stored(identifiers.get(size-2));
             if (mysql) catalog=qualifier;
             else schema=qualifier;
         }
-        if (size==3 && !fold(metadata,identifiers.get(0)).equals(catalog)) throw QueryFailure.mappingRequired();
+        if (size==3 && !names.stored(identifiers.get(0)).equals(catalog)) throw QueryFailure.mappingRequired();
         if (mysql?catalog==null:schema==null) throw QueryFailure.mappingRequired();
         String schemaPattern=pattern(metadata,schema);
         String namePattern=pattern(metadata,name);
@@ -344,10 +352,7 @@ final class ReadOnlyRecordQuery {
         if (matches!=1) throw QueryFailure.mappingRequired();
 
         var keys=new ArrayList<String>();
-        for (var identifier : lookup.keys()) {
-            String key=mysql?identifier.text():fold(metadata,identifier);
-            keys.add(columnNameKey(key,mysql));
-        }
+        for (var identifier : lookup.keys()) keys.add(names.column(identifier));
         Map<String,RecordQuerySnapshot.Column> physicalColumns=new HashMap<>();
         try (var columns=metadata.getColumns(catalog,schemaPattern,namePattern,null)) {
             int count=0;
@@ -376,11 +381,13 @@ final class ReadOnlyRecordQuery {
         return mysql?name.toLowerCase(Locale.ROOT):name;
     }
 
-    private static String fold(DatabaseMetaData metadata,Identifier identifier) throws SQLException {
-        if (identifier.quoted()) return identifier.text();
-        if (metadata.storesLowerCaseIdentifiers()) return identifier.text().toLowerCase(Locale.ROOT);
-        if (metadata.storesUpperCaseIdentifiers()) return identifier.text().toUpperCase(Locale.ROOT);
-        return identifier.text();
+    private static Names identifierNames(Connection connection,DatabaseMetaData metadata,Family family)
+            throws SQLException {
+        UnaryOperator<String> fold=UnaryOperator.identity();
+        if (metadata.storesLowerCaseIdentifiers()) fold=name -> name.toLowerCase(Locale.ROOT);
+        else if (metadata.storesUpperCaseIdentifiers()) fold=name -> name.toUpperCase(Locale.ROOT);
+        boolean mysql=family==Family.MYSQL;
+        return new Names(fold,mysql,connection.getCatalog(),mysql?null:connection.getSchema());
     }
 
     private static String pattern(DatabaseMetaData metadata,String value) throws SQLException {
@@ -393,14 +400,15 @@ final class ReadOnlyRecordQuery {
     private static String qualified(String quote,String identifier) { return ROW_ALIAS+"."+identifier(quote,identifier); }
 
     private static Side collect(QueryTarget target,RunningQuery running,ResultSet result,
-                                BoundedQueryTransport.Plan transport) throws Exception {
-        var columns=transport.columns();
+                                BoundedQueryTransport.Plan transport,Set<String> highlights,boolean ignoreCase) throws Exception {
+        var columns=transport.columns().stream().map(column -> new Column(column.name(),column.type(),
+            highlights.contains(columnNameKey(column.name(),ignoreCase)))).toList();
         int width=columns.size();
         if (result.getMetaData().getColumnCount()!=width+(transport.hasClipFlag()?1:0)) throw queryFailed();
         var rows=new ArrayList<List<String>>();
         char[] cellText=new char[MAX_CELL_BYTES+2];
         int bytes=responseBytes(target,running.sql,running.parameters);
-        for (var column:columns) bytes+=20+stringBytes(column.name())+stringBytes(column.type());
+        for (var column:columns) bytes+=40+stringBytes(column.name())+stringBytes(column.type());
         if (bytes>MAX_SIDE_BYTES) throw tooManyColumns();
         boolean truncated=false;
         boolean hasMore=false;

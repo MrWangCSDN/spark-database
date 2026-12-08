@@ -9,6 +9,7 @@ import { ContentState } from '../components/ContentState'
 import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
 import { formatTime } from './TasksPage'
 import { DuplicateKeyDetails } from './DuplicateKeyDetails'
+import { useSamplePagination } from './useSamplePagination'
 import { DailySampleGrid } from './DailySampleGrid'
 import { RecordQueryDialog } from './RecordQueryDialog'
 import { currentDifferenceMessage, currentDifferenceSummary, loadOriginalDifferences } from './currentDifferences'
@@ -20,7 +21,7 @@ const blockedRecordErrors = new Set([...refreshableRecordErrors, 'QUERY_CONTEXT_
 export function DailyResultDetailPage() {
   const client = useQueryClient()
   const parts = useLocation().pathname.split('/'), identity = parts.slice(2, 4).map(p => encodeURIComponent(decodeURIComponent(p))).join('/')
-  const [params, setParams] = useSearchParams(), [type, setType] = useState<DifferenceCategory>('3'), [page, setPage] = useState(0)
+  const [params, setParams] = useSearchParams(), [type, setType] = useState<DifferenceCategory>('3')
   const [patternId, setPatternId] = useState<string | null>(null)
   const [activeRecord, setActiveRecord] = useState<{ identity: string; request: RecordQueryRequest } | null>(null)
   const [refreshingRecordData, setRefreshingRecordData] = useState(false)
@@ -69,10 +70,11 @@ export function DailyResultDetailPage() {
     },
     gcTime: 0
   })
+  const archiveConfirmed = !!version && !!currentDifferenceSummary(result.data?.current, version)
   const archive = useQuery({
     queryKey: ['full-archive', version],
     queryFn: ({ signal }) => api<DailyResult>(`/api/full-archives/${encodeURIComponent(version!)}`, { signal }),
-    enabled: fullDetails && !!version && !archiveUnavailable, retry: false
+    enabled: fullDetails && !!version && !archiveUnavailable && !archiveConfirmed, retry: false
   })
   const patterns = useQuery({
     queryKey: ['daily-field-patterns', identity, version, filterId],
@@ -84,13 +86,15 @@ export function DailyResultDetailPage() {
   const selectedPattern = type === '4' ? selectablePatterns.find(pattern => pattern.patternId === (patternId ?? (fullDetails ? undefined : selectablePatterns[0]?.patternId))) : undefined
   const legacyFields = !fullDetails && type === '4' && patterns.isSuccess && patterns.data.length === 0 && !!result.data?.differentCount
   const showSamples = type !== '5' && !ordinaryExpired && canShowDifferences && (fullDetails || type !== '4' || legacyFields || !!selectedPattern)
+  const revision = view?.revision
+  const { page, afterDiffNo, changePage } = useSamplePagination(
+    JSON.stringify([identity, version, fullDetails, originalMode, revision, filterId, type, selectedPattern?.patternId]), fullDetails)
   const samples = useQuery({
-    queryKey: ['daily-samples', identity, version, filterId, type, selectedPattern?.patternId, page],
-    queryFn: ({ signal }) => api<DailySamples>(query(`/api/results/${identity}/differences`, { type, patternId: selectedPattern?.patternId, version, filterId, page, size: 100 }), { signal }),
+    queryKey: ['daily-samples', identity, version, filterId, type, selectedPattern?.patternId, page, afterDiffNo],
+    queryFn: ({ signal }) => api<DailySamples>(query(`/api/results/${identity}/differences`, { type, patternId: selectedPattern?.patternId, version, filterId, page, afterDiffNo, size: 100 }), { signal }),
     enabled: !!version && showSamples, refetchInterval: fullDetails ? false : 15000
   })
-  const revision = view?.revision
-  useEffect(() => { setPage(0); setPatternId(null) }, [version, revision, originalMode, type])
+  useEffect(() => { setPatternId(null) }, [version, revision, originalMode, type])
   const resetRecord = record.reset
   useEffect(() => {
     const expiredLookup = record.error instanceof RequestError && record.error.code === 'RESULT_EXPIRED'
@@ -193,7 +197,7 @@ export function DailyResultDetailPage() {
   }
   return <div className="page daily-result-page"><Link className="back-link" to={`/results?date=${item.resultDate}`}>← 返回每日结果</Link>
     <div className="page-heading compact"><div><span className="eyebrow">DAILY RESULT</span><h1>{item.configurationDisplayName || item.configurationName}</h1><p>核对日期 {item.resultDate} · 最近成功批次 {item.taskBatch} · 完成于 {formatTime(item.publishedAt)}</p>
-    </div>{!archiveUnavailable && archive.data?.runId === item.runId && !archive.isError && <Link className="button ghost" to={`/full-archives/${encodeURIComponent(item.runId)}`}>查看该次全量存档</Link>}</div>
+    </div>{fullDetails && !archiveUnavailable && (archiveConfirmed || archive.data?.runId === item.runId && !archive.isError) && <Link className="button ghost" to={`/full-archives/${encodeURIComponent(item.runId)}`}>查看该次全量存档</Link>}</div>
     {(item.sourceTableName || item.configurationDisplayName || item.configurationScope) && <section className="facts" aria-label="配置快照"><div><span>固定配置标识</span><strong>{item.configurationName}</strong></div><div><span>真实表名</span><strong>{item.sourceTableName || item.configurationName}</strong></div></section>}
     <section className="snapshot-sql" aria-label="核对 SQL 来源" key={version}>
       <h2>核对 SQL 来源</h2>
@@ -226,7 +230,7 @@ export function DailyResultDetailPage() {
       : <ContentState state={view?.state === 'UNSUPPORTED' ? 'empty' : 'error'} title={originalMode ? '原始差异读取失败' : '当前差异统计不可用'}
         description={originalMode ? original.error?.message || view?.message || undefined : currentDifferenceMessage(item)}
         action={view?.state !== 'UNSUPPORTED' && <button className="button ghost" onClick={() => void (originalMode ? original.refetch() : result.refetch())}>刷新结果</button>} />)}
-    {canShowDifferences && <><div className="detail-tabs" role="tablist" aria-label="差异分类">{tabs.map(tab => <button key={tab.value} role="tab" aria-selected={type === tab.value} onClick={() => { setType(tab.value); setPage(0); setPatternId(null) }}>{tab.label} <span>{tab.count.toLocaleString()}</span></button>)}</div>
+    {canShowDifferences && <><div className="detail-tabs" role="tablist" aria-label="差异分类">{tabs.map(tab => <button key={tab.value} role="tab" aria-selected={type === tab.value} onClick={() => { setType(tab.value); changePage(0); setPatternId(null) }}>{tab.label} <span>{tab.count.toLocaleString()}</span></button>)}</div>
     <section className="detail-panel"><div className="section-heading"><div><h2>{fullDetails ? '差异明细' : type === '4' && !legacyFields ? '字段差异组合' : '差异样本'}</h2>
       {selectedFilter ? <p>{originalMode ? '原始差异' : '剩余差异'} {total.toLocaleString()} 行</p>
         : <p>实际差异 {total.toLocaleString()} {type === '4' ? '行' : '条'} · 已保存明细 {saved.toLocaleString()} 条。{detailDescription}</p>}
@@ -240,8 +244,8 @@ export function DailyResultDetailPage() {
       {type === '4' && patterns.isError && <ContentState state="error" title="字段组合读取失败" description={patterns.error.message} action={<button className="button ghost" onClick={() => { void result.refetch(); void patterns.refetch() }}>刷新结果</button>} />}
       {type === '4' && legacyFields && <div className="notice" role="status">此结果没有字段组合汇总，请重新执行核对以查看各组合的精确数量。下方仍可查看旧版差异样本。</div>}
       {type === '4' && (fullDetails || !!patterns.data?.length) && <div className="daily-pattern-picker" role="group" aria-label="差异字段组合">
-        {fullDetails && <button type="button" className="pattern-switch" aria-pressed={!patternId} onClick={() => { setPatternId(null); setPage(0) }}><strong>全部字段差异</strong><span>{counts.different.toLocaleString()} 行</span>{!selectedFilter && <small>已存明细 <span>{item.differentSamples.toLocaleString()} 条</span></small>}</button>}
-        {selectablePatterns.map(pattern => <button key={pattern.patternId} type="button" className="pattern-switch" disabled={ordinaryExpired} aria-pressed={selectedPattern?.patternId === pattern.patternId} onClick={() => { setPatternId(pattern.patternId); setPage(0) }}><strong>[{pattern.fields.join('、')}]</strong><span>{pattern.differentCount.toLocaleString()} 行</span><small>{fullDetails ? '已存明细' : '已存样本'} <span>{(ordinaryExpired ? 0 : pattern.sampleCount).toLocaleString()} 条</span></small></button>)}
+        {fullDetails && <button type="button" className="pattern-switch" aria-pressed={!patternId} onClick={() => { setPatternId(null); changePage(0) }}><strong>全部字段差异</strong><span>{counts.different.toLocaleString()} 行</span>{!selectedFilter && <small>已存明细 <span>{item.differentSamples.toLocaleString()} 条</span></small>}</button>}
+        {selectablePatterns.map(pattern => <button key={pattern.patternId} type="button" className="pattern-switch" disabled={ordinaryExpired} aria-pressed={selectedPattern?.patternId === pattern.patternId} onClick={() => { setPatternId(pattern.patternId); changePage(0) }}><strong>[{pattern.fields.join('、')}]</strong><span>{pattern.differentCount.toLocaleString()} 行</span><small>{fullDetails ? '已存明细' : '已存样本'} <span>{(ordinaryExpired ? 0 : pattern.sampleCount).toLocaleString()} 条</span></small></button>)}
         {collapsedPattern && <div className="pattern-switch collapsed-pattern-summary" role="note">其余 {collapsedPattern.collapsedPatternCount.toLocaleString()} 种组合，共 {collapsedPattern.differentCount.toLocaleString()} 条差异{collapsedDetailDescription}</div>}
       </div>}
       {showSamples && samples.isLoading && <ContentState state="loading" title={fullDetails ? '正在读取明细' : '正在读取样本'} />}
@@ -249,7 +253,7 @@ export function DailyResultDetailPage() {
       {showSamples && samples.data && !samples.data.items.length && <ContentState state="empty" title={fullDetails ? '没有已保存的明细' : '没有已保存的样本'} description={emptyDescription} />}
       {showSamples && item.detailsExpired !== '1' && !!samples.data?.items.length && <DailySampleGrid samples={samples.data} type={type} originName={names.origin} destinationName={names.destination} patternFields={selectedPattern?.fields}
         queryDisabledReason={queryDisabledReason} onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false, filterId })} />}
-      {showSamples && item.detailsExpired !== '1' && samples.data && <Pagination page={page} size={100} total={samples.data.total} onChange={setPage} />}
+      {showSamples && item.detailsExpired !== '1' && samples.data && <Pagination page={page} size={100} total={samples.data.total} onChange={next => changePage(next, samples.data)} />}
     </section></>}
     {request && item.detailsExpired !== '1' && !archiveUnavailable && !viewLoading && <RecordQueryDialog request={request} names={names} data={blockedRequest ? undefined : record.data}
       error={recordError} blocked={blockedRequest} isPending={!blockedRequest && record.isPending} onClose={closeRecord}

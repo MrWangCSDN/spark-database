@@ -5,7 +5,7 @@ import java.util.List;
 
 record RecordQueryResponse(String queriedAt, boolean allFields, List<Side> sides) {
     record Parameter(String type, String value) {}
-    record Column(String name, String type) {}
+    record Column(String name, String type, boolean different) {}
 
     @JsonInclude(JsonInclude.Include.NON_NULL)
     record Side(String side, Long databaseId, String databaseName, String sql,

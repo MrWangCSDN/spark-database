@@ -45,8 +45,11 @@ class FullArchiveApiTest {
         jdbc.update("INSERT INTO TSS_BCOMP_FULL_RECORD_NEW(RUN_ID,DIFF_NO,LINE_RESULT,COMP_INDEX_STR,FIELDS_JSON,DETAIL_JSON,PATTERN_ID) VALUES(?,?,'4','key',?,?,?)",run,no,fields,
             "{\"fields\":[{\"name\":\"amount\",\"originValue\":\"1\",\"destinationValue\":\"1.1\"},{\"name\":\"name\",\"originValue\":\"a\",\"destinationValue\":\"b\"}],\"queryFieldsAvailable\":true,\"queryFields\":[\"id\",\"amount\",\"name\"]}","a".repeat(64));
     }
-    @Test void ordinarySampleRetentionCannotShortenIndependentSevenDayFullArchives() {
+    private void publishDailyRun2() {
         jdbc.update("INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,FULL_ARCHIVE_VERSION) SELECT BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT,FULL_ARCHIVE_VERSION FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='run2'");
+    }
+    @Test void ordinarySampleRetentionCannotShortenIndependentSevenDayFullArchives() {
+        publishDailyRun2();
         var repository=new DailyResultRepository(jdbc.getDataSource(),new ObjectMapper());
         assertThat(repository.expire("20261202120000")).isZero();
         assertThat(repository.exact(34,"20261117").detailsExpired()).isEqualTo("0");
@@ -113,6 +116,49 @@ class FullArchiveApiTest {
         assertThat(archives.list(0,20,null,null).total()).isEqualTo(3);
     }
 
+    @Test void dailySampleBrowsingDoesNotWaitForAnUncommittedPublication() throws Exception {
+        publishDailyRun2();
+        var daily=new DailyResultRepository(source,new ObjectMapper(),MetadataSqlDialect.forType(MetadataDbType.GAUSSDB),CLOCK);
+        try(var connection=source.getConnection();var writer=connection.createStatement()) {
+            connection.setAutoCommit(false);
+            writer.executeUpdate("UPDATE TSS_BCOMP_RESULT_NEW SET RUN_ID='pending' WHERE RUN_ID='run2'");
+            try {
+                var result=daily.samples(34,"20261117","4","run2",null,0,1);
+                assertThat(result.summary().runId()).isEqualTo("run2");
+                assertThat(result.items()).extracting(DailyResultRepository.Sample::sampleNo).containsExactly(1L);
+            } finally {
+                connection.rollback();
+            }
+        }
+    }
+
+    @Test void sparseDedicatedPagesSeekByLongIdWithoutRecountingOrJoiningAnUnchangedFilter() throws Exception {
+        record("run2",300,"[\"amount\",\"name\"]");
+        record("run2",2147483650L,"[\"amount\",\"name\"]");
+        try(var connection=source.getConnection()) {
+            cn.sunline.tss.compare.storage.FullSampleTables.ensure(connection,34);
+        }
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=1,QUERY_CONTEXT_JSON=? WHERE RUN_ID='run2'",
+            "{\"version\":1,\"fields\":[{\"name\":\"amount\",\"comparisonType\":\"2\"},{\"name\":\"name\",\"comparisonType\":\"1\"}]}");
+        jdbc.update("INSERT INTO TSS_BCOMP_FD_34 SELECT * FROM TSS_BCOMP_FULL_RECORD_NEW WHERE RUN_ID='run2'");
+        jdbc.update("UPDATE TSS_BCOMP_FD_34 SET ORIGIN_ROW_JSON='[\"1\",\"a\"]',DESTINATION_ROW_JSON='[\"1.1\",\"b\"]'");
+        String filter=archives.effectiveFilter("run2",null,false);
+        var queries=new ArrayList<String>();
+        var observed=observedQueries(queries::add);
+        var next=observed.samples("run2","4",filter,"remaining",null,1,1,300L);
+        assertThat(next.total()).isEqualTo(3);
+        assertThat(next.items()).extracting(DailyResultRepository.Sample::sampleNo).containsExactly(2147483650L);
+        assertThat(next.items().get(0).detail().path("queryFields").toString()).isEqualTo("[\"amount\",\"name\"]");
+        assertThat(queries).filteredOn(sql->sql.contains("TSS_BCOMP_FD_34")).singleElement().satisfies(sql->
+            assertThat(sql).contains("r.DIFF_NO>?").doesNotContain("COUNT("," OFFSET ","JOIN TSS_BCOMP_FILTER_DETAIL_NEW"));
+        assertThat(observed.samples("run2","4",filter,"remaining",null,1,1).items())
+            .extracting(DailyResultRepository.Sample::sampleNo).containsExactly(300L);
+        mvc.perform(get("/api/full-archives/run2/differences").param("type","4").param("filterId",filter)
+            .param("afterDiffNo","2147483650")).andExpect(status().isOk()).andExpect(jsonPath("$.items.length()").value(0))
+            .andExpect(jsonPath("$.total").value(3));
+        mvc.perform(get("/api/full-archives/run2/differences").param("type","4").param("afterDiffNo","-1")).andExpect(status().isBadRequest());
+    }
+
     @Test void queryContextCanReadTheArchiveSnapshotWhileCleanupRemovesTheOriginal() {
         var observed=afterSelect("SELECT * FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID=?",
             ()->jdbc.update("DELETE FROM TSS_BCOMP_FULL_ARCHIVE_NEW WHERE RUN_ID='run1'"));
@@ -122,15 +168,20 @@ class FullArchiveApiTest {
 
     private FullArchiveRepository afterSelect(String prefix,Runnable write) {
         var written=new AtomicBoolean();
+        return observedQueries(sql->{if(sql.startsWith(prefix)&&written.compareAndSet(false,true))write.run();});
+    }
+
+    private FullArchiveRepository observedQueries(java.util.function.Consumer<String> selectedSql) {
         var observed=new AbstractDataSource() {
             @Override public Connection getConnection() throws SQLException {
                 var connection=source.getConnection();
                 return (Connection)Proxy.newProxyInstance(Connection.class.getClassLoader(),new Class<?>[]{Connection.class},(proxy,method,args)->{
                     Object result=invoke(connection,method,args);
-                    if(!(result instanceof PreparedStatement statement) || !((String)args[0]).startsWith(prefix)) return result;
+                    if(!(result instanceof PreparedStatement statement)) return result;
+                    String sql=(String)args[0];
                     return Proxy.newProxyInstance(PreparedStatement.class.getClassLoader(),new Class<?>[]{PreparedStatement.class},(p,m,params)->{
                         Object selected=invoke(statement,m,params);
-                        if(m.getName().equals("executeQuery")&&written.compareAndSet(false,true)) write.run();
+                        if(m.getName().equals("executeQuery"))selectedSql.accept(sql);
                         return selected;
                     });
                 });

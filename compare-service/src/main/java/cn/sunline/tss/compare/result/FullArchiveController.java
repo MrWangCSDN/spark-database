@@ -29,12 +29,13 @@ public class FullArchiveController {
     @GetMapping("/{runId}/storage") FullSampleStorageStatus storage(@PathVariable String runId) {id(runId);return repository.storage(runId);}
     @GetMapping("/{runId}/differences") DailyResultRepository.Samples differences(@PathVariable String runId,@RequestParam String type,
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,@RequestParam(required=false)String patternId,
-        @RequestParam(defaultValue="0")long page,@RequestParam(defaultValue="20")int size) {
+        @RequestParam(defaultValue="0")long page,@RequestParam(defaultValue="20")int size,@RequestParam(required=false)Long afterDiffNo) {
         id(runId);page(page,size);view(view);if(filterId!=null)id(filterId);
+        if(afterDiffNo!=null && afterDiffNo<0)throw invalid();
         if(!Set.of("2","3","4","5").contains(type))throw invalid();
         if(patternId!=null&&(!"4".equals(type)||!patternId.matches("[a-f0-9]{64}")))throw invalid();
         if(filterId==null&&!"remaining".equals(view))throw invalid();
-        return repository.samples(runId,type,repository.effectiveFilter(runId,filterId,false),view,patternId,page,size);
+        return repository.samples(runId,type,repository.effectiveFilter(runId,filterId,false),view,patternId,page,size,afterDiffNo);
     }
     @GetMapping("/{runId}/duplicate-keys") DuplicateKeys.Groups duplicateGroups(@PathVariable String runId,
         @RequestParam(required=false)String filterId,@RequestParam(defaultValue="remaining")String view,

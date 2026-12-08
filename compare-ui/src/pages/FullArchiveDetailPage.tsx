@@ -10,6 +10,7 @@ import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
 import { databaseLabels, type DatabaseLabels } from '../database/labels'
 import { ApplyDifferenceRulesDialog } from './ApplyDifferenceRulesDialog'
 import { DuplicateKeyDetails } from './DuplicateKeyDetails'
+import { useSamplePagination } from './useSamplePagination'
 import { DailySampleGrid } from './DailySampleGrid'
 import { RecordQueryDialog } from './RecordQueryDialog'
 import { formatTime } from './TasksPage'
@@ -168,7 +169,7 @@ function FullArchiveRun({ runId }: { runId: string }) {
           action={projection?.state !== 'UNSUPPORTED' && <button className="button ghost small" onClick={refreshProjection}>重试</button>} />}
     </section>
     {hasProjection && !version.isError && <div hidden={readingProjection}>
-      {filter && <FilterStatistics key={filter.filterId} filter={filter} item={item} names={names} isOriginal={mode === 'original'} />}
+      {filter && <FilterStatistics key={`statistics-${filter.filterId}`} filter={filter} item={item} names={names} isOriginal={mode === 'original'} />}
       <ArchiveDifferences key={filter?.filterId ?? 'original'} base={base} item={item} names={names} filter={filter}
         isOriginal={mode === 'original' || !filter} refreshing={readingProjection} refreshArchive={refreshProjection} />
     </div>}
@@ -223,7 +224,6 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
   const [type, setType] = useState<DifferenceCategory>('4')
   const [view, setView] = useState<'remaining' | 'excluded'>('remaining')
   const [patternId, setPatternId] = useState<string>()
-  const [page, setPage] = useState(0)
   const [request, setRequest] = useState<RecordQueryRequest>()
   const access = { filterId: filter?.filterId, view: filter ? view : undefined }
   const context = useQuery({
@@ -236,9 +236,11 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
     queryFn: ({ signal }) => api<FieldPattern[]>(query(`${base}/field-patterns`, access), { signal }),
     enabled: type === '4' && view === 'remaining', retry: false
   })
+  const { page, afterDiffNo, changePage } = useSamplePagination(
+    JSON.stringify([item.runId, access.filterId, access.view, type, patternId]), true)
   const samples = useQuery({
-    queryKey: ['archive-differences', item.runId, access, type, patternId, page],
-    queryFn: ({ signal }) => api<DailySamples>(query(`${base}/differences`, { ...access, type, patternId, page, size: 100 }), { signal }),
+    queryKey: ['archive-differences', item.runId, access, type, patternId, page, afterDiffNo],
+    queryFn: ({ signal }) => api<DailySamples>(query(`${base}/differences`, { ...access, type, patternId, page, afterDiffNo, size: 100 }), { signal }),
     enabled: type !== '5', retry: false
   })
   const record = useMutation({
@@ -246,7 +248,7 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
       method: 'POST', body: JSON.stringify(selected)
     }), gcTime: 0
   })
-  const resetPage = () => { setPage(0); setPatternId(undefined) }
+  const resetPage = () => { changePage(0); setPatternId(undefined) }
   const contextReason = context.isLoading ? '正在读取核对 SQL 来源'
     : context.error?.message ?? (!context.data?.available ? context.data?.unavailableReason || '此归档无法回查当前记录' : undefined)
   const runRecord = (selected: RecordQueryRequest) => { setRequest(selected); record.mutate(selected) }
@@ -291,7 +293,7 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
         {!!availablePatterns.length && <div className="daily-pattern-picker" role="group" aria-label="差异字段组合">
           <button type="button" className="pattern-switch" aria-pressed={!patternId} onClick={resetPage}><strong>全部字段差异</strong><span>{count(categories[2].remaining)} 行</span></button>
           {availablePatterns.map(pattern => <button className="pattern-switch" key={pattern.patternId} aria-pressed={patternId === pattern.patternId}
-            onClick={() => { setPatternId(pattern.patternId); setPage(0) }}><strong>[{pattern.fields.join('、')}]</strong><span>{count(pattern.differentCount)} 行</span></button>)}
+            onClick={() => { setPatternId(pattern.patternId); changePage(0) }}><strong>[{pattern.fields.join('、')}]</strong><span>{count(pattern.differentCount)} 行</span></button>)}
           {collapsedPattern && <div className="pattern-switch collapsed-pattern-summary" role="note">其余 {count(collapsedPattern.collapsedPatternCount)} 种组合，共 {count(collapsedPattern.differentCount)} 行。可在全部字段差异中查看。</div>}
         </div>}
       </>}
@@ -306,7 +308,7 @@ function ArchiveDifferences({ base, item, names, filter, isOriginal, refreshing,
           queryDisabledReason={contextReason || (samples.data.summary.runId !== item.runId ? '明细版本与归档不一致' : undefined)}
           onQuery={sampleNo => runRecord({ version: item.runId, type, sampleNo, allFields: false, filterId: filter?.filterId })} />
         : <ContentState state="empty" title={view === 'excluded' ? '该分类没有被排除的行' : '该分类没有差异'} />)}
-      {type !== '5' && samples.data && !samples.isError && <Pagination page={page} size={samples.data.size} total={samples.data.total} onChange={setPage} />}
+      {type !== '5' && samples.data && !samples.isError && <Pagination page={page} size={samples.data.size} total={samples.data.total} onChange={next => changePage(next, samples.data)} />}
     </section>
     {request && !refreshing && <RecordQueryDialog request={request} names={names} archive isPending={record.isPending} data={blocked ? undefined : record.data}
       error={record.error?.message} blocked={blocked} onClose={closeRecord} onModeChange={allFields => runRecord({ ...request, allFields })}

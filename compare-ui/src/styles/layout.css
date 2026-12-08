@@ -198,13 +198,16 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
 .record-query-grid th:first-child { left: 0; text-align: right; }
 .record-query-grid thead th:first-child { z-index: 2; }
 .record-query-grid tbody th { top: auto; }
-.record-query-grid tr:nth-child(even) td { background: var(--surface-2); }
+.record-query-grid tr:nth-child(even) td:not([data-different]) { background: var(--surface-2); }
+.record-query-grid [data-different] { background: var(--warning-soft); }
+.record-query-grid th[data-different] { box-shadow: inset 3px 0 var(--warning); }
+.record-diff-label { margin-inline-start: 0.5em; color: var(--warning); font-weight: 650; }
 .record-query-value { min-width: 94px; max-width: 330px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .record-query-grid .record-query-fields { width: 100%; table-layout: fixed; }
 .record-query-fields th:first-child { width: 38%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
 .record-query-fields tbody th { position: static; }
 .record-null { color: var(--muted); font-style: italic; }
-.record-query-empty { margin: 0; padding: 10px; font-size: 12px; }
+.record-query-empty, .record-query-note { margin: 0; padding: 10px; font-size: 12px; }
 
 .record-lookup-fields { min-width: 0; margin: 0; padding: 12px 14px 14px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
 .record-lookup-fields legend { padding-inline: 4px; font-size: 13px; font-weight: 700; }

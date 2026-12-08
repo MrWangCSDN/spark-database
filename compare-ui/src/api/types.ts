@@ -97,9 +97,10 @@ export interface RecordQueryRequest {
   version: string; type: SampleDifferenceType; sampleNo: number; allFields: boolean; filterId?: string
 }
 export interface RecordQueryParameter { type: string; value: string | null }
+export interface RecordQueryColumn { name: string; type: string; different?: boolean }
 export interface RecordQuerySideResult {
   side: RecordQuerySide; databaseId: number | null; databaseName: string | null;
-  sql: string | null; parameters: RecordQueryParameter[]; columns: Array<{ name: string; type: string }>;
+  sql: string | null; parameters: RecordQueryParameter[]; columns: RecordQueryColumn[];
   rows: Array<Array<string | null>>; hasMore: boolean; truncated: boolean;
   errorCode?: string | null; errorMessage?: string | null
 }

@@ -153,9 +153,13 @@ class RecordQueryApiTest {
         for(String path:java.util.List.of(RESULT+"/record-query","/api/full-archives/v1/record-query")) {
             String body="{\"version\":\"v1\",\"type\":\"4\",\"sampleNo\":14,\"filterId\":\"selection\"";
             mvc.perform(post(path).contentType(APPLICATION_JSON).content(body+"}")).andExpect(status().isOk())
-                .andExpect(jsonPath("$.sides[0].columns.length()").value(2));
+                .andExpect(jsonPath("$.sides[0].columns.length()").value(2))
+                .andExpect(jsonPath("$.sides[0].columns[0].different").value(true))
+                .andExpect(jsonPath("$.sides[0].columns[1].different").value(false));
             mvc.perform(post(path).contentType(APPLICATION_JSON).content(body+",\"allFields\":true}")).andExpect(status().isOk())
-                .andExpect(jsonPath("$.sides[0].columns[3].name").value("HIDDEN_NOTE"));
+                .andExpect(jsonPath("$.sides[0].columns[3].name").value("HIDDEN_NOTE"))
+                .andExpect(jsonPath("$.sides[0].columns[0].different").value(true))
+                .andExpect(jsonPath("$.sides[0].columns[2].different").value(false));
             mvc.perform(post(path).contentType(APPLICATION_JSON).content(body.replace("selection","missing")+"}")).andExpect(status().isNotFound());
         }
         metadata.update("UPDATE TSS_BCOMP_FILTER_DETAIL_NEW SET EXCLUDED_FLAG='1',REMAINING_FIELDS_JSON='[]'");
@@ -213,6 +217,53 @@ class RecordQueryApiTest {
             .andExpect(jsonPath("$.sides[0].rows[0][3]").value("physical origin"))
             .andExpect(jsonPath("$.sides[0].rows.length()").value(2))
             .andExpect(jsonPath("$.sides[1].rows[0][3]").value("physical dest"));
+    }
+
+    @Test void axonWrappedFrozenSqlResolvesCompositeKeysAndHighlightsThePhysicalDifference() throws Exception {
+        String generated = """
+            (SELECT result_q."ACCOUNT" AS business_code,result_q."REF" AS seq,result_q."CALCULATED" AS amount
+             FROM (SELECT k.seq AS ref, CAST(ROUND(k.amount,0) AS INTEGER) AS calculated,"K".code AS account
+                   FROM records k WHERE k.active=1) "RESULT_Q") orig
+            """.strip();
+        source("origin",generated);
+        source("destination",generated);
+        save();
+        query("4",14,false).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[0].columns[0].different").value(false))
+            .andExpect(jsonPath("$.sides[0].columns[2].different").value(true));
+        query("4",14,true).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[0].columns[0].different").value(false))
+            .andExpect(jsonPath("$.sides[0].columns[2].name").value("AMOUNT"))
+            .andExpect(jsonPath("$.sides[0].columns[2].different").value(true))
+            .andExpect(jsonPath("$.sides[0].columns[3].different").value(false))
+            .andExpect(jsonPath("$.sides[0].rows[0][3]").value("physical origin"))
+            .andExpect(jsonPath("$.sides[1].rows[0][3]").value("physical dest"));
+        query("3",13,true).andExpect(status().isOk()).andExpect(jsonPath("$.sides[0].columns[2].different").value(false));
+    }
+
+    @Test void physicalHighlightFollowsEachSidesProjectionEvenIfAnotherColumnHasTheLogicalName() throws Exception {
+        source("destination","(SELECT code AS business_code,seq,active AS amount FROM records d) result");
+        save();
+        query("4",14,true).andExpect(status().isOk())
+            .andExpect(jsonPath("$.sides[0].columns[2].name").value("AMOUNT"))
+            .andExpect(jsonPath("$.sides[0].columns[2].different").value(true))
+            .andExpect(jsonPath("$.sides[1].columns[2].name").value("AMOUNT"))
+            .andExpect(jsonPath("$.sides[1].columns[2].different").value(false))
+            .andExpect(jsonPath("$.sides[1].columns[4].name").value("ACTIVE"))
+            .andExpect(jsonPath("$.sides[1].columns[4].different").value(true));
+    }
+
+    @Test void nestedAmbiguousOrTransformedKeyCannotBeUsedForPhysicalLookup() throws Exception {
+        for (String inner : new String[]{
+            "SELECT LOWER(k.code) AS account,k.seq,k.amount FROM records k",
+            "SELECT k.code AS account,k.seq,k.amount FROM records k JOIN records b ON k.code=b.code",
+            "SELECT k.code AS account,k.hidden_note AS account,k.seq,k.amount FROM records k",
+            "SELECT k.*,k.code AS account FROM records k"}) {
+            source("origin","(SELECT q.account AS business_code,q.seq,q.amount FROM ("+inner+") q) orig");
+            save();
+            query("3",13,true).andExpect(status().isOk())
+                .andExpect(jsonPath("$.sides[0].errorCode").value("LOOKUP_MAPPING_REQUIRED"));
+        }
     }
 
     @Test void joinsNeedAnExplicitPhysicalMappingAndOneSideFailurePreservesTheOther() throws Exception {

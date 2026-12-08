@@ -10,6 +10,7 @@ import org.springframework.dao.DataAccessException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.util.ConcurrentLruCache;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -37,6 +38,8 @@ public class SavedFilters {
     private static final Pattern REQUEST = Pattern.compile("[A-Za-z0-9_.:-]{1,64}");
     private final FilterStore store;
     private final DifferenceRules rules;
+    // A completed filter ID is immutable. Always revalidate its header and archive before accessing totals.
+    private final ConcurrentLruCache<String,Map<String,Long>> hitCounts=new ConcurrentLruCache<>(128,this::readHitCounts);
 
     SavedFilters(FilterStore store,DifferenceRules rules) { this.store=store; this.rules=rules; }
 
@@ -313,12 +316,17 @@ public class SavedFilters {
             frozen=store.json.readValue(p.rules(),new TypeReference<>(){});
             counts=store.json.readValue(p.counts(),new TypeReference<>(){});
         } catch (JsonProcessingException e) { throw FilterStore.corrupt("ARCHIVE_ROW_INVALID"); }
-        var hits=new HashMap<String,Long>();
-        store.jdbc.query("SELECT RULE_ID,COUNT(*) FROM TSS_BCOMP_FILTER_HIT_NEW WHERE FILTER_ID=? GROUP BY RULE_ID",
-            rs->{ hits.put(rs.getString(1),rs.getLong(2)); },id);
+        Map<String,Long> hits=p.hits()==0 || frozen.isEmpty() ? Map.of() : hitCounts.get(id);
         var ruleHits=frozen.stream().map(r->new FilterSummary.RuleHit(r.ruleId(),r.name(),hits.getOrDefault(r.ruleId(),0L))).toList();
         return new FilterSummary(p.filterId(),p.runId(),"COMPLETE",p.created(),p.completed(),p.originalOrigin(),p.originalDestination(),p.originalDifferent(),
             p.remainingOrigin(),p.remainingDestination(),p.remainingDifferent(),p.originalDuplicate(),p.remainingDuplicate(),p.hits(),p.excluded(),counts,frozen,ruleHits);
+    }
+
+    private Map<String,Long> readHitCounts(String id) {
+        var hits=new HashMap<String,Long>();
+        store.jdbc.query("SELECT RULE_ID,COUNT(*) FROM TSS_BCOMP_FILTER_HIT_NEW WHERE FILTER_ID=? GROUP BY RULE_ID",
+            rs->{ hits.put(rs.getString(1),rs.getLong(2)); },id);
+        return Map.copyOf(hits);
     }
     private static Persisted persisted(ResultSet rs) throws SQLException {
         return new Persisted(rs.getString(1),rs.getString(2),rs.getString(3),rs.getString(4),rs.getString(5),rs.getString(6),

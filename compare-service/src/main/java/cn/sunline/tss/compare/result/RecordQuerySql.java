@@ -4,17 +4,24 @@ import cn.sunline.tss.compare.result.RecordQuerySnapshot.Field;
 import cn.sunline.tss.compare.result.RecordQuerySnapshot.Side;
 import net.sf.jsqlparser.JSQLParserException;
 import net.sf.jsqlparser.expression.Alias;
+import net.sf.jsqlparser.expression.CastExpression;
+import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.parser.CCJSqlParserUtil;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllColumns;
 import net.sf.jsqlparser.statement.select.AllTableColumns;
+import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
+import net.sf.jsqlparser.statement.select.SelectItem;
 import net.sf.jsqlparser.statement.select.PlainSelect;
 import net.sf.jsqlparser.statement.select.TableFunction;
 import net.sf.jsqlparser.util.TablesNamesFinder;
 
 import java.util.ArrayList;
+import java.util.function.UnaryOperator;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
@@ -147,49 +154,134 @@ final class RecordQuerySql {
         static Identifier label(String label) { return new Identifier(label,true); }
     }
 
-    record Lookup(List<Identifier> table, List<Identifier> keys) {}
+    record Lookup(List<Identifier> table, List<Identifier> keys, Set<String> differentColumns) {}
 
-    static Lookup lookup(PlainSelect root, Side side, boolean origin, List<Field> keys) throws QueryFailure {
+    // Compare identifiers using the business driver's casing, including quoted Axon result_q labels.
+    record Names(UnaryOperator<String> foldUnquoted, boolean mysql, String catalog, String schema) {
+        String stored(Identifier id) { return id.quoted()?id.text():foldUnquoted.apply(id.text()); }
+        String column(Identifier id) {
+            String name=stored(id);
+            return mysql?name.toLowerCase(Locale.ROOT):name;
+        }
+        private List<String> qualifiedTable(List<Identifier> table) {
+            var parts=new ArrayList<>(table.stream().map(this::stored).toList());
+            if (parts.size()==1) parts.add(0,mysql?catalog:schema);
+            if (!mysql && parts.size()==2) parts.add(0,catalog);
+            return parts;
+        }
+    }
+
+    static Lookup lookup(PlainSelect root, Side side, boolean origin, List<Field> keys,
+                         List<Field> differences, Names names) throws QueryFailure {
+        var source=SingleTableSource.from(root,side.columns().size(),names);
+        var table=new ArrayList<Identifier>();
+        var columns=new ArrayList<Identifier>();
         if (side.explicitLookup()) {
-            var names = new HashSet<String>();
-            keys.forEach(key -> names.add(key.name()));
-            if (side.lookup()==null || !side.lookup().validFor(names)) throw QueryFailure.mappingRequired();
-            var table=new ArrayList<Identifier>();
+            var keyNames=new HashSet<String>();
+            keys.forEach(key -> keyNames.add(key.name()));
+            if (side.lookup()==null || !side.lookup().validFor(keyNames)) throw QueryFailure.mappingRequired();
             for (String part : side.lookup().table().split("\\."))
                 table.add(Identifier.parse(part));
-            var columns=new ArrayList<Identifier>();
             for (Field key : keys)
                 columns.add(Identifier.parse(side.lookup().keys().get(key.name())));
-            return new Lookup(List.copyOf(table),List.copyOf(columns));
-        }
-        if (ambiguous(root)) throw QueryFailure.mappingRequired();
-        if (root.getFromItem() instanceof Table table)
-            return new Lookup(tableName(table),keys.stream().map(key -> Identifier.label(side.column(key,origin).label())).toList());
-        if (!(root.getFromItem() instanceof ParenthesedSelect sub) || !(sub.getSelect() instanceof PlainSelect select)
-            || ambiguous(select) || !empty(sub.getWithItemsList()) || sub.getPivot()!=null || sub.getUnPivot()!=null
-            || !(select.getFromItem() instanceof Table table))
-            throw QueryFailure.mappingRequired();
-        var items=select.getSelectItems();
-        if (items==null || items.isEmpty()) throw QueryFailure.mappingRequired();
-        var columns=new ArrayList<Identifier>();
-        if (items.size()==1 && items.get(0).getExpression() instanceof AllColumns all) {
-            if (!empty(all.getExceptColumns()) || !empty(all.getReplaceExpressions())
-                || (all instanceof AllTableColumns qualified && !refersTo(qualified.getTable(),table)))
-                throw QueryFailure.mappingRequired();
-            for (var key : keys) columns.add(Identifier.label(side.column(key,origin).label()));
         } else {
-            if (items.size()!=side.columns().size()) throw QueryFailure.mappingRequired();
-            for (var item : items) {
-                if (item.getExpression() instanceof AllColumns) throw QueryFailure.mappingRequired();
-            }
-            for (var key : keys) {
-                var expression=items.get((origin?key.originPosition():key.destinationPosition())-1).getExpression();
-                if (!(expression instanceof Column column) || !refersTo(column.getTable(),table))
-                    throw QueryFailure.mappingRequired();
-                columns.add(Identifier.parse(column.getColumnName()));
+            if (source==null) throw QueryFailure.mappingRequired();
+            table.addAll(source.table());
+            for (Field key : keys) {
+                var column=source.trace(side,origin,key,names,false);
+                if (column==null) throw QueryFailure.mappingRequired();
+                columns.add(column);
             }
         }
-        return new Lookup(tableName(table),List.copyOf(columns));
+        var highlights=new HashSet<String>();
+        for (int i=0;i<keys.size();i++) {
+            if (differences.contains(keys.get(i))) highlights.add(names.column(columns.get(i)));
+        }
+        if (source!=null && names.qualifiedTable(source.table()).equals(names.qualifiedTable(table))) {
+            for (Field diff : differences) {
+                if (diff.key()) continue;
+                try {
+                    var column=source.trace(side,origin,diff,names,true);
+                    if (column!=null) highlights.add(names.column(column));
+                } catch (QueryFailure unsupportedProjection) {
+                    // An untraceable display field never invalidates an established physical key.
+                }
+            }
+        }
+        return new Lookup(List.copyOf(table),List.copyOf(columns),Set.copyOf(highlights));
+    }
+
+    /** A chain of projections from the frozen SELECT * to one physical table. */
+    private record SingleTableSource(List<Identifier> table,List<PlainSelect> layers,int width) {
+        static SingleTableSource from(PlainSelect root,int width,Names names) {
+            var layers=new ArrayList<PlainSelect>();
+            PlainSelect select=root;
+            try {
+                while (!ambiguous(select)) {
+                    var from=select.getFromItem();
+                    if (from==null || aliasColumns(from.getAlias()) || from.getPivot()!=null || from.getUnPivot()!=null)
+                        return null;
+                    var items=select.getSelectItems();
+                    if (items==null || items.isEmpty()) return null;
+                    for (var item : items) {
+                        if (item.getExpression() instanceof AllColumns all && (items.size()!=1
+                            || !empty(all.getExceptColumns()) || !empty(all.getReplaceExpressions())
+                            || (all instanceof AllTableColumns q && !refersTo(q.getTable(),from,names)))) return null;
+                    }
+                    layers.add(select);
+                    if (from instanceof Table physical) return new SingleTableSource(tableName(physical),layers,width);
+                    if (!(from instanceof ParenthesedSelect sub) || !empty(sub.getWithItemsList())
+                        || !(sub.getSelect() instanceof PlainSelect nested)) return null;
+                    select=nested;
+                }
+            } catch (QueryFailure unsupportedTable) {
+                // Explicit frozen mappings may still identify a safe physical table.
+            }
+            return null;
+        }
+
+        Identifier trace(Side side,boolean origin,Field field,Names names,boolean allowTransform) throws QueryFailure {
+            int position=(origin?field.originPosition():field.destinationPosition())-1;
+            Identifier label=Identifier.label(side.column(field,origin).label());
+            for (var layer : layers) {
+                var items=layer.getSelectItems();
+                if (items.size()==1 && items.get(0).getExpression() instanceof AllColumns) continue;
+                if (position>=0 && items.size()!=width) return null;
+                var item=position>=0?items.get(position):namedItem(items,label,names);
+                if (item==null) return null;
+                var expression=item.getExpression();
+                if (allowTransform) expression=highlightInput(expression);
+                if (!(expression instanceof Column column) || !refersTo(column.getTable(),layer.getFromItem(),names)) return null;
+                label=Identifier.parse(column.getColumnName());
+                position=-1; // Inner projections may be reordered or omit columns.
+            }
+            return label;
+        }
+
+        private static SelectItem<?> namedItem(List<SelectItem<?>> items,Identifier label,Names names) throws QueryFailure {
+            String expected=names.column(label);
+            SelectItem<?> match=null;
+            for (var item : items) {
+                String output=item.getAlias()!=null?item.getAlias().getName():
+                    item.getExpression() instanceof Column column?column.getColumnName():null;
+                if (output!=null && names.column(Identifier.parse(output)).equals(expected)) {
+                    if (match!=null) return null;
+                    match=item;
+                }
+            }
+            return match;
+        }
+
+        // Normalised amounts still describe one physical field. Never unwrap a transform for a key predicate.
+        private static Expression highlightInput(Expression expression) {
+            if (expression instanceof CastExpression cast) return highlightInput(cast.getLeftExpression());
+            if (expression instanceof Function f && "ROUND".equalsIgnoreCase(f.getName()) && f.getParameters()!=null) {
+                var args=f.getParameters();
+                if (args.size()==1 || args.size()==2 && args.get(1) instanceof LongValue)
+                    return highlightInput(args.get(0));
+            }
+            return expression;
+        }
     }
 
     private static boolean ambiguous(PlainSelect select) {
@@ -210,17 +302,22 @@ final class RecordQuerySql {
         return alias!=null && !empty(alias.getAliasColumns());
     }
 
-    private static boolean refersTo(Table qualifier, Table table) {
+    private static boolean refersTo(Table qualifier,FromItem from,Names names) throws QueryFailure {
         if (qualifier==null || qualifier.getName()==null) return true;
-        String name=qualifier.getFullyQualifiedName();
-        if (table.getAlias()!=null) return sameIdentifier(name,table.getAlias().getName());
-        return sameIdentifier(name,table.getName()) || sameIdentifier(name,table.getFullyQualifiedName());
+        var actual=qualifier.getNameParts();
+        var alias=from.getAlias();
+        if (alias!=null) return actual.size()==1 && sameIdentifier(actual.get(0),alias.getName(),names);
+        if (!(from instanceof Table table)) return false;
+        var expected=table.getNameParts();
+        if (actual.size()!=1 && expected.size()!=actual.size()) return false;
+        for (int i=0;i<actual.size();i++) {
+            if (!sameIdentifier(actual.get(i),expected.get(i),names)) return false;
+        }
+        return true;
     }
 
-    private static boolean sameIdentifier(String left,String right) {
-        if (left.startsWith("\"") || left.startsWith("`") || right.startsWith("\"") || right.startsWith("`"))
-            return left.equals(right);
-        return left.equalsIgnoreCase(right);
+    private static boolean sameIdentifier(String left,String right,Names names) throws QueryFailure {
+        return names.stored(Identifier.parse(left)).equals(names.stored(Identifier.parse(right)));
     }
 
     private static boolean empty(List<?> values) { return values==null || values.isEmpty(); }

@@ -63,6 +63,17 @@ class FullArchiveFlowTest {
             checkArchiveWorkbook(mvc,"filterId",current.at("/summary/filterId").asText(),"所选规则剩余差异");
             String selected=current.at("/summary/filterId").asText();
             verifyDaily(mvc,jdbc,selected,current.path("revision").asText());
+            mvc.perform(get("/api/results/1/19991231/differences").param("version","flow").param("type","4")
+                .param("filterId",zero).param("page","1").param("size","1").param("afterDiffNo","1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2)).andExpect(jsonPath("$.items[0].sampleNo").value(2));
+            String remainingPattern=json.readTree(mvc.perform(get("/api/full-archives/flow/field-patterns").param("filterId",selected))
+                .andReturn().getResponse().getContentAsByteArray()).get(0).path("patternId").asText();
+            mvc.perform(get("/api/full-archives/flow/differences").param("type","4").param("filterId",selected)
+                .param("patternId",remainingPattern).param("page","1").param("size","1").param("afterDiffNo","1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items.length()").value(0));
+            mvc.perform(get("/api/full-archives/flow/differences").param("type","4").param("filterId",selected)
+                .param("view","excluded").param("page","1").param("size","1").param("afterDiffNo","1"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1)).andExpect(jsonPath("$.items[0].sampleNo").value(2));
             var summary=json.readTree(mvc.perform(post("/api/full-archives/flow/filters").contentType("application/json").content(json.writeValueAsBytes(Map.of("requestId","flow-request","ruleIds",List.of(rule))))).andExpect(status().isCreated()).andExpect(jsonPath("$.remainingDifferentCount").value(1)).andExpect(jsonPath("$.excludedRowCount").value(1)).andReturn().getResponse().getContentAsByteArray());
             String filter=summary.path("filterId").asText();
             mvc.perform(get("/api/full-archives/flow/filters")).andExpect(status().isOk())

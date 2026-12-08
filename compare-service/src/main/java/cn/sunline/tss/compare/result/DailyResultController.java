@@ -46,11 +46,12 @@ public class DailyResultController {
     }
     @GetMapping("/{index}/{date}/differences")
     DailyResultRepository.Samples samples(@PathVariable long index,@PathVariable String date,@RequestParam String type,@RequestParam String version,@RequestParam(required=false) String patternId,@RequestParam(required=false) String filterId,
-                                        @RequestParam(defaultValue="0") long page,@RequestParam(defaultValue="20") int size) {
+                                        @RequestParam(defaultValue="0") long page,@RequestParam(defaultValue="20") int size,@RequestParam(required=false) Long afterDiffNo) {
         validate(date,page,size);
+        if(afterDiffNo!=null && afterDiffNo<0)throw ApiException.badRequest("INVALID_PAGE","样本分页游标不能为负数");
         if(!java.util.Set.of("2","3","4","5").contains(type)) throw ApiException.badRequest("INVALID_DIFFERENCE_TYPE","请选择有效差异类型");
         if(patternId!=null&&(!"4".equals(type)||!patternId.matches("[a-f0-9]{64}"))) throw ApiException.badRequest("INVALID_PATTERN","字段组合编号不合法");
-        return repository.samples(index,date,type,version,patternId,page,size,filterId);
+        return repository.samples(index,date,type,version,patternId,page,size,filterId,afterDiffNo);
     }
     @GetMapping("/{index}/{date}/duplicate-keys")
     DuplicateKeys.Groups duplicateGroups(@PathVariable long index,@PathVariable String date,@RequestParam String version,

@@ -177,3 +177,39 @@ it.each([
     client.clear()
   }
 })
+
+it('paginates the archive with the last difference number and starts a new cursor for excluded rows', async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const requests: string[] = []
+  const projection = { ...current, summary: { ...summary,
+    rules: [{ ruleId: 'r1', name: '金额', action: 'ROW', conditionSql: 'difference_type = 4', fields: [] }],
+    originalDifferentCount: 450, remainingDifferentCount: 225 } }
+  server.use(
+    http.get(archivePath, () => HttpResponse.json({ ...result, current: projection })),
+    http.get(`${archivePath}/filters`, () => HttpResponse.json({ items: [], page: 0, size: 20, total: 0 })),
+    http.get(`${archivePath}/storage`, () => HttpResponse.json({ full: true, tableName: 'TSS_BCOMP_FD_34', ready: true })),
+    http.get(`${archivePath}/query-context`, () => HttpResponse.json({ available: true, keys: [{ name: 'id' }] })),
+    http.get(`${archivePath}/field-patterns`, () => HttpResponse.json([])),
+    http.get(`${archivePath}/differences`, ({ request }) => {
+      const params = new URL(request.url).searchParams
+      const page = Number(params.get('page')), view = params.get('view')
+      requests.push(`${view}/${page}/${params.get('afterDiffNo')}`)
+      const ids = view === 'remaining' ? [340, 1170, 1300] : [900, 3200, 3600]
+      return HttpResponse.json({ ...samples, page, total: 225,
+        items: [{ ...samples.items[0], sampleNo: ids[page], detail: { ...samples.items[0].detail,
+          fields: [{ name: 'amount', originValue: `${view}-${page}`, destinationValue: '100' }] } }] })
+    })
+  )
+  render(<QueryClientProvider client={client}><MemoryRouter initialEntries={['/full-archives/' + runId]}>
+    <Routes><Route path="/full-archives/:runId" element={<FullArchiveDetailPage />} /></Routes>
+  </MemoryRouter></QueryClientProvider>)
+  const user = userEvent.setup()
+  await screen.findByText('remaining-0')
+  await user.click(screen.getByRole('button', { name: '下一页' }))
+  await screen.findByText('remaining-1')
+  await user.click(screen.getByRole('button', { name: '已排除' }))
+  await screen.findByText('excluded-0')
+  await user.click(screen.getByRole('button', { name: '下一页' }))
+  await screen.findByText('excluded-1')
+  expect(requests).toEqual(['remaining/0/null', 'remaining/1/340', 'excluded/0/null', 'excluded/1/900'])
+})

@@ -79,7 +79,7 @@ final class BoundedQueryTransport {
     private static Field describe(Family family,ResultSetMetaData metadata,int position) throws SQLException,QueryFailure {
         int type=metadata.getColumnType(position);
         String typeName=metadata.getColumnTypeName(position);
-        var column=new Column(metadata.getColumnLabel(position),typeName);
+        var column=new Column(metadata.getColumnLabel(position),typeName,false);
         int precision=metadata.getPrecision(position);
         if (column.name()==null || typeName==null) throw unsupportedType();
         String nativeType=typeName.toUpperCase(Locale.ROOT);

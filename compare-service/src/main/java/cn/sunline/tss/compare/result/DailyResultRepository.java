@@ -27,6 +27,7 @@ public class DailyResultRepository {
     private final JdbcTemplate maintenance;
     private final TransactionTemplate transaction;
     private final TransactionTemplate exportTransaction;
+    private final TransactionTemplate sampleTransaction;
     private final TransactionTemplate recordQueryTransaction;
     private final ObjectMapper json;
     private final MetadataSqlDialect dialect;
@@ -58,15 +59,17 @@ public class DailyResultRepository {
     private DailyResultRepository(DataSource source,ObjectMapper json,MetadataSqlDialect dialect,FullArchiveRepository archives,Clock clock) {
         jdbc=new JdbcTemplate(source);jdbc.setQueryTimeout(30);
         maintenance=new JdbcTemplate(source);
-        transaction=new TransactionTemplate(new DataSourceTransactionManager(source));this.json=json;this.dialect=dialect;
+        var manager=new DataSourceTransactionManager(source);
+        transaction=new TransactionTemplate(manager);this.json=json;this.dialect=dialect;
         this.archives=archives;
         this.clock=Objects.requireNonNull(clock);
-        exportTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
+        exportTransaction=new TransactionTemplate(manager);
         exportTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
         exportTransaction.setTimeout(30);
-        recordQueryTransaction=new TransactionTemplate(new DataSourceTransactionManager(source));
-        recordQueryTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
-        recordQueryTransaction.setReadOnly(true);
+        sampleTransaction=new TransactionTemplate(manager);
+        sampleTransaction.setIsolationLevel(TransactionDefinition.ISOLATION_REPEATABLE_READ);
+        sampleTransaction.setReadOnly(true);
+        recordQueryTransaction=new TransactionTemplate(manager,sampleTransaction);
         recordQueryTransaction.setTimeout(3);
     }
     public record ConnectionGroup(Long originDatabaseId,String originDatabaseName,Long destinationDatabaseId,String destinationDatabaseName,long objectCount) {}
@@ -278,11 +281,14 @@ public class DailyResultRepository {
         return samples(index,date,type,version,patternId,page,size,null);
     }
     public Samples samples(long index,String date,String type,String version,String patternId,long page,int size,String requested) {
+        return samples(index,date,type,version,patternId,page,size,requested,null);
+    }
+    public Samples samples(long index,String date,String type,String version,String patternId,long page,int size,String requested,Long afterDiffNo) {
         String filter=dailyFilter(index,date,version,requested);
-        return transaction.execute(status->{
-            var summary=find(index,date,true);
+        return sampleTransaction.execute(status->{
+            var summary=find(index,date,false);
             requireVersion(summary,version);
-            if(summary.archivePublished() || archives.exists(version))return archives.samples(version,type,filter,"remaining",patternId,page,size);
+            if(summary.archivePublished() || archives.exists(version))return archives.samples(version,type,filter,"remaining",patternId,page,size,afterDiffNo);
             summary=effectiveSummary(summary);
             if("1".equals(summary.detailsExpired()))return new Samples(summary,List.of(),page,size,0);
             if(patternId!=null && !"4".equals(type)) throw ApiException.badRequest("INVALID_PATTERN","只有字段差异支持组合筛选");

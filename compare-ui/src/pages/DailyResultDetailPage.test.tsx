@@ -76,8 +76,9 @@ test('paginates samples within the chosen group and resets on another group', as
   const requests: string[] = []
   server.use(http.get('/api/results/1/20260920/differences', ({ request }) => {
     const params = new URL(request.url).searchParams
+    expect(params.has('afterDiffNo')).toBe(false)
     requests.push(`${params.get('patternId')}:${params.get('page')}`)
-    return HttpResponse.json({ summary: daily, items: [{ businessKey: 'key', detail: { fields: [], truncated: false } }], page: Number(params.get('page')), size: 100, total: params.get('patternId') === 'balance' ? 125 : 2 })
+    return HttpResponse.json({ summary: daily, items: [{ businessKey: 'key', sampleNo: 72, detail: { fields: [], truncated: false } }], page: Number(params.get('page')), size: 100, total: params.get('patternId') === 'balance' ? 125 : 2 })
   }))
   const user = userEvent.setup()
   renderPage(<DailyResultDetailPage />, '/results/1/20260920')
@@ -268,8 +269,8 @@ test('browses all full-mode field differences including overflow and keeps group
       const params = new URL(request.url).searchParams
       expect(params.get('size')).toBe('100')
       const page = Number(params.get('page')), pattern = params.get('patternId'), type = params.get('type')
-      requests.push(`${type}:${pattern}:${page}`)
-      return HttpResponse.json({ summary: full, items: [{ businessKey: `${type}-${pattern ?? 'all'}-${page}`, detail: { fields: [{ name: pattern ? 'balance' : 'overflow_field', label: pattern ? '余额' : '折叠组合字段', originValue: '100', destinationValue: '200' }], truncated: false } }], page, size: 100, total: type === '4' ? pattern ? 20001 : 20101 : 1 })
+      requests.push(`${type}:${pattern}:${page}:${params.get('afterDiffNo')}`)
+      return HttpResponse.json({ summary: full, items: [{ businessKey: `${type}-${pattern ?? 'all'}-${page}`, sampleNo: [311, 987, 1201][page], detail: { fields: [{ name: pattern ? 'balance' : 'overflow_field', label: pattern ? '余额' : '折叠组合字段', originValue: '100', destinationValue: '200' }], truncated: false } }], page, size: 100, total: type === '4' ? pattern ? 20001 : 20101 : 1 })
     })
   )
   const user = userEvent.setup()
@@ -287,16 +288,21 @@ test('browses all full-mode field differences including overflow and keeps group
   await user.click(screen.getByRole('button', { name: '下一页' }))
   expect(await screen.findByText(/第 2 \/ 202 页/)).toBeVisible()
   expect(await screen.findByText('4-all-1')).toBeVisible()
-  expect(requests).toContain('4:null:0')
-  expect(requests).toContain('4:null:1')
+  expect(requests).toContain('4:null:0:null')
+  expect(requests).toContain('4:null:1:311')
+  await user.click(screen.getByRole('button', { name: '下一页' }))
+  expect(await screen.findByText('4-all-2')).toBeVisible()
+  expect(requests).toContain('4:null:2:987')
+  await user.click(screen.getByRole('button', { name: '上一页' }))
+  expect(await screen.findByText('4-all-1')).toBeVisible()
   await user.click(screen.getByRole('button', { name: /\[balance\]/ }))
   expect(await screen.findByRole('columnheader', { name: /余额/ })).toBeVisible()
   expect(await screen.findByText(/第 1 \/ 201 页/)).toBeVisible()
-  expect(requests).toContain('4:balance:0')
+  expect(requests.filter(request => request.startsWith('4:balance:'))).toEqual(['4:balance:0:null'])
   await user.click(screen.getByRole('button', { name: /全部字段差异/ }))
   expect(await screen.findByRole('columnheader', { name: /折叠组合字段/ })).toBeVisible()
   expect(await screen.findByText(/第 1 \/ 202 页/)).toBeVisible()
-  expect(requests).not.toContain('4:__OTHER__:0')
+  expect(requests.some(request => request.includes('__OTHER__'))).toBe(false)
 })
 
 test('keeps full-mode rows visible when only the overflow pattern remains', async () => {

@@ -24,12 +24,13 @@ const record = (sampleNo: number, id: string) => ({
     truncated: false
   }
 })
-const recordSide = (side: 'origin' | 'destination', allFields: boolean) => ({
+const recordSide = (side: 'origin' | 'destination', allFields: boolean, type = '4') => ({
   side, databaseId: side === 'origin' ? 1 : 2, databaseName: side === 'origin' ? 'SIT' : 'UAT',
   sql: allFields ? physicalQuery : originQuery,
   parameters: [{ type: 'VARCHAR', value: ' C002 ' }],
   columns: [
-    { name: 'ID', type: 'VARCHAR' }, { name: 'BRANCH', type: 'VARCHAR' }, { name: 'BALANCE', type: 'DECIMAL' },
+    { name: 'ID', type: 'VARCHAR' }, { name: 'BRANCH', type: 'VARCHAR' },
+    { name: allFields ? 'ACCT_BAL' : 'BALANCE', type: 'DECIMAL', different: type === '4' },
     ...(allFields ? [{ name: 'INTERNAL_NOTE', type: 'VARCHAR' }] : [])
   ],
   rows: [[side === 'origin' ? 'C002' : 'C003', null, side === 'origin' ? '100' : '200', ...(allFields ? ['原 SQL 未投影的物理列'] : [])]],
@@ -72,7 +73,7 @@ async function mockResult(page: Page, options: { legacy?: boolean; expired?: boo
         return route.fulfill({ status: 409, json: { code: 'RESULT_REPLACED', message: '当天结果已更新，请刷新后查看' } })
       }
       await new Promise(resolve => setTimeout(resolve, 180))
-      const origin = recordSide('origin', body.allFields), destination = recordSide('destination', body.allFields)
+      const origin = recordSide('origin', body.allFields, body.type), destination = recordSide('destination', body.allFields, body.type)
       const failed = { ...destination, columns: [], rows: [], errorCode: 'QUERY_TIMEOUT', errorMessage: '目标数据库查询超时' }
       await route.fulfill({ json: {
         queriedAt: '2026-11-30T04:00:00Z', allFields: body.allFields,
@@ -106,11 +107,13 @@ test('pairs frozen key names with their values and sends the selected sample num
   await expect(dialog.getByRole('region', { name: /SIT/ })).toHaveCount(1)
   await expect(dialog.getByRole('region', { name: /UAT/ })).toHaveCount(0)
   await expect(dialog.getByRole('rowheader', { name: /ID.*VARCHAR/ })).toBeVisible()
+  await expect(dialog.getByText('核对差异', { exact: true })).toHaveCount(0)
   await expect(dialog.getByRole('cell', { name: 'NULL' })).toBeVisible()
   await expect(dialog.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toHaveCount(0)
   await allFields.check()
   await expect(dialog.getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
   await expect(dialog.getByRole('cell', { name: '原 SQL 未投影的物理列' })).toBeVisible()
+  await expect(dialog.getByText(/未定位到对应的物理差异列/)).toHaveCount(0)
   await dialog.getByRole('button', { name: '展开查询 SQL' }).click()
   await expect(dialog.getByText(physicalQuery, { exact: true })).toBeVisible()
   await expect(dialog.getByText('VARCHAR', { exact: true }).first()).toBeVisible()
@@ -144,6 +147,11 @@ test('queries only the target for target-only differences and preserves the othe
   await dialog.getByRole('checkbox', { name: '主表全部物理字段' }).check()
   await expect(dialog.getByRole('region', { name: /SIT/ }).getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
   await expect(dialog.getByRole('region', { name: /UAT/ }).getByRole('rowheader', { name: /INTERNAL_NOTE/ })).toBeVisible()
+  for (const name of [/SIT/, /UAT/]) {
+    const side = dialog.getByRole('region', { name })
+    await expect(side.getByRole('rowheader', { name: /ACCT_BAL.*核对差异/ })).toBeVisible()
+    await expect(side.getByRole('cell', { name: '原 SQL 未投影的物理列' })).not.toHaveAttribute('data-different', 'true')
+  }
   await page.screenshot({ path: testInfo.outputPath('record-query-dual-side.png'), animations: 'disabled' })
   expect(bodies).toEqual([
     { version: 'v1', type: '2', sampleNo: 19, allFields: false },
@@ -160,7 +168,7 @@ test('sizes the dialog to the viewport and chooses the layout independently for 
     const origin = recordSide('origin', false), destination = recordSide('destination', false)
     return route.fulfill({ json: { queriedAt: '2026-11-30T04:00:00Z', allFields,
       sides: allFields
-        ? [{ ...origin, rows: [] }, { ...destination, hasMore: true }]
+        ? [{ ...origin, rows: [] }, { ...destination, hasMore: true, columns: destination.columns.map(column => ({ ...column, different: false })) }]
         : [origin, { ...destination, rows: [...destination.rows, ['C004', '', '150.50']] }]
     } })
   })
@@ -173,6 +181,16 @@ test('sizes the dialog to the viewport and chooses the layout independently for 
   await expect(origin.getByRole('columnheader')).toHaveCount(2)
   await expect(destination.getByRole('columnheader', { name: '行号' })).toBeVisible()
   await expect(destination.getByRole('row', { name: /2.*C004.*空字符串.*150.50/ })).toBeVisible()
+  await expect(origin.getByRole('rowheader', { name: /BALANCE.*核对差异/ })).toBeVisible()
+  await expect(origin.getByRole('cell', { name: '100' })).toHaveAttribute('data-different', 'true')
+  await expect(destination.getByRole('columnheader', { name: /BALANCE.*核对差异/ })).toBeVisible()
+  for (const value of ['200', '150.50']) {
+    await expect(destination.getByRole('cell', { name: value })).toHaveAttribute('data-different', 'true')
+  }
+  const background = (value: string) => destination.getByRole('cell', { name: value })
+    .evaluate(cell => getComputedStyle(cell).backgroundColor)
+  expect(await background('150.50')).toBe(await background('200'))
+  expect(await background('150.50')).not.toBe(await background('C004'))
   const desktop = await dialog.boundingBox()
   expect(desktop!.width).toBeGreaterThan(1600 * 0.9)
   expect(desktop!.height).toBeGreaterThan(900 * 0.9)
@@ -189,6 +207,8 @@ test('sizes the dialog to the viewport and chooses the layout independently for 
   await page.screenshot({ path: testInfo.outputPath('record-query-mixed-mobile.png'), animations: 'disabled' })
   await dialog.getByRole('checkbox', { name: '主表全部物理字段' }).check()
   await expect(origin.getByText('数据库当前没有匹配记录。')).toBeVisible()
+  await expect(origin.getByText(/未定位到对应的物理差异列/)).toHaveCount(0)
+  await expect(destination.getByText('此侧未定位到对应的物理差异列，可取消勾选查看核对字段。')).toBeVisible()
   await expect(destination.getByText(/还有更多记录/)).toBeVisible()
   await expect(destination.getByRole('columnheader', { name: '行号' })).toBeVisible()
   await expect(destination.getByRole('rowheader', { name: '1' })).toBeVisible()
