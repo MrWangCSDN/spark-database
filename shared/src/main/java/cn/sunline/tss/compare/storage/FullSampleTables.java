@@ -92,6 +92,10 @@ public final class FullSampleTables {
         if(!new ArrayList<>(primary.values()).equals(List.of("RUN_ID","DIFF_NO")))throw new StructureMismatch("PRIMARY_KEY");
         Identity header;
         try(var statement=connection.prepareStatement("SELECT RUN_ID FROM "+ARCHIVE+" WHERE 1=0");var rows=statement.executeQuery()) {
+            if (usesPostgresCatalog(metadata)) {
+                requirePostgresArchiveForeignKey(connection, name, ARCHIVE);
+                return true;
+            }
             var columns=rows.getMetaData();
             header=identity(metadata,columns,ARCHIVE);
         }
@@ -112,6 +116,39 @@ public final class FullSampleTables {
         }
         for(String constraint:matching)if(sizes.get(constraint)==1)return true;
         throw new StructureMismatch("ARCHIVE_FOREIGN_KEY");
+    }
+
+    private static boolean usesPostgresCatalog(DatabaseMetaData metadata) throws SQLException {
+        String url = Objects.toString(metadata.getURL(), "").toLowerCase(Locale.ROOT);
+        return url.startsWith("jdbc:postgresql:") || url.startsWith("jdbc:opengauss:")
+            || url.startsWith("jdbc:gaussdb:");
+    }
+
+    private static void requirePostgresArchiveForeignKey(Connection connection, String childTable,
+                                                        String archiveTable) throws SQLException {
+        // regclass resolves both names on this connection's search_path, just like the application SQL.
+        // JDBC imported-key names alone cannot distinguish like-named constraints in different schemas.
+        String query = """
+                SELECT 1
+                FROM pg_catalog.pg_constraint fk
+                JOIN pg_catalog.pg_attribute child_col
+                  ON child_col.attrelid = fk.conrelid AND child_col.attnum = ANY(fk.conkey)
+                JOIN pg_catalog.pg_attribute parent_col
+                  ON parent_col.attrelid = fk.confrelid AND parent_col.attnum = ANY(fk.confkey)
+                WHERE fk.conrelid = CAST(? AS pg_catalog.regclass)
+                  AND fk.confrelid = CAST(? AS pg_catalog.regclass)
+                  AND fk.contype = 'f' AND fk.confdeltype = 'c'
+                  AND pg_catalog.array_length(fk.conkey, 1) = 1 AND pg_catalog.array_length(fk.confkey, 1) = 1
+                  AND child_col.attname = 'run_id' AND parent_col.attname = 'run_id'
+                  AND NOT child_col.attisdropped AND NOT parent_col.attisdropped
+                """;
+        try (var statement = connection.prepareStatement(query)) {
+            statement.setString(1, childTable);
+            statement.setString(2, archiveTable);
+            try (var rows = statement.executeQuery()) {
+                if (!rows.next()) throw new StructureMismatch("ARCHIVE_FOREIGN_KEY");
+            }
+        }
     }
 
     private static boolean sameNamespace(String header,String child,String parent) {

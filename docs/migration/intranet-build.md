@@ -6,6 +6,12 @@
 
 源码包不包含 `.git`、`compare-ui` 源码、`node_modules`、`target`、本地数据库配置、密码或完整依赖缓存；仅提供下述精选离线补充。`SOURCE-COMMIT.txt` 记录打包提交，ZIP 旁的 `.sha256` 文件用于传输校验。
 
+## 全量归档外键校验修复
+
+生产任务在 `PREPARE_FULL_STORAGE` 报 `ARCHIVE_FOREIGN_KEY` 时，PostgreSQL/GaussDB 版现在通过元库连接的搜索路径解析差异专表和归档头表，按实际对象验证单列 `RUN_ID` 外键及 `ON DELETE CASCADE`。已有归档结构的环境可以直接升级程序。
+
+用现场 Spark 版本和企业依赖重新构建，按现有发布流程同步更新 BD 服务 JAR 及实际 `app_resource` 指向的 Spark 作业 JAR。升级后在核对配置页检查失败配置的全量存储状态，显示“已就绪”后重跑对应失败项。
+
 ## 内网构建前置条件
 
 | 依赖 | 要求 |
