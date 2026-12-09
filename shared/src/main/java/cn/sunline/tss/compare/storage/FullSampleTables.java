@@ -50,9 +50,17 @@ public final class FullSampleTables {
             ? "LONGTEXT" : "TEXT";
     }
 
-    /** Read-only inspection: false means absent; an incompatible existing table is an error. */
+    public enum Readiness { READY, TABLE_NOT_VISIBLE, QUERY_INDEX }
+
+    /** Read-only inspection. An incompatible existing table is an error. */
     public static boolean ready(Connection connection,long configurationId) throws SQLException {
-        return structureReady(connection,configurationId) && hasIndex(connection,tableName(configurationId),"TSS_FD_"+configurationId+"_K");
+        return readiness(connection, configurationId) == Readiness.READY;
+    }
+
+    public static Readiness readiness(Connection connection, long configurationId) throws SQLException {
+        if (!structureReady(connection, configurationId)) return Readiness.TABLE_NOT_VISIBLE;
+        return hasIndex(connection, tableName(configurationId), "TSS_FD_" + configurationId + "_K")
+            ? Readiness.READY : Readiness.QUERY_INDEX;
     }
     private static boolean structureReady(Connection connection,long configurationId) throws SQLException {
         String name=tableName(configurationId);
@@ -129,26 +137,63 @@ public final class FullSampleTables {
         // regclass resolves both names on this connection's search_path, just like the application SQL.
         // JDBC imported-key names alone cannot distinguish like-named constraints in different schemas.
         String query = """
-                SELECT 1
-                FROM pg_catalog.pg_constraint fk
-                JOIN pg_catalog.pg_attribute child_col
-                  ON child_col.attrelid = fk.conrelid AND child_col.attnum = ANY(fk.conkey)
-                JOIN pg_catalog.pg_attribute parent_col
-                  ON parent_col.attrelid = fk.confrelid AND parent_col.attnum = ANY(fk.confkey)
-                WHERE fk.conrelid = CAST(? AS pg_catalog.regclass)
-                  AND fk.confrelid = CAST(? AS pg_catalog.regclass)
-                  AND fk.contype = 'f' AND fk.confdeltype = 'c'
-                  AND pg_catalog.array_length(fk.conkey, 1) = 1 AND pg_catalog.array_length(fk.confkey, 1) = 1
-                  AND child_col.attname = 'run_id' AND parent_col.attname = 'run_id'
-                  AND NOT child_col.attisdropped AND NOT parent_col.attisdropped
+                WITH candidates AS (
+                    SELECT current_database() AS db_name, current_user AS login_name,
+                           child_ns.nspname AS child_schema, child.relname AS child_name,
+                           expected_ns.nspname AS expected_schema, expected.relname AS expected_name,
+                           actual_ns.nspname AS actual_schema, actual.relname AS actual_name,
+                           fk.confdeltype AS delete_rule, count(fk.conrelid) OVER () AS fk_count,
+                           CASE
+                               WHEN fk.conrelid IS NULL THEN 'NO_FOREIGN_KEY'
+                               WHEN fk.confrelid IS DISTINCT FROM expected.oid THEN 'WRONG_PARENT'
+                               WHEN pg_catalog.array_length(fk.conkey,1) IS DISTINCT FROM 1
+                                 OR pg_catalog.array_length(fk.confkey,1) IS DISTINCT FROM 1 THEN 'COMPOSITE'
+                               WHEN child_col.attnum IS NULL THEN 'WRONG_CHILD_COLUMN'
+                               WHEN parent_col.attnum IS NULL THEN 'WRONG_PARENT_COLUMN'
+                               WHEN fk.confdeltype IS DISTINCT FROM 'c' THEN 'DELETE_RULE'
+                               ELSE 'MATCH'
+                           END AS reason
+                    FROM pg_catalog.pg_class child
+                    JOIN pg_catalog.pg_namespace child_ns ON child_ns.oid = child.relnamespace
+                    CROSS JOIN pg_catalog.pg_class expected
+                    JOIN pg_catalog.pg_namespace expected_ns ON expected_ns.oid = expected.relnamespace
+                    LEFT JOIN pg_catalog.pg_constraint fk ON fk.conrelid = child.oid AND fk.contype = 'f'
+                    LEFT JOIN pg_catalog.pg_class actual ON actual.oid = fk.confrelid
+                    LEFT JOIN pg_catalog.pg_namespace actual_ns ON actual_ns.oid = actual.relnamespace
+                    LEFT JOIN pg_catalog.pg_attribute child_col ON child_col.attrelid = fk.conrelid
+                        AND child_col.attnum = ANY(fk.conkey) AND child_col.attname = 'run_id' AND NOT child_col.attisdropped
+                    LEFT JOIN pg_catalog.pg_attribute parent_col ON parent_col.attrelid = fk.confrelid
+                        AND parent_col.attnum = ANY(fk.confkey) AND parent_col.attname = 'run_id' AND NOT parent_col.attisdropped
+                    WHERE child.oid = CAST(? AS pg_catalog.regclass) AND expected.oid = CAST(? AS pg_catalog.regclass)
+                )
+                SELECT * FROM candidates
+                ORDER BY (reason = 'MATCH') DESC, (reason = 'WRONG_PARENT'), reason, actual_schema, actual_name, delete_rule
+                LIMIT 1
                 """;
         try (var statement = connection.prepareStatement(query)) {
             statement.setString(1, childTable);
             statement.setString(2, archiveTable);
             try (var rows = statement.executeQuery()) {
-                if (!rows.next()) throw new StructureMismatch("ARCHIVE_FOREIGN_KEY");
+                if (!rows.next()) throw new StructureMismatch("ARCHIVE_FOREIGN_KEY", "mode=PG_CATALOG reason=NO_RELATION");
+                String reason = rows.getString("reason");
+                if ("MATCH".equals(reason)) return;
+                String detail = "mode=PG_CATALOG reason=" + reason + " fkCount=" + rows.getLong("fk_count")
+                    + " db=" + diagnosticIdentifier(rows.getString("db_name")) + " user=" + diagnosticIdentifier(rows.getString("login_name"))
+                    + " child=" + diagnosticRelation(rows, "child") + " expectedParent=" + diagnosticRelation(rows, "expected")
+                    + " actualParent=" + diagnosticRelation(rows, "actual") + " deleteRule=" + diagnosticIdentifier(rows.getString("delete_rule"));
+                throw new StructureMismatch("ARCHIVE_FOREIGN_KEY", detail);
             }
         }
+    }
+
+    private static String diagnosticRelation(ResultSet rows, String role) throws SQLException {
+        String table = rows.getString(role + "_name");
+        return table == null ? "-" : diagnosticIdentifier(rows.getString(role + "_schema")) + "." + diagnosticIdentifier(table);
+    }
+
+    private static String diagnosticIdentifier(String value) {
+        if (value == null) return "-";
+        return value.matches("[A-Za-z0-9_$-]{1,64}") ? value : "<redacted>";
     }
 
     private static boolean sameNamespace(String header,String child,String parent) {
@@ -166,11 +211,18 @@ public final class FullSampleTables {
     /** A fixed validation reason; column names here come exclusively from the expected schema. */
     public static final class StructureMismatch extends SQLException {
         private final String check;
+        private final String detail;
         private StructureMismatch(String check) {
+            this(check, "");
+        }
+        private StructureMismatch(String check, String detail) {
             super("Existing full sample table has an incompatible structure","HY000");
             this.check=check;
+            this.detail=detail;
         }
         public String check() { return check; }
+        /** Bounded operational detail kept out of the exception message and persisted task history. */
+        public String detail() { return detail; }
     }
 
     private static void ensureIndex(Connection connection,String name,long id) throws SQLException {

@@ -115,6 +115,8 @@ class MetadataConnectionLifecycleTest {
         assertTrue(messages.stream().allMatch(m -> m.contains("fullSample runId=" + run + " ")));
         assertTrue(messages.get(0).contains("bcompIndex=1 "));
         assertTrue(messages.get(0).contains("table=TSS_BCOMP_FD_1"));
+        assertTrue(messages.stream().anyMatch(m -> m.contains("archiveStorageCheck component=spark")
+                && m.contains("result=READY") && m.contains("driver=H2 JDBC Driver")));
         String expectedBatchSize = batchSize == null ? "100" : batchSize;
         assertTrue(messages.stream().anyMatch(m -> m.contains("phase=STAGE_FULL state=START") && m.endsWith("batchSize=" + expectedBatchSize)));
         assertTrue(messages.stream().anyMatch(m -> m.contains("phase=STAGE_WINNER state=DONE") && m.contains("onlyOrigin=1 ")));
@@ -151,9 +153,16 @@ class MetadataConnectionLifecycleTest {
         String run = UUID.fromString(reason.split(" ")[1].substring("runId=".length())).toString();
         assertTrue(reason.startsWith("fullSample runId=" + run + " phase=PREPARE_FULL_STORAGE "));
         assertTrue(reason.contains("[SQLSTATE=HY000] [storageCheck=COLUMN_SET]"));
+        assertFalse(reason.contains("\nat "));
         var messages = fullSampleMessages();
         assertTrue(messages.stream().allMatch(m -> m.contains("runId=" + run + " ")));
         assertTrue(messages.stream().anyMatch(m -> m.contains("phase=PREPARE_FULL_STORAGE state=FAILED") && m.contains("storageCheck=COLUMN_SET")));
+        var diagnostic = messages.stream().filter(m -> m.contains("archiveStorageCheck component=spark")
+                && m.contains("result=ERROR")).findFirst().orElseThrow();
+        assertTrue(diagnostic.contains("bcompIndex=1 "));
+        assertTrue(diagnostic.contains("applicationId=") && diagnostic.contains("driver=H2 JDBC Driver"));
+        assertTrue(diagnostic.contains("sqlState=HY000") && diagnostic.contains("storageCheck=COLUMN_SET"));
+        assertTrue(diagnostic.contains("at cn.sunline.tss.compare.storage.FullSampleTables.structureReady("));
         assertTrue(messages.stream().noneMatch(m -> m.contains("PRIVATE_UNEXPECTED_COLUMN") || m.contains("jdbc:")));
         assertTrue(events.stream().filter(e -> e.getMessage().getFormattedMessage().contains("fullSample runId="))
                 .allMatch(e -> e.getThrown() == null));

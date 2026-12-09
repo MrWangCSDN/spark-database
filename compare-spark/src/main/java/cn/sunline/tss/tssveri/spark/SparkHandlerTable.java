@@ -1,6 +1,7 @@
 package cn.sunline.tss.tssveri.spark;
 
 import cn.sunline.tss.compare.storage.FullSampleTables;
+import cn.sunline.tss.compare.storage.ArchiveStorageDiagnostics;
 import lombok.extern.slf4j.Slf4j;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.spark.api.java.JavaPairRDD;
@@ -153,10 +154,19 @@ public class SparkHandlerTable {
                     phase="PREPARE_FULL_STORAGE";
                     logPhase(applicationId,fullRun,phase);
                     long prepareStarted=System.nanoTime();
+                    String storageConnection = "connection=unavailable";
                     try (Connection provisioning=metadataConnection(args)) {
+                        storageConnection = ArchiveStorageDiagnostics.connectionInfo(provisioning);
                         FullSampleTables.ensure(provisioning,configurationIndex);
+                    } catch (SQLException | RuntimeException failure) {
+                        log.error("fullSample runId={} phase=PREPARE_FULL_STORAGE archiveStorageCheck component=spark operation=prepare result=ERROR applicationId={} bcompIndex={} table={} {} {}",
+                            fullRun, applicationId, configurationIndex, FullSampleTables.tableName(configurationIndex),
+                            storageConnection, ArchiveStorageDiagnostics.failure(null, failure));
+                        throw failure;
                     }
-                    log.info("fullSample runId={} phase=PREPARE_FULL_STORAGE state=DONE elapsedMs={}",fullRun,elapsedMs(prepareStarted));
+                    log.info("fullSample runId={} phase=PREPARE_FULL_STORAGE state=DONE archiveStorageCheck component=spark operation=prepare result=READY applicationId={} bcompIndex={} table={} {} elapsedMs={}",
+                        fullRun, applicationId, configurationIndex, FullSampleTables.tableName(configurationIndex),
+                        storageConnection, elapsedMs(prepareStarted));
                     phase="READ_FIELDS";
                     logPhase(applicationId,fullRun,phase);
                 }

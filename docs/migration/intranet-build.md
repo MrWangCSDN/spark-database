@@ -12,6 +12,22 @@
 
 用现场 Spark 版本和企业依赖重新构建，按现有发布流程同步更新 BD 服务 JAR 及实际 `app_resource` 指向的 Spark 作业 JAR。升级后在核对配置页检查失败配置的全量存储状态，显示“已就绪”后重跑对应失败项。
 
+### 查看归档校验的异常堆栈
+
+在配置页面点“重查状态”会触发 BD 服务检查。Spark 的全量任务在 `PREPARE_FULL_STORAGE` 阶段单独检查。两端的诊断日志都带 `archiveStorageCheck` 和配置编号。下面的命令显示配置 150 的记录及其后 45 行堆栈。
+
+```bash
+grep -h -A 45 'archiveStorageCheck .*bcompIndex=150 ' logs/bd-console*.log
+```
+
+`component=service operation=status` 表示配置页或存档页的在线状态检查，`operation=prepare` 表示服务准备专表。发生异常时，`result=ERROR` 记录 SQLSTATE、可用的驱动与连接信息，以及异常类型和堆栈。正常判定为未就绪时，`result=UNREADY reason=TABLE_NOT_VISIBLE` 表示该连接未找到专表，`reason=QUERY_INDEX` 表示查询索引缺失或其列与顺序不符。此类结果没有异常堆栈。
+
+`component=spark` 的事件带 `runId`、`applicationId` 和配置编号。启用 `spark.log.flag=true` 的 client 模式可以在 BD 日志中查；单独收集作业日志时，到本次 Spark **Driver** 的日志文件检索同一关键字。Spark 成功时也输出一行 `result=READY`，方便和失败环境对照。
+
+若 `storageCheck=ARCHIVE_FOREIGN_KEY mode=PG_CATALOG`，对照 `child`、`expectedParent`、`actualParent` 和 `fkCount`。原因码 `NO_FOREIGN_KEY`、`WRONG_PARENT`、`COMPOSITE`、`WRONG_CHILD_COLUMN`、`WRONG_PARENT_COLUMN`、`DELETE_RULE` 分别对应没有外键、父表不符、复合外键、子列不符、父列不符和删除规则不符。存在多条候选时，诊断展示一条有代表性的失配；任何一条满足全部条件即可通过。目录读取被拒等数据库异常保留原生 SQLSTATE。
+
+堆栈保留类、方法、文件、行号和异常链。每个 JDBC 异常旁都有自己的 `sqlState` 和 `vendorCode`，便于区分最外层报错和驱动返回的底层错误。超过长度上限时日志会标出截断。如果命令显示的 45 行还没到 `Caused by` 或 `Next SQLException`，可打开原日志，从同一条事件继续向下查看。
+
 ## 内网构建前置条件
 
 | 依赖 | 要求 |
