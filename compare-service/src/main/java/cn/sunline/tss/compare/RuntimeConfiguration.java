@@ -33,7 +33,8 @@ public class RuntimeConfiguration {
         return source;
     }
     private String property(Environment env,String legacy,String name) {
-        String value=env.getProperty(legacy+name,env.getProperty("spring.datasource."+name));
+        String value=env.getProperty(legacy+name);
+        if(value==null) value=env.getProperty("spring.datasource."+name);
         if(value==null) throw new IllegalArgumentException("缺少数据源配置："+legacy+name+" 或 spring.datasource."+name);
         return value;
     }

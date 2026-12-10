@@ -50,7 +50,7 @@ spark.rdd.compress=${SPARK_RDD_COMPRESS:true}
 # Standalone Executor 使用各 Worker 的本地目录，请同步配置 Worker 的 SPARK_LOCAL_DIRS。
 
 tssveritask.executor.thread.enable=${BD_TASKS_ENABLED:true}
-tssveritask.executor.thread.maxPoolSize=${BD_TASK_CONCURRENCY:1}
+tssveritask.executor.thread.maxPoolSize=${BD_TASK_CONCURRENCY:15}
 tssveritask.executor.thread.awaitTerminationSeconds=60
 compare.poll-interval-ms=2000
 compare.refresh-timeout-seconds=300

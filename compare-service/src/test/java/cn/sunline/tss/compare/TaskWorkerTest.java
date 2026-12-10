@@ -122,6 +122,7 @@ class TaskWorkerTest {
         try {
             addTask("1"); addTask("2"); var started=new CountDownLatch(1);
             env.withProperty("tssveritask.executor.thread.enable","true")
+                .withProperty("tssveritask.executor.thread.maxPoolSize","1")
                 .withProperty("tssveritask.executor.thread.awaitTerminationSeconds","0");
             start(args -> { started.countDown(); new CountDownLatch(1).await(); });
             assertThat(started.await(3,TimeUnit.SECONDS)).isTrue();

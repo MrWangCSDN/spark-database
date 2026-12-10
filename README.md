@@ -162,6 +162,8 @@ mvn -pl compare-service -Dtest=GaussDbConnectionIntegrationTest test
 
 状态值以原枚举为准，原控制器注释的0/1/2说明不准确。关闭轮询时，运行状态2仍表示服务已启动，并不表示正在执行任务。
 
+库表任务默认同时执行 15 个，其余任务排队；可用 `BD_TASK_CONCURRENCY` 或 `tssveritask.executor.thread.maxPoolSize` 调整，修改后重启服务生效。已有外部 `application-executor.properties` 或 `application-local.properties` 中的显式配置优先，升级时应一并检查。
+
 刷新等待当前作业结束，最多 `compare.refresh-timeout-seconds=300` 秒；超时或加载异常保留旧快照，工作线程继续运行。快照覆盖配置名称与数据库连接；SQL按任务读取，字段/枚举/分片仍由Spark按原逻辑读取。管理台创建任务仍写原任务表并沿用状态1；同一 `(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH)` 已存在时拒绝重复创建。
 
 ## 接入 Axon 生成的配置脚本

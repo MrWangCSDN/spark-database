@@ -30,7 +30,7 @@ public class TaskWorker implements SmartLifecycle {
         status="1";
         try {
             configs.reload();
-            int size=env.getProperty("tssveritask.executor.thread.maxPoolSize",Integer.class,1);
+            int size=env.getProperty("tssveritask.executor.thread.maxPoolSize",Integer.class,15);
             long interval=env.getProperty("compare.poll-interval-ms",Long.class,2000L);
             if(size < 1 || interval < 1) throw new IllegalArgumentException("线程数和轮询间隔必须大于零");
             running=true; status="2";

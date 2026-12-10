@@ -135,7 +135,7 @@ public class BatchService {
 
     public RuntimeSettings runtime() {
         return new RuntimeSettings(environment.getProperty("tssveritask.executor.thread.enable", Boolean.class, true),
-            environment.getProperty("tssveritask.executor.thread.maxPoolSize", Integer.class, 1), MAX_BATCH_SIZE);
+            environment.getProperty("tssveritask.executor.thread.maxPoolSize", Integer.class, 15), MAX_BATCH_SIZE);
     }
 
     private PreparedBatch prepare(NormalizedRequest request) {

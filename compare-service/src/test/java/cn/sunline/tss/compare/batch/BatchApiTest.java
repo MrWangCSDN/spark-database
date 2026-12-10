@@ -256,7 +256,7 @@ class BatchApiTest {
         var request = request("ALL");
         create(submission(request, preview(request)));
         mvc.perform(get("/api/batches/runtime")).andExpect(status().isOk())
-            .andExpect(jsonPath("$.tasksEnabled").value(true)).andExpect(jsonPath("$.concurrency").value(1))
+            .andExpect(jsonPath("$.tasksEnabled").value(true)).andExpect(jsonPath("$.concurrency").value(15))
             .andExpect(jsonPath("$.maxBatchSize").value(5000));
         mvc.perform(get("/api/batches")).andExpect(status().isOk()).andExpect(jsonPath("$.total").value(1))
             .andExpect(jsonPath("$.items[0].totalCount").value(1));
