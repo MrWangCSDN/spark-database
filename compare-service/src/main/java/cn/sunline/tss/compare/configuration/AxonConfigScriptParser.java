@@ -34,6 +34,8 @@ final class AxonConfigScriptParser {
     private static final List<List<String>> CONF_LAYOUTS = List.of(CONF_COLUMNS,HASH_CONF_COLUMNS,SAMPLE_CONF_COLUMNS,REVISER_CONF_COLUMNS,MAX_PARTITION_CONF_COLUMNS,IDENTITY_CONF_COLUMNS);
     private static final List<String> FIELD_COLUMNS = List.of("bcomp_index","field_name","field_type","field_memo","field_old_index","field_new_index","field_index_flag","field_enum_flag");
     private static final List<String> SQL_COLUMNS = List.of("bcomp_index","orig_sql","orig_database_id","dest_sql","dest_database_id");
+    private static final Set<String> NULLABLE_COLUMNS = Set.of("reviser_name", "reviser_username",
+        "field_memo", "field_old_index", "field_new_index");
     private static final Set<String> TEXT_COLUMNS = Set.of("bcomp_module","bcomp_name","bcomp_memo","bcomp_type",
         "bcomp_range","bcomp_time_node","bcomp_state","bcomp_shard_strategy","reviser_name","reviser_username",
         "field_name","field_type","field_memo","field_index_flag","field_enum_flag","orig_sql","dest_sql",
@@ -139,8 +141,7 @@ final class AxonConfigScriptParser {
         state.phase = phase;
         boolean hashConfiguration = phase == 0 && columns.size() >= HASH_CONF_COLUMNS.size();
         boolean maxPartitionConfiguration = phase == 0 && columns.size() >= MAX_PARTITION_CONF_COLUMNS.size();
-        boolean reviserConfiguration = phase == 0 && (columns.equals(REVISER_CONF_COLUMNS) || maxPartitionConfiguration);
-        ParsedValues values = parseLiteralRows(matcher.group(3), expected, hashConfiguration, reviserConfiguration,
+        ParsedValues values = parseLiteralRows(matcher.group(3), expected, hashConfiguration,
             maxPartitionConfiguration,state,phase);
         int rows = values.rows();
         state.hasHashConfigurations |= hashConfiguration;
@@ -152,7 +153,7 @@ final class AxonConfigScriptParser {
     }
 
     private ParsedValues parseLiteralRows(String values, List<String> columnNames, boolean hashConfiguration,
-                                          boolean reviserConfiguration, boolean maxPartitionConfiguration,
+                                          boolean maxPartitionConfiguration,
                                           State state,int phase) {
         int columnCount=columnNames.size(),position=0,rows=0;
         StringBuilder sql=new StringBuilder(values.length());
@@ -181,10 +182,11 @@ final class AxonConfigScriptParser {
                     Matcher encoded=UTF8_HEX_VALUE.matcher(values).region(position,values.length());
                     if(!encoded.lookingAt()) invalid();
                     textValue=decodeUtf8Hex(encoded.group(1));position=encoded.end();
-                } else if(reviserConfiguration && columns>=SAMPLE_CONF_COLUMNS.size() && columns<REVISER_CONF_COLUMNS.size()) {
-                    if(!values.regionMatches(true,position,"NULL",0,4)) invalid();
+                } else if(columns<columnCount && NULLABLE_COLUMNS.contains(columnNames.get(columns))
+                        && values.regionMatches(true,position,"NULL",0,4)) {
                     position+=4;
                 } else {
+                    if (columns<columnCount && Set.of("reviser_name", "reviser_username").contains(columnNames.get(columns))) invalid();
                     int begin=position;
                     if(c=='-') position++;
                     while(position<values.length() && Character.isDigit(values.charAt(position))) position++;

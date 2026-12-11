@@ -15,6 +15,8 @@ import org.springframework.transaction.support.TransactionTemplate;
 import javax.sql.DataSource;
 import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
@@ -23,7 +25,7 @@ import java.util.Map;
 
 @Service
 class TssConfigurationExporter {
-    private record Field(String name, String type, String memo, long oldIndex, long newIndex, boolean key) {}
+    private record Field(String name, String type, String memo, Long oldIndex, Long newIndex, boolean key) {}
     private record Configuration(String sourceTableName, String comparisonCode, String configurationName,
                                  int partitionNum, int sampleLimit, int maxPartitionNum,
                                  String origSql, String destSql, List<Field> fields) {}
@@ -62,7 +64,7 @@ class TssConfigurationExporter {
                 ORDER BY f.BCOMP_INDEX, f.FIELD_OLD_INDEX, f.FIELD_NEW_INDEX, f.FIELD_NAME
                 """, (RowCallbackHandler) rs -> fieldsByIndex.computeIfAbsent(rs.getLong(1), index -> new ArrayList<>())
                 .add(new Field(rs.getString(2), rs.getString(3), rs.getString(4),
-                    rs.getLong(5), rs.getLong(6), "1".equals(rs.getString(7)))));
+                    nullablePosition(rs, 5), nullablePosition(rs, 6), "1".equals(rs.getString(7)))));
 
         var script = new ByteArrayOutputStream();
         script.writeBytes(HEADER);
@@ -103,5 +105,10 @@ class TssConfigurationExporter {
 
     private static String orDefault(String value, String fallback) {
         return value == null || value.isBlank() ? fallback : value;
+    }
+
+    private static Long nullablePosition(ResultSet row, int column) throws SQLException {
+        long value = row.getLong(column);
+        return row.wasNull() ? null : value;
     }
 }

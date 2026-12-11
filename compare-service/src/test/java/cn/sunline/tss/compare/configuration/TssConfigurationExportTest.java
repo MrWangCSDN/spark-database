@@ -43,7 +43,7 @@ class TssConfigurationExportTest {
         jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_SQL,DEST_SQL) VALUES(77,?,?),(155,?,?),(200,?,?)",
             orig, dest, orig, dest, orig, dest);
         jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_MEMO,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG) "
-            + "VALUES(77,'ID','1','主键',1,1,'1'),(155,'ID','1','主键',1,1,'1'),"
+            + "VALUES(77,'ID','1','主键',NULL,NULL,'1'),(155,'ID','1','主键',1,1,'1'),"
             + "(200,'NOTE','2','备注',2,1,'0'),(200,'ID','1','主键',1,2,'1')");
         String body = download();
         assertThat(download()).isEqualTo(body);
@@ -52,6 +52,8 @@ class TssConfigurationExportTest {
         assertThat(lines.get(0)).isEqualTo("-- BD TSS BACKFILL V1");
         var base = record(lines.get(1));
         assertThat(base.path("sourceTableName").asText()).isEqualTo("acct");
+        assertThat(base.path("fields").get(0).get("oldIndex").isNull()).isTrue();
+        assertThat(base.path("fields").get(0).get("newIndex").isNull()).isTrue();
         assertThat(base.path("partitionNum").asInt()).isEqualTo(1);
         assertThat(base.path("sampleLimit").asInt()).isEqualTo(357);
         assertThat(base.path("maxPartitionNum").asInt()).isEqualTo(64);

@@ -274,6 +274,14 @@ class ConfigurationApiTest {
             .isEqualTo("(select TENANT_ID,ACCOUNT_ID,BALANCE from account_detail) orig");
     }
 
+    @Test void importsUnsetFieldMemoAndPositionsFromBackfilledAxonVersion() throws Exception {
+        String script = axonScript("acct").replace("'主键', '1','1'", "NULL,NULL,NULL");
+        mvc(()->{}).perform(multipart("/api/configurations/import").file(scriptFile(script)))
+            .andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FIELD_NEW WHERE FIELD_NAME='ID' "
+            + "AND FIELD_MEMO IS NULL AND FIELD_OLD_INDEX IS NULL AND FIELD_NEW_INDEX IS NULL", Integer.class)).isEqualTo(1);
+    }
+
     @Test void preservesImportedMetadataTextAsBoundValuesForPlainAndHexLiterals() throws Exception {
         String memo="账户\\n明细\nO'Brien";
         String owner="开发\\A'乙";
