@@ -83,3 +83,19 @@ test('shows a retryable message when cache refresh has a network failure', async
   expect(await screen.findByText('网络异常，缓存刷新失败，请重试')).toBeVisible()
   expect(screen.getByRole('button', { name: '重试刷新配置缓存' })).toBeEnabled()
 })
+
+test('exports the current TSS configuration from the action beside Axon import', async () => {
+  let count = 0
+  server.use(http.get('/api/configurations/export-tss', () => {
+    count++
+    return HttpResponse.json({ message: '测试导出错误' }, { status: 422 })
+  }))
+  renderPage(<DashboardPage />)
+  const importAction = screen.getByRole('link', { name: '导入 Axon 配置' })
+  const exportAction = screen.getByRole('button', { name: '导出 TSS 配置' })
+  expect(importAction.nextElementSibling).toBe(exportAction)
+  await userEvent.setup().click(exportAction)
+  expect(await screen.findByRole('alert')).toHaveTextContent('测试导出错误')
+  expect(count).toBe(1)
+  expect(exportAction).toBeEnabled()
+})
