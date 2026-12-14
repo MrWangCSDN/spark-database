@@ -32,6 +32,19 @@ public class ConfigurationController {
     @GetMapping("/api/configurations/{index}") ConfigurationDetail find(@PathVariable long index){return service.find(index);}
     @GetMapping("/api/configurations/{index}/full-sample-storage")
     FullSampleStorageStatus fullSampleStorage(@PathVariable long index){return service.fullSampleStorage(index);}
+    @PostMapping("/api/configurations/analyze-sql")
+    ConfigurationSqlAnalysis analyzeSql(@RequestBody ConfigurationCommand command) {
+        return service.analyzeSql(command);
+    }
+
+    record KeyChoiceError(String code, String message, String traceId, ConfigurationSqlAnalysis analysis) {}
+
+    @ExceptionHandler(ConfigurationSqlAnalysis.ChoiceRequired.class)
+    ResponseEntity<KeyChoiceError> chooseKey(ConfigurationSqlAnalysis.ChoiceRequired error) {
+        return ResponseEntity.badRequest().body(new KeyChoiceError(error.code(),error.getMessage(),
+            UUID.randomUUID().toString().replace("-","").substring(0,16),error.analysis));
+    }
+
     @PostMapping("/api/configurations") ResponseEntity<ConfigurationSaveResult> create(@RequestBody ConfigurationCommand command){var result=service.create(command);return ResponseEntity.created(URI.create("/api/configurations/"+result.configuration().basic().bcompIndex())).body(result);}
     @PutMapping("/api/configurations/{index}") ConfigurationSaveResult update(@PathVariable long index,@RequestBody ConfigurationCommand command){return service.update(index,command);}
     @PutMapping(value="/api/configurations/{index}/sample-limit",consumes=MediaType.APPLICATION_JSON_VALUE)

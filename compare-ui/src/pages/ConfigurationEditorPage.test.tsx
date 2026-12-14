@@ -33,16 +33,15 @@ test('name mode hides positions and saves configuration with legacy positions', 
   expect(await screen.findByText('配置已保存，但缓存刷新失败')).toBeVisible()
 })
 
-test('name mode rejects field names differing only in case', async () => {
+test('keeps field names and business key indicators tied to the parsed SQL', async () => {
   nameModeResponses()
-  const user = userEvent.setup()
   renderPage(<ConfigurationEditorPage />, '/configurations/8')
-  await screen.findByText('按字段英文名匹配两侧 SQL 返回列名或 AS 别名，不区分大小写。')
-  const field = await screen.findByDisplayValue('AMOUNT')
-  await user.clear(field)
-  await user.type(field, 'id')
-  await user.click(screen.getByRole('button', { name: '保存配置' }))
-  expect(await screen.findByRole('alert')).toHaveTextContent('字段英文名必须唯一（不区分大小写）')
+  expect(await screen.findByDisplayValue('AMOUNT')).toHaveAttribute('readonly')
+  expect(screen.getByLabelText('业务键 1')).toBeDisabled()
+  expect(screen.getByLabelText('字段类型 2')).toBeEnabled()
+  expect(screen.getAllByRole('option', { name: '枚举' })[0]).toHaveValue('3')
+  expect(screen.getAllByRole('option', { name: '日期时间' })[0]).toHaveValue('4')
+  expect(screen.queryByRole('button', { name: '添加字段' })).not.toBeInTheDocument()
 })
 
 test('shows cache refresh warning after configuration is saved', async () => {
@@ -275,4 +274,110 @@ test('does not reuse a storage check started before saving a full configuration'
   } finally {
     finishFirstCheck()
   }
+})
+
+const parsedFields = ['TENANT', 'ID', 'REF_NO', 'AMOUNT'].map((name, pos) => ({
+  name, type: pos === 3 ? '2' : '1', memo: name, oldIndex: pos + 1, newIndex: 4 - pos,
+  indexFlag: '0', enumFlag: '0', enumIndex: null, partitionFlag: '0', ignoreFlag: '0', ignoreValue: null
+}))
+const primary = { type: 'PRIMARY_KEY', name: 'PK_ACCT', columns: ['TENANT', 'ID'] }
+const unique = { type: 'UNIQUE_INDEX', name: 'UX_REF', columns: ['REF_NO'] }
+const alternatives = { sourceTable: 'ACCT', targetTable: 'ACCT', fields: parsedFields, keyOptions: [primary, unique] }
+const oneKey = { ...alternatives, keyOptions: [primary], fields: parsedFields.map((f, index) => ({ ...f, indexFlag: index < 2 ? '1' : '0' })) }
+
+test('direct save can start with no fields and displays the complete auto-selected key from the server', async () => {
+  const user = userEvent.setup()
+  const stored = { ...nameModeConfiguration, fields: oneKey.fields }
+  server.use(
+    http.get('/api/configurations/8', () => HttpResponse.json({ ...nameModeConfiguration, fields: [] })),
+    http.put('/api/configurations/8', () => HttpResponse.json({ saved: true, configuration: stored, cacheRefreshed: true }))
+  )
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  await screen.findByDisplayValue('select ID, AMOUNT from old_customer')
+  await user.click(screen.getByRole('button', { name: '保存配置' }))
+  expect(await screen.findByDisplayValue('TENANT')).toBeVisible()
+  expect(screen.getByLabelText('业务键 1')).toBeChecked()
+  expect(screen.getByLabelText('业务键 2')).toBeChecked()
+  expect(screen.getByLabelText('业务键 3')).not.toBeChecked()
+  expect(screen.getByLabelText('业务键 1')).toBeDisabled()
+  expect(screen.getByLabelText('核心新库 字段位置 1')).toHaveValue(4)
+  expect(screen.getByLabelText('字段类型 4')).toHaveValue('2')
+})
+
+test('direct save requires the user to choose one candidate, replaces stale checkmarks and saves only the whole selected key', async () => {
+  nameModeResponses()
+  const user = userEvent.setup()
+  const attempts: ConfigurationDetail[] = []
+  server.use(http.put('/api/configurations/8', async ({ request }) => {
+    const configuration = await request.json() as ConfigurationDetail
+    attempts.push(configuration)
+    if (attempts.length === 1) return HttpResponse.json({
+      code: 'BUSINESS_KEY_SELECTION_REQUIRED', message: '请先选择一组业务键', analysis: alternatives
+    }, { status: 400 })
+    return HttpResponse.json({ saved: true, configuration, cacheRefreshed: true })
+  }))
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  await screen.findByDisplayValue('AMOUNT')
+  const save = screen.getByRole('button', { name: '保存配置' })
+  await user.click(save)
+  const index = await screen.findByRole('radio', { name: /唯一索引.*UX_REF.*REF_NO/ })
+  expect(index).not.toBeChecked()
+  expect(attempts[0].fields.some(f => f.indexFlag === '1')).toBe(false)
+  expect(screen.getByLabelText('业务键 2')).not.toBeChecked()
+  await user.click(save)
+  expect(attempts).toHaveLength(1)
+  await user.click(screen.getByRole('radio', { name: /主键.*PK_ACCT.*TENANT.*ID/ }))
+  expect(screen.getByLabelText('业务键 1')).toBeChecked()
+  expect(screen.getByLabelText('业务键 2')).toBeChecked()
+  await user.click(index)
+  expect(screen.getByLabelText('业务键 1')).not.toBeChecked()
+  expect(screen.getByLabelText('业务键 2')).not.toBeChecked()
+  expect(screen.getByLabelText('业务键 3')).toBeChecked()
+  expect(screen.getAllByLabelText('REF_NO 物理列')).toHaveLength(2)
+  await user.click(screen.getByRole('button', { name: '确认业务键并保存' }))
+  await waitFor(() => expect(attempts).toHaveLength(2))
+  expect(attempts[1].fields.filter(f => f.indexFlag === '1').map(f => f.name)).toEqual(['REF_NO'])
+})
+
+test('preview populates rules, clears the selection when SQL or either database changes, and shows target diagnostics', async () => {
+  const user = userEvent.setup()
+  let error = false
+  server.use(http.post('/api/configurations/analyze-sql', () => error
+    ? HttpResponse.json({ code: 'SQL_EXPLAIN_FAILED', message: '目标 SQL EXPLAIN 校验失败，列 TX_DATE 不存在' }, { status: 400 })
+    : HttpResponse.json(oneKey)))
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  const sql = await screen.findByLabelText('核心旧库 SQL')
+  const preview = screen.getByRole('button', { name: '解析 SQL' })
+  await user.click(preview)
+  expect(await screen.findByDisplayValue('TENANT')).toHaveAttribute('readonly')
+  expect(screen.getByLabelText('业务键 2')).toBeChecked()
+  await user.type(sql,' where id > 0')
+  expect(screen.getByLabelText('业务键 2')).not.toBeChecked()
+  await user.click(preview)
+  await waitFor(() => expect(screen.getByLabelText('业务键 2')).toBeChecked())
+  await user.selectOptions(screen.getByLabelText('数据库 B'), '1')
+  expect(screen.getByLabelText('业务键 1')).not.toBeChecked()
+  error = true
+  await user.click(preview)
+  expect(await screen.findByRole('alert')).toHaveTextContent('目标 SQL EXPLAIN 校验失败，列 TX_DATE 不存在')
+  expect(sql).toHaveValue('select * from old_customer where id > 0')
+})
+
+test('failed revalidation removes outdated automatic key notices and keeps the draft', async () => {
+  const user = userEvent.setup()
+  server.use(
+    http.post('/api/configurations/analyze-sql', () => HttpResponse.json(oneKey)),
+    http.put('/api/configurations/8', () => HttpResponse.json({
+      code: 'SQL_KEY_NOT_COVERED', message: '查询字段中没有覆盖主键或者唯一索引所有字段'
+    }, { status: 400 }))
+  )
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  await screen.findByLabelText('核心旧库 SQL')
+  await user.click(screen.getByRole('button', { name: '解析 SQL' }))
+  expect(await screen.findByText(/已自动勾选主键/)).toBeVisible()
+  await user.click(screen.getByRole('button', { name: '保存配置' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('查询字段中没有覆盖主键或者唯一索引所有字段')
+  expect(screen.queryByText(/已自动勾选主键/)).not.toBeInTheDocument()
+  expect(screen.getByLabelText('业务键 1')).not.toBeChecked()
+  expect(screen.getByDisplayValue('TENANT')).toBeVisible()
 })

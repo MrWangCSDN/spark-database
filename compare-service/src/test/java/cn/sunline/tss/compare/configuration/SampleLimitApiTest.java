@@ -31,7 +31,12 @@ class SampleLimitApiTest {
         var source=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";DB_CLOSE_DELAY=-1","sa","");
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
         jdbc=new JdbcTemplate(source);
-        jdbc.update("INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME) VALUES(1,'old'),(2,'new')");
+        jdbc.execute("CREATE TABLE old_t(ID INT PRIMARY KEY)");
+        jdbc.execute("CREATE TABLE new_t(ID INT PRIMARY KEY)");
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION)
+            VALUES(1,'old',?,'sa','','org.h2.Driver','0'),(2,'new',?,'sa','','org.h2.Driver','0')
+            """,source.getUrl(),source.getUrl());
         jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_NAME,BCOMP_TYPE,BCOMP_SAMPLE_LIMIT) VALUES(1,'acct_master','2',37)");
         jdbc.update("""
             INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL)

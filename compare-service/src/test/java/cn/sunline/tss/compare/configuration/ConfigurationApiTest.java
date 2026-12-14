@@ -30,7 +30,12 @@ class ConfigurationApiTest {
         var source=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";DB_CLOSE_DELAY=-1","sa","");
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
         jdbc=new JdbcTemplate(source); repository=new ConfigurationRepository(source,30);
-        jdbc.update("insert into TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION) values(1,'old','jdbc:o','u','p','D','0'),(2,'new','jdbc:n','u','p','D','0')");
+        jdbc.execute("CREATE TABLE OLD_SQL(ID INT PRIMARY KEY)");
+        jdbc.execute("CREATE TABLE NEW_SQL(ID INT PRIMARY KEY)");
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION)
+            VALUES(1,'old',?,'sa','','org.h2.Driver','0'),(2,'new',?,'sa','','org.h2.Driver','0')
+            """,source.getUrl(),source.getUrl());
     }
 
     MockMvc mvc(CacheReloader reloader){
@@ -435,7 +440,7 @@ class ConfigurationApiTest {
         return body.replace("\"partitionNum\":16", "\"partitionNum\":16,\"maxPartitionNum\":"+token);
     }
 
-    @Test void nameModeReportsOptionsAndAcceptsLegacyPositions() throws Exception {
+    @Test void nameModeAcceptsLegacyPositionsAndRefreshesThemFromSql() throws Exception {
         var mvc=mvcByName();
         mvc.perform(get("/api/configuration-options")).andExpect(status().isOk())
             .andExpect(jsonPath("$.fieldMatchByName").value(true));
@@ -443,7 +448,7 @@ class ConfigurationApiTest {
             .replace("]}",",{\"name\":\"AMOUNT\",\"type\":\"2\",\"oldIndex\":37,\"newIndex\":0,\"indexFlag\":\"0\"}]}");
         mvc.perform(post("/api/configurations").contentType(APPLICATION_JSON).content(fields))
             .andExpect(status().isCreated());
-        assertThat(jdbc.queryForObject("SELECT FIELD_OLD_INDEX FROM TSS_BCOMP_FIELD_NEW WHERE BCOMP_INDEX=22 AND FIELD_NAME='ID'",Long.class)).isEqualTo(37);
+        assertThat(jdbc.queryForObject("SELECT FIELD_OLD_INDEX FROM TSS_BCOMP_FIELD_NEW WHERE BCOMP_INDEX=22 AND FIELD_NAME='ID'",Long.class)).isEqualTo(1);
         jdbc.update("UPDATE TSS_BCOMP_FIELD_NEW SET FIELD_OLD_INDEX=NULL,FIELD_NEW_INDEX=NULL WHERE BCOMP_INDEX=22");
         mvc.perform(get("/api/configurations/22")).andExpect(status().isOk());
         mvc(() -> {}).perform(get("/api/configuration-options")).andExpect(status().isOk())

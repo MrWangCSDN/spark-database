@@ -1,6 +1,6 @@
 package cn.sunline.tss.compare.result;
 
-import cn.sunline.tss.compare.Database;
+import cn.sunline.tss.compare.database.BusinessJdbc;
 import cn.sunline.tss.compare.result.DailyResultRepository.QueryTarget;
 import cn.sunline.tss.compare.result.RecordQueryResponse.Column;
 import cn.sunline.tss.compare.result.RecordQueryResponse.Parameter;
@@ -13,7 +13,6 @@ import org.springframework.stereotype.Component;
 import java.io.IOException;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
-import java.sql.Driver;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -29,7 +28,6 @@ import java.util.HexFormat;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Properties;
 import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
@@ -145,7 +143,7 @@ final class ReadOnlyRecordQuery {
             values.add(RecordQueryKey.from(source.column(key.field(),origin), origin?key.originRawValue():key.destinationRawValue()));
         }
         running.check();
-        try (var connection = open(target.database())) {
+        try (var connection = BusinessJdbc.open(target.database())) {
             running.connection.set(connection);
             try {
                 running.check();
@@ -246,38 +244,6 @@ final class ReadOnlyRecordQuery {
                 throw new QueryFailure("QUERY_SQL_UNSUPPORTED","本次核对SQL的字段别名存在歧义");
         }
         return selected;
-    }
-
-    private static Connection open(Database database) throws Exception {
-        Class<?> driverClass = Class.forName(database.driver());
-        if (!Driver.class.isAssignableFrom(driverClass)) throw new SQLException("Unsupported JDBC driver");
-        var driver = (Driver)driverClass.getDeclaredConstructor().newInstance();
-        var connection = driver.connect(database.url(),connectionProperties(database));
-        if (connection==null) throw new SQLException("JDBC driver did not accept its endpoint");
-        return connection;
-    }
-
-    private static Properties connectionProperties(Database database) throws Exception {
-        var properties = new Properties();
-        properties.setProperty("user",database.user());
-        String password = database.plaintextPassword();
-        if (password!=null) properties.setProperty("password",password);
-        String url=database.url().toLowerCase(Locale.ROOT);
-        if (url.startsWith("jdbc:postgresql:") || url.startsWith("jdbc:opengauss:") || url.startsWith("jdbc:gaussdb:")) {
-            properties.setProperty("connectTimeout","5");
-            properties.setProperty("socketTimeout","10");
-            properties.setProperty("cancelSignalTimeout","3");
-        } else if (url.startsWith("jdbc:mysql:") || url.startsWith("jdbc:gdb:") || url.startsWith("jdbc:gbase:")
-            || url.startsWith("jdbc:mariadb:")) {
-            properties.setProperty("connectTimeout","5000");
-            properties.setProperty("socketTimeout","10000");
-            properties.setProperty("useCursorFetch","true");
-            properties.setProperty("allowMultiQueries","false");
-        } else if (url.startsWith("jdbc:oracle:")) {
-            properties.setProperty("oracle.net.CONNECT_TIMEOUT","5000");
-            properties.setProperty("oracle.jdbc.ReadTimeout","10000");
-        }
-        return properties;
     }
 
     private static void startReadOnly(Connection connection,DatabaseMetaData metadata,Family family,

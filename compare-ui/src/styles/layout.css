@@ -340,3 +340,27 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
   .archive-detail .archive-facts { grid-template-columns: 1fr; }
   .archive-facts > div { border-bottom: 1px solid var(--line); }
 }
+
+/* Configuration SQL analysis */
+.configuration-fields { display: contents; }
+.configuration-editor .notice { overflow-wrap: anywhere; }
+.configuration-editor .section-heading { flex-wrap: wrap; }
+.configuration-editor .section-heading .button { white-space: nowrap; }
+.field-rules .field-count { margin-left: 10px; color: var(--muted); font-size: 13px; font-weight: 500; }
+.field-rules input[readonly] { border-color: transparent; background: transparent; padding-left: 0; }
+.field-rules input[type="checkbox"] { appearance: none; display: grid; place-content: center; width: 17px; min-height: 17px; padding: 0; border-radius: 4px; border: 1px solid var(--line-strong); opacity: 1; }
+.field-rules input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
+.field-rules input[type="checkbox"]:checked::before { content: ""; width: 8px; height: 4px; border-left: 2px solid white; border-bottom: 2px solid white; transform: translateY(-1px) rotate(-45deg); }
+@media (forced-colors: active) { .field-rules input[type="checkbox"] { appearance: auto; } }
+.business-key-options .key-actions { margin-top: 12px; justify-content: flex-end; }
+.field-rules select { min-width: 85px; }
+.notice.sql-key-auto { border-color: var(--success); color: var(--success); background: var(--success-soft); }
+.business-key-options { min-width: 0; padding: 12px 16px 16px; margin: 0 0 16px; border: 1px solid var(--line-strong); border-radius: var(--radius); }
+.business-key-options legend { padding: 0 5px; font-weight: 700; font-size: 15px; }
+.business-key-options p { margin: 0 0 12px; font-size: 13px; overflow-wrap: anywhere; }
+.business-key-options > div { display: flex; gap: 12px; flex-wrap: wrap; }
+.business-key-options label { display: flex; align-items: flex-start; flex: 1 1 235px; gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); cursor: pointer; overflow-wrap: anywhere; font-weight: 500; }
+.business-key-options label.is-selected { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-text); }
+.business-key-options input[type="radio"] { flex: none; width: 16px; min-height: 16px; margin: 2px 0; padding: 0; accent-color: var(--accent); }
+.business-key-options strong { margin-right: 6px; }
+.business-key-options code { display: block; margin-top: 5px; font-size: 13px; line-height: 1.5; }

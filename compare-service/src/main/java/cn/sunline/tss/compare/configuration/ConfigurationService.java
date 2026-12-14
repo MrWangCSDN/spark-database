@@ -24,12 +24,13 @@ public class ConfigurationService {
     private static final Set<String> TYPES=Set.of("1","2","3","4");
     private final ConfigurationRepository repository;
     private final CacheReloader cache;
+    private final ConfigurationSqlAnalyzer sqlAnalyzer;
     private final long maxImportBytes;
     private final boolean fieldMatchByName;
     private final AxonConfigScriptParser scriptParser=new AxonConfigScriptParser();
     public ConfigurationService(ConfigurationRepository repository,CacheReloader cache){this(repository,cache,52_428_800L);}
     public ConfigurationService(ConfigurationRepository repository,CacheReloader cache,long maxImportBytes){this(repository,cache,maxImportBytes,false);}
-    @Autowired public ConfigurationService(ConfigurationRepository repository,CacheReloader cache,@Value("${compare.config-import-max-bytes:52428800}")long maxImportBytes,@Value("${compare.field-match-by-name:true}")boolean fieldMatchByName){this.repository=repository;this.cache=cache;this.maxImportBytes=maxImportBytes;this.fieldMatchByName=fieldMatchByName;}
+    @Autowired public ConfigurationService(ConfigurationRepository repository,CacheReloader cache,@Value("${compare.config-import-max-bytes:52428800}")long maxImportBytes,@Value("${compare.field-match-by-name:true}")boolean fieldMatchByName){this.repository=repository;this.sqlAnalyzer=new ConfigurationSqlAnalyzer(repository);this.cache=cache;this.maxImportBytes=maxImportBytes;this.fieldMatchByName=fieldMatchByName;}
 
     public PageResult<BasicConfiguration> list(int page,int size){return list(page,size,null);}
     public PageResult<BasicConfiguration> list(int page,int size,String keyword){return list(page,size,keyword,false);}
@@ -51,8 +52,37 @@ public class ConfigurationService {
         repository.fullStorage().prepareAll();
     }
 
-    public ConfigurationSaveResult create(ConfigurationCommand command){
-        return cn.sunline.tss.compare.ControlPlaneLock.call(() -> createLocked(command,null));
+    public ConfigurationSqlAnalysis analyzeSql(ConfigurationCommand command) {
+        return sqlAnalyzer.inspect(command).analysis();
+    }
+
+    public ConfigurationSaveResult create(ConfigurationCommand command) {
+        return save(null,command);
+    }
+
+    public ConfigurationSaveResult update(long index, ConfigurationCommand command) {
+        if (command==null || command.basic()==null || index!=command.basic().bcompIndex())
+            throw ApiException.badRequest("CONFIGURATION_ID_MISMATCH","路径编号与请求编号不一致");
+        return save(index,command);
+    }
+
+    private ConfigurationSaveResult save(Long index, ConfigurationCommand command) {
+        validateBasic(command);
+        if (command.fields()!=null) validateFieldInputs(command.fields());
+        if (index!=null) checkEditable(index,command);
+
+        // Do not block task creation or other configuration changes during business database I/O.
+        var checked=sqlAnalyzer.inspect(command);
+        var selected=checked.analysis().selectedFields(command.fields()==null ? List.of() : command.fields());
+        var prepared=new ConfigurationCommand(command.basic(),checked.sql(),selected);
+        return cn.sunline.tss.compare.ControlPlaneLock.call(() -> {
+            sqlAnalyzer.verifyConnections(checked);
+            if (index==null) return createLocked(prepared,null);
+            validate(prepared);
+            checkEditable(index,prepared);
+            repository.update(prepared);
+            return finish(index);
+        });
     }
 
     private ConfigurationSaveResult createLocked(ConfigurationCommand command,Long copySource) {
@@ -60,17 +90,11 @@ public class ConfigurationService {
         if(repository.find(command.basic().bcompIndex())!=null)throw ApiException.conflict("CONFIGURATION_ID_CONFLICT","核对配置编号已存在");
         repository.insert(command,copySource);return finish(command.basic().bcompIndex());
     }
-    public ConfigurationSaveResult update(long index,ConfigurationCommand command){
-        return cn.sunline.tss.compare.ControlPlaneLock.call(() -> updateLocked(index, command));
-    }
-
-    private ConfigurationSaveResult updateLocked(long index,ConfigurationCommand command) {
-        if(command==null||command.basic()==null||index!=command.basic().bcompIndex())throw ApiException.badRequest("CONFIGURATION_ID_MISMATCH","路径编号与请求编号不一致");
-        validate(command);var current=find(index);
+    private void checkEditable(long index,ConfigurationCommand command) {
+        var current=find(index);
         if(repository.inUse(index))throw ApiException.conflict("CONFIGURATION_IN_USE","核对配置正被等待或运行任务引用");
         if(!java.util.Objects.equals(current.basic().name(),command.basic().name()))throw ApiException.conflict("CONFIGURATION_CODE_IMMUTABLE","固定配置标识不可修改，请编辑配置名称或创建新配置");
         if(command.basic().sourceTableName()!=null && current.basic().sourceTableName()!=null && !java.util.Objects.equals(current.basic().sourceTableName(),command.basic().sourceTableName()))throw ApiException.conflict("CONFIGURATION_SOURCE_IMMUTABLE","真实来源表不可修改，请创建新配置");
-        repository.update(command);return finish(index);
     }
 
     public ConfigurationSaveResult updateSampleLimit(long index,Integer limit) {
@@ -131,26 +155,21 @@ public class ConfigurationService {
         String warning=combineWarnings(refreshed?null:"配置已保存，但缓存刷新失败",storageWarning);
         return new ConfigurationSaveResult(config,true,refreshed,warning,storageWarning);
     }
-    private void validate(ConfigurationCommand command){
-        if(command==null||command.basic()==null||command.tableSql()==null||command.fields()==null||command.fields().isEmpty())throw ApiException.badRequest("INVALID_CONFIGURATION","核对配置不完整");
+    private void validateBasic(ConfigurationCommand command){
+        if(command==null||command.basic()==null||command.tableSql()==null)throw ApiException.badRequest("INVALID_CONFIGURATION","核对配置不完整");
         BasicConfiguration b=command.basic();TableSqlConfiguration s=command.tableSql();
         MaxPartitionNum.effective(b.maxPartitionNum());
         // Legacy Axon imports omit the date mode; keep the same optional rule as task/batch validation.
         if(b.bcompIndex()<=0||blank(b.name())||blank(b.state())||(!blank(b.dateMode())&&!("1".equals(b.dateMode())||"2".equals(b.dateMode())))||blank(s.origSql())||blank(s.destSql())||!repository.databasesExist(s.origDatabaseId(),s.destDatabaseId()))throw ApiException.badRequest("INVALID_CONFIGURATION","核对基本信息、SQL或数据库引用不完整");
         if(b.name().length()>100 || (b.sourceTableName()!=null && b.sourceTableName().length()>256) || (b.configurationName()!=null && b.configurationName().length()>200))throw ApiException.badRequest("INVALID_CONFIGURATION","配置标识、真实表名或配置名称超过允许长度");
-        Set<Long> oldIndexes=new HashSet<>(),newIndexes=new HashSet<>();int keys=0;
-        Set<String> names=new HashSet<>();
-        for(FieldRule f:command.fields()){
-            if(f==null||blank(f.name())||f.type()==null||!TYPES.contains(f.type()))throw ApiException.badRequest("INVALID_FIELD","字段名称或类型不合法");
-            if(fieldMatchByName) {
-                if(!names.add(f.name().trim().toLowerCase(Locale.ROOT)))throw ApiException.badRequest("DUPLICATE_FIELD_NAME","字段英文名必须唯一（不区分大小写）");
-            } else {
-                if(f.oldIndex()<=0||f.newIndex()<=0)throw ApiException.badRequest("INVALID_FIELD","两侧字段位置必须为正整数");
-                if(!oldIndexes.add(f.oldIndex())||!newIndexes.add(f.newIndex()))throw ApiException.badRequest("DUPLICATE_FIELD_POSITION","两侧字段位置必须各自唯一");
-            }
-            if("1".equals(f.indexFlag()))keys++;
-        }
-        if(keys==0)throw ApiException.badRequest("BUSINESS_KEY_REQUIRED","至少配置一个业务键字段");
+    }
+
+    private void validate(ConfigurationCommand command){
+        validateBasic(command);
+        if(command.fields()==null||command.fields().isEmpty())throw ApiException.badRequest("INVALID_CONFIGURATION","核对配置不完整");
+        var s=command.tableSql();
+        validateFieldInputs(command.fields());
+        if(command.fields().stream().noneMatch(f -> "1".equals(f.indexFlag())))throw ApiException.badRequest("BUSINESS_KEY_REQUIRED","至少配置一个业务键字段");
         if (s.recordQuery() != null) {
             Set<String> keyNames = new HashSet<>();
             for (FieldRule field : command.fields()) {
@@ -161,5 +180,19 @@ public class ConfigurationService {
                 throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","物理表回查映射必须使用合法标识符，并覆盖全部业务键字段");
         }
     }
+    private void validateFieldInputs(List<FieldRule> fields) {
+        Set<Long> oldIndexes=new HashSet<>(),newIndexes=new HashSet<>();
+        Set<String> names=new HashSet<>();
+        for(FieldRule f:fields){
+            if(f==null||blank(f.name())||f.type()==null||!TYPES.contains(f.type()))throw ApiException.badRequest("INVALID_FIELD","字段名称或类型不合法");
+            if(fieldMatchByName) {
+                if(!names.add(f.name().trim().toLowerCase(Locale.ROOT)))throw ApiException.badRequest("DUPLICATE_FIELD_NAME","字段英文名必须唯一（不区分大小写）");
+            } else {
+                if(f.oldIndex()<=0||f.newIndex()<=0)throw ApiException.badRequest("INVALID_FIELD","两侧字段位置必须为正整数");
+                if(!oldIndexes.add(f.oldIndex())||!newIndexes.add(f.newIndex()))throw ApiException.badRequest("DUPLICATE_FIELD_POSITION","两侧字段位置必须各自唯一");
+            }
+        }
+    }
+
     private static boolean blank(String value){return value==null||value.isBlank();}
 }

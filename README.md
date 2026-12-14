@@ -78,6 +78,15 @@ Spark 3.4.0 集群使用 `-Pspark-3.4` 构建，配套作业模块 Jackson 2.14.
 
 名称查询需要配套更新 bd 服务及其内嵌前端，无数据库结构迁移，现有 Spark 作业 JAR 沿用。
 
+### 核对配置的 SQL 和业务键
+
+在「核对配置 → 编辑」选择两个连接，输入两侧查询。支持表名、单条只读 SELECT 和 Axon 导出的带别名子查询。可直接点「保存配置」，也可点「解析 SQL」先查看结果。服务分别在源库、目标库检查执行计划及零行查询的结果列。保存时再次校验，校验失败不覆盖原配置。裸 SELECT 会自动加上 Spark 所需的括号和别名。日期占位符 `${HDRQ}` 保留到任务执行时再替换，校验使用当前日期。
+
+- 两侧条件、列顺序可不同。字段名忽略大小写后必须一一对应并存在于各自主表。JOIN 请使用外层 FROM 首表的列或首表别名加 `.*`，辅助表可用于 JOIN、EXISTS 筛选。
+- 字段规则按源端顺序生成，两侧列位置分别记录。已有同名字段保留类型、备注、枚举和忽略设置，已移出查询的字段将从规则中移除。新增字段按 Axon 的字符规则比对，可在保存前调整。枚举需已有映射。
+- 源主表的一组主键或唯一索引必须在两侧完整、直接返回。只有一组时自动勾选，多组时选择一组再保存。普通索引、缺列的联合索引不能当业务键。修改 SQL 或更换连接后需重新匹配。自定义物理回查需同步完整的键列映射。
+- 两个连接均需具备业务表查询、元数据读取和执行计划权限。Oracle 使用 EXPLAIN PLAN FOR 并回滚，需要可用的 PLAN_TABLE。只更新 BD 服务和配套前端，无新增 DDL 或 Spark JAR 要求。Axon 脚本批量导入和历史配置不自动重算，回补时仍由 Axon 按母库独立校验。
+
 服务根路径打开管理台，提供运行总览、任务创建与分页查询、任务详情和差异分页、核对配置创建/编辑/复制、数据库连接创建/编辑，以及 light/dark/system 主题。列表默认每页20条，最多100条；页面仅管理 `BCOMP_TYPE='2'`。
 
 管理台使用 `TSS_BCOMP_*_NEW` 表；每日结果升级新增汇总表并扩展任务与明细列，升级前须执行增量 SQL。配置以基本信息、两侧 SQL、字段规则为一个事务保存；状态1或2任务引用配置或数据库连接时拒绝修改。数据库密码与生成密钥不会出现在 API 响应，编辑时留空密码表示保留原密文。GaussDB、openGauss、PostgreSQL 兼容的比对连接必须在 JDBC URL 中提供非空 `currentSchema`；新建、修改、连接测试和创建任务都会校验，两侧连接缺少该参数时返回 `CURRENT_SCHEMA_REQUIRED`。
@@ -91,6 +100,7 @@ Spark 3.4.0 集群使用 `-Pspark-3.4` 构建，配套作业模块 Jackson 2.14.
 | `GET /api/tasks/{index}/{date}/{batch}/{timeNode}` | 精确任务详情 |
 | `GET .../differences` | 差异明细分页和结果过滤 |
 | `GET/POST/PUT /api/configurations...` | 配置聚合查询、创建、修改、复制 |
+| `POST /api/configurations/analyze-sql` | 解析两侧字段和业务键候选，不写入配置 |
 | `GET/POST/PUT /api/databases...` | 数据库连接查询、创建、修改 |
 | `POST /api/databases/test` | 测试未保存连接，不落库 |
 | `POST /api/databases/{id}/test` | 复用已保存密码或使用本次临时密码测试 |
@@ -119,7 +129,7 @@ Spark 3.4.0 集群使用 `-Pspark-3.4` 构建，配套作业模块 Jackson 2.14.
 
 GDB 控制面首次部署执行 `sql/create_bcomp_gdb.sql`；已有环境按停服务、排空 Spark 后执行对应 `sql/*_gdb.sql` 增量脚本。应用启动会校验 `BD_METADATA_DB_TYPE` 与实际 JDBC 产品是否匹配，GDB 不需要 `currentSchema`；GaussDB/PostgreSQL 连接仍必须提供非空 `currentSchema`。应用不会自动执行 DDL。
 
-任务两侧连接可以独立选择 GDB 或 GaussDB，支持 GDB-GDB、GDB-GaussDB、GaussDB-GDB 和 GaussDB-GaussDB。两侧仍必须把完整业务键配置为 `FIELD_INDEX_FLAG='1'`；数据库唯一索引不会被服务自动读取。GDB 分区读取使用 MySQL 兼容 CRC32 HASH，服务会把同一驱动 JAR 传给 Spark Driver 和 Executor。
+任务两侧连接可以独立选择 GDB 或 GaussDB，支持 GDB-GDB、GDB-GaussDB、GaussDB-GDB 和 GaussDB-GaussDB。手工编辑时自动读取源主表的主键和唯一索引并按完整候选生成 `FIELD_INDEX_FLAG='1'`。批量导入的脚本仍须自带完整业务键。GDB 分区读取使用 MySQL 兼容 CRC32 HASH，服务会把同一驱动 JAR 传给 Spark Driver 和 Executor。
 
 部署验收顺序：停止旧 bd 并确认在途 Spark 已结束 → 创建/升级 GDB 元数据库 → 将 GDB 驱动放入服务和 Spark 节点的 `drivers/` → 设置类型、URL、驱动和凭据 → 页面分别测试元库及两侧业务连接 → 用小表执行一笔 GDB-GDB 和一笔混合数据库任务 → 检查 `BCOMP_READ_MODE` 后再恢复正常调度。回滚时先停新服务并确认 Spark 终态，再恢复旧服务和旧 GaussDB 配置；不要让旧 Spark JAR 读取新 GDB 控制面脚本。
 

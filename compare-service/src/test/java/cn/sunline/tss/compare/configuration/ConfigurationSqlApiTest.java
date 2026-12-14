@@ -1,0 +1,262 @@
+package cn.sunline.tss.compare.configuration;
+
+import cn.sunline.tss.compare.api.ApiExceptionHandler;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.http.MediaType.APPLICATION_JSON;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class ConfigurationSqlApiTest {
+    private static final ObjectMapper JSON = new ObjectMapper();
+    private static final String URL = "/api/configurations";
+    private static final String SELECT = "select tenant, id, amount from acct";
+    private final AtomicInteger reloads = new AtomicInteger();
+    private JdbcTemplate meta, origin, target;
+    private MockMvc mvc;
+
+    @BeforeEach void setUp() {
+        var metadata = dataSource();
+        new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(metadata);
+        meta = new JdbcTemplate(metadata);
+        origin = businessDatabase(1);
+        target = businessDatabase(2);
+        origin.execute("alter table acct add constraint pk_acct primary key(tenant,id)");
+        origin.execute("create unique index ux_ref on acct(ref_no)");
+        origin.execute("create index ix_amount on acct(amount)");
+        mvc = MockMvcBuilders.standaloneSetup(new ConfigurationController(new ConfigurationService(
+            new ConfigurationRepository(metadata,30), reloads::incrementAndGet, 1024, true)))
+            .setControllerAdvice(new ApiExceptionHandler()).build();
+    }
+
+    private DriverManagerDataSource dataSource() {
+        return new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1","sa","");
+    }
+
+    private JdbcTemplate businessDatabase(long id) {
+        var source = dataSource();
+        meta.update("""
+            insert into TSS_BCOMP_DATABASE_CONFIG_NEW
+            (DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION)
+            values(?,?,?,'sa','','org.h2.Driver','0')
+            """, id,"db"+id,source.getUrl());
+        var jdbc = new JdbcTemplate(source);
+        jdbc.execute("""
+            create table acct(tenant int not null, id bigint not null, ref_no varchar(50),
+                              amount decimal(15,2), posted date, changed timestamp)
+            """);
+        jdbc.execute("create table detail(id bigint primary key, extra varchar(50))");
+        return jdbc;
+    }
+
+    private String body(String source, String dest, FieldRule... fields) throws Exception {
+        var basic = new BasicConfiguration(7,"acct_1","core",null,null,"D","1",1,"1",64,
+            "acct","日终账户",null);
+        return JSON.writeValueAsString(new ConfigurationCommand(basic,
+            new TableSqlConfiguration(1,2,source,dest), List.of(fields)));
+    }
+
+    private FieldRule field(String name, boolean key) {
+        return new FieldRule(name,"1","保留设置",7,7,key ? "1":"0","1",9L,"0","ignore","1");
+    }
+
+    private JsonNode request(String action,int expected,String body) throws Exception {
+        var builder = switch (action) {
+            case "preview" -> post(URL+"/analyze-sql");
+            case "create" -> post(URL);
+            case "edit" -> put(URL+"/7");
+            default -> throw new IllegalArgumentException();
+        };
+        var result = mvc.perform(builder.contentType(APPLICATION_JSON).content(body))
+            .andExpect(status().is(expected)).andReturn();
+        return JSON.readTree(result.getResponse().getContentAsByteArray());
+    }
+
+    @Test void previewsWithoutWritingAndSavesFromEmptyFieldsWithACompleteCompositeKey() throws Exception {
+        String command = body(SELECT+" where amount > 0", "select id, amount, tenant from acct where amount >= 0");
+        var result = request("preview",200,command);
+        assertThat(result.path("keyOptions")).hasSize(1);
+        assertThat(result.at("/keyOptions/0/type").asText()).isEqualTo("PRIMARY_KEY");
+        assertThat(result.at("/keyOptions/0/columns").toString()).isEqualTo("[\"TENANT\",\"ID\"]");
+        assertThat(meta.queryForObject("select count(*) from TSS_BCOMP_CONF_NEW",Integer.class)).isZero();
+        assertThat(reloads).hasValue(0);
+        var saved = request("create",201,command).path("configuration");
+        assertThat(saved.path("fields")).hasSize(3);
+        assertThat(saved.at("/fields/0/name").asText()).isEqualTo("TENANT");
+        assertThat(saved.at("/fields/0/newIndex").asInt()).isEqualTo(3);
+        assertThat(saved.at("/fields/1/newIndex").asInt()).isEqualTo(1);
+        assertThat(saved.at("/fields/0/indexFlag").asText()).isEqualTo("1");
+        assertThat(saved.at("/fields/1/indexFlag").asText()).isEqualTo("1");
+        assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("0");
+        assertThat(saved.at("/fields/2/type").asText()).isEqualTo("1");
+        assertThat(saved.at("/tableSql/origSql").asText()).isEqualTo("("+SELECT+" where amount > 0) orig");
+        assertThat(reloads).hasValue(1);
+    }
+
+    @Test void onlyUniqueIndexIsAutomaticallySelectedAndExistingSettingsFollowFieldNames() throws Exception {
+        String sql = "(select ref_no,amount,posted,changed from acct) orig";
+        var saved = request("create",201,body(sql,sql,new FieldRule("amount","2","保留设置",7,7,"0","1",9L,"0","ignore","1"),field("REMOVED",false))).path("configuration");
+        assertThat(saved.path("fields")).hasSize(4);
+        assertThat(saved.at("/fields/0/indexFlag").asText()).isEqualTo("1");
+        var amount = saved.at("/fields/1");
+        assertThat(amount.path("type").asText()).isEqualTo("2");
+        assertThat(amount.path("memo").asText()).isEqualTo("保留设置");
+        assertThat(amount.path("enumIndex").asLong()).isEqualTo(9);
+        assertThat(amount.path("ignoreValue").asText()).isEqualTo("ignore");
+        assertThat(amount.path("oldIndex").asLong()).isEqualTo(2);
+        assertThat(saved.at("/fields/2/type").asText()).isEqualTo("1");
+        assertThat(saved.at("/fields/3/type").asText()).isEqualTo("1");
+        assertThat(saved.at("/tableSql/origSql").asText()).isEqualTo(sql);
+    }
+
+    @Test void multipleCandidatesRequireAWholeChoiceAndRecheckOnSave() throws Exception {
+        String sql = "select * from acct";
+        var decision = request("create",400,body(sql,sql));
+        assertThat(decision.path("code").asText()).isEqualTo("BUSINESS_KEY_SELECTION_REQUIRED");
+        var analysis = decision.path("analysis");
+        assertThat(analysis.path("fields")).hasSize(6);
+        assertThat(analysis.path("keyOptions")).hasSize(2);
+        assertThat(analysis.at("/keyOptions/0/type").asText()).isEqualTo("PRIMARY_KEY");
+        assertThat(analysis.at("/keyOptions/1/name").asText()).isEqualTo("UX_REF");
+        analysis.path("fields").forEach(f -> assertThat(f.path("indexFlag").asText()).isEqualTo("0"));
+        for (FieldRule[] keys : List.of(new FieldRule[]{field("id",true)},
+                new FieldRule[]{field("tenant",true),field("id",true),field("ref_no",true)},
+                new FieldRule[]{field("amount",true)})) {
+            assertThat(request("create",400,body(sql,sql,keys)).path("code").asText()).isEqualTo("INVALID_BUSINESS_KEY");
+        }
+        assertThat(reloads).hasValue(0);
+        var saved = request("create",201,body(sql,sql,field("ref_no",true))).path("configuration");
+        assertThat(saved.at("/fields/0/indexFlag").asText()).isEqualTo("0");
+        assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("1");
+        origin.execute("drop index ux_ref");
+        assertThat(request("edit",400,body(sql,sql,field("ref_no",true))).path("code").asText())
+            .isEqualTo("INVALID_BUSINESS_KEY");
+        assertThat(reloads).hasValue(1);
+    }
+
+    @Test void incompleteCompositeAndOrdinaryIndexesCannotBeUsedEvenThroughDirectSave() throws Exception {
+        for (String sql : List.of("select amount from acct","select id, amount from acct",
+                "select tenant, amount as id from acct","select tenant,id+1 as id from acct")) {
+            var error = request("create",400,body(sql,sql,field("AMOUNT",true)));
+            assertThat(error.path("code").asText()).as(sql).isEqualTo("SQL_KEY_NOT_COVERED");
+            assertThat(error.path("message").asText()).contains("查询字段中没有覆盖主键或者唯一索引所有字段");
+        }
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void rejectsForeignMissingDuplicateOrDifferentFieldsWithTheSideAndName() throws Exception {
+        for (String invalid : List.of("select tenant,id,amount as extra from acct",
+                "select a.tenant,a.id,d.extra from acct a join detail d on d.id=a.id",
+                "select tenant,id,extra from acct")) {
+            var error = request("create",400,body(invalid,invalid));
+            assertThat(error.path("code").asText()).as(invalid).isEqualTo("SQL_FIELD_NOT_FOUND");
+            assertThat(error.path("message").asText()).contains("源", "查询字段", "表中不存在").containsIgnoringCase("extra");
+        }
+        String mismatch = "select id,tenant,posted from acct";
+        var error = request("create",400,body(SELECT,mismatch));
+        assertThat(error.path("code").asText()).isEqualTo("SQL_FIELDS_MISMATCH");
+        assertThat(error.path("message").asText()).contains("源 SQL", "目标 SQL", "查询字段不一致","AMOUNT","POSTED");
+        String duplicate = "select id,tenant,id as \"id\" from acct";
+        assertThat(request("preview",400,body(duplicate,duplicate)).path("message").asText()).contains("重复");
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void validatesBothActualDatabasesAndPreservesSavedAggregateOnExplainError() throws Exception {
+        request("create",201,body(SELECT,SELECT));
+        origin.execute("alter table acct add column only_on_source int");
+        String sameSql = SELECT+" where only_on_source=1";
+        var error = request("edit",400,body(sameSql,sameSql,field("TENANT",true),field("ID",true)));
+        assertThat(error.path("message").asText()).contains("目标", "EXPLAIN").containsIgnoringCase("only_on_source");
+        assertThat(error.toString()).doesNotContain("jdbc:", "org.h2.", "SELECT * FROM (", "SQL statement:");
+        assertThat(meta.queryForObject("select ORIG_SQL from TSS_BCOMP_TABLE_SQL_NEW",String.class))
+            .isEqualTo("("+SELECT+") orig");
+        assertThat(meta.queryForObject("select count(*) from TSS_BCOMP_FIELD_NEW",Integer.class)).isEqualTo(3);
+        assertThat(reloads).hasValue(1);
+    }
+
+    @Test void acceptsAxonShellMainStarJoinsExistsAndDatePlaceholder() throws Exception {
+        String template = "(select result_q.\"TENANT\" as \"tenant\", result_q.\"ID\" as \"id\" from (\n"
+            +"select a.tenant,a.id from acct a join detail d on a.id=d.id "
+            +"where exists(select 1 from detail x where x.id=a.id) and '${HDRQ}'='20261214'\n) result_q) ";
+        var saved=request("create",201,body(template+"orig",template+"dest")).path("configuration");
+        assertThat(saved.at("/tableSql/origSql").asText()).isEqualTo(template+"orig");
+        assertThat(saved.path("fields")).hasSize(2);
+        String star="select a.* from acct a join detail d on a.id=d.id";
+        assertThat(request("preview",200,body(star,star)).path("fields")).hasSize(6);
+        var table=request("preview",200,body("acct","acct"));
+        assertThat(table.path("fields")).hasSize(6);
+    }
+
+    @Test void completeUniqueIndexHonorsAllColumnsAndPersistsTheChoiceInBackfillOrder() throws Exception {
+        origin.execute("create unique index ux_posted on acct(posted,amount)");
+        String projected = "select amount, posted, ref_no from acct";
+        var options = request("preview",200,body(projected,projected)).path("keyOptions");
+        assertThat(options).hasSize(2);
+        assertThat(options.at("/0/columns").toString()).isEqualTo("[\"POSTED\",\"AMOUNT\"]");
+        String partial = "select posted from acct";
+        assertThat(request("create",400,body(partial,partial)).path("code").asText()).isEqualTo("SQL_KEY_NOT_COVERED");
+        var data = body(projected,"select ref_no, amount, posted from acct", field("amount",true),field("posted",true));
+        request("create",201,data);
+        var bytes = new TssConfigurationExporter(meta.getDataSource(),30,100).export();
+        var payload = new String(bytes,java.nio.charset.StandardCharsets.UTF_8).split("'")[1];
+        var row = JSON.readTree(java.util.Base64.getDecoder().decode(payload));
+        assertThat(row.at("/fields/0/key").asBoolean()).isTrue();
+        assertThat(row.at("/fields/1/key").asBoolean()).isTrue();
+        assertThat(row.at("/fields/2/key").asBoolean()).isFalse();
+        assertThat(row.at("/fields/2/newIndex").asInt()).isEqualTo(1);
+        assertThat(row.path("origSql").asText()).isEqualTo("("+projected+") orig");
+    }
+
+    @Test void zeroRowMetadataDoesNotEvaluateBusinessRows() throws Exception {
+        origin.execute("insert into acct(tenant,id,amount) values(1,1,0)");
+        target.execute("insert into acct(tenant,id,amount) values(1,1,0)");
+        String query = "select tenant, id, 1/amount as amount from acct";
+        assertThat(request("create",201,body(query,query)).at("/configuration/fields")).hasSize(3);
+    }
+
+    @Test void errorsDoNotExposeLiteralValuesOrConnectionInformation() throws Exception {
+        String query = "select tenant,id,'private-value' from acct";
+        var response = request("preview",400,body(query,query));
+        assertThat(response.toString()).doesNotContain("private-value");
+        var diagnostic = ConfigurationSqlInspector.diagnostic(new java.sql.SQLException(
+            "invalid field amount jdbc:mysql://example:9000/db?password=abc token=secret\nSQL statement: SELECT * FROM acct"));
+        assertThat(diagnostic).contains("amount").doesNotContain("example","jdbc:","abc","secret","SELECT");
+        meta.update("update TSS_BCOMP_DATABASE_CONFIG_NEW set DATABASE_URL='jdbc:missing:private-server', DATABASE_PASSWORD='secret' where DATABASE_ID=2");
+        assertThat(request("create",400,body(SELECT,SELECT)).toString())
+            .contains("SQL_DATABASE_UNAVAILABLE","目标").doesNotContain("jdbc:","private-server","secret");
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void changedDatabaseCannotBeWrittenAfterAnEarlierSuccessfulCheck() throws Exception {
+        var repository=new ConfigurationRepository(meta.getDataSource(),30);
+        var analyzer=new ConfigurationSqlAnalyzer(repository);
+        var checked=analyzer.inspect(JSON.readValue(body(SELECT,SELECT),ConfigurationCommand.class));
+        meta.update("update TSS_BCOMP_DATABASE_CONFIG_NEW set DATABASE_USER='another_user' where DATABASE_ID=2");
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> analyzer.verifyConnections(checked))
+            .isInstanceOf(cn.sunline.tss.compare.api.ApiException.class).hasMessageContaining("数据库连接已变更");
+    }
+
+    @Test void rejectsOtherStatementsBeforeConnectingOrChangingData() throws Exception {
+        for(String sql : List.of("explain analyze "+SELECT, "update acct set amount=0", SELECT+"; delete from acct",
+            "select tenant,id into backup from acct",SELECT+" for update",
+            "with d as (delete from acct returning *) select * from d")) {
+            var reply=request("create",400,body(sql,SELECT,field("ID",true)));
+            assertThat(reply.path("code").asText()).as(sql).isEqualTo("INVALID_CONFIGURATION_SQL");
+        }
+        assertThat(reloads).hasValue(0);
+    }
+}

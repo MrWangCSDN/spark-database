@@ -1,5 +1,6 @@
 package cn.sunline.tss.compare.configuration;
 
+import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.api.PageResult;
 import cn.sunline.tss.compare.metadata.MetadataSqlDialect;
 import cn.sunline.tss.compare.result.FullArchiveCleanup;
@@ -88,6 +89,16 @@ public class ConfigurationRepository {
 
     boolean inUse(long index){Integer count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_TASK_NEW WHERE BCOMP_INDEX=? AND TASK_STATE IN ('1','2')",Integer.class,index);return count!=null&&count>0;}
     boolean databasesExist(long oldId,long newId){Integer count=jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID IN (?,?)",Integer.class,oldId,newId);return count!=null&&count==(oldId==newId?1:2);}
+    Database database(long id) {
+        var rows=jdbc.query("""
+            SELECT DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION,DATABASE_GENERATERKEY
+            FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID=?
+            """, (rs,n) -> new Database(rs.getString(1),rs.getString(2),rs.getString(3),
+                rs.getString(4),rs.getString(5),rs.getString(6)),id);
+        if(rows.isEmpty()) throw cn.sunline.tss.compare.api.ApiException.badRequest("INVALID_CONFIGURATION","数据库连接不存在");
+        return rows.get(0);
+    }
+
     void updateSampleLimit(long index,Integer limit) {
         transaction.executeWithoutResult(tx->{
             jdbc.queryForList("SELECT BCOMP_INDEX FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2' FOR UPDATE",Long.class,index);

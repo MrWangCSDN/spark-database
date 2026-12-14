@@ -1,0 +1,118 @@
+package cn.sunline.tss.compare.configuration;
+
+import cn.sunline.tss.compare.Database;
+import cn.sunline.tss.compare.api.ApiException;
+import cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.KeyOption;
+import cn.sunline.tss.compare.configuration.ConfigurationSqlInspector.Column;
+import cn.sunline.tss.compare.configuration.ConfigurationSqlInspector.Side;
+
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
+
+import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
+
+final class ConfigurationSqlAnalyzer {
+    private final ConfigurationRepository repository;
+
+    ConfigurationSqlAnalyzer(ConfigurationRepository repository) {
+        this.repository = repository;
+    }
+
+    record Checked(ConfigurationSqlAnalysis analysis, TableSqlConfiguration sql, Database origin, Database target) {}
+
+    Checked inspect(ConfigurationCommand command) {
+        if (command==null || command.tableSql()==null)
+            throw ApiException.badRequest("INVALID_CONFIGURATION","请填写两侧数据库和 SQL");
+        var sql = command.tableSql();
+        if (sql.origDatabaseId()<=0 || sql.destDatabaseId()<=0 || sql.origSql()==null || sql.origSql().isBlank()
+                || sql.destSql()==null || sql.destSql().isBlank())
+            throw ApiException.badRequest("INVALID_CONFIGURATION","请填写两侧数据库和 SQL");
+        var previous = existingFields(command.fields());
+        var sourceQuery = ConfigurationQuery.parse(sql.origSql(),true);
+        var targetQuery = ConfigurationQuery.parse(sql.destSql(),false);
+        var origin = repository.database(sql.origDatabaseId());
+        var target = repository.database(sql.destDatabaseId());
+        var source = ConfigurationSqlInspector.inspect(origin,sourceQuery,true);
+        var destination = ConfigurationSqlInspector.inspect(target,targetQuery,false);
+        if (!source.columns().keySet().equals(destination.columns().keySet())) {
+            throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询语句不一致或者查询字段不一致。源端独有 "
+                +difference(source,destination)+"，目标端独有 "+difference(destination,source));
+        }
+
+        var fields = new ArrayList<FieldRule>();
+        var labels = new HashMap<String,String>();
+        for (var entry : source.columns().entrySet()) {
+            String name = entry.getKey();
+            var column = entry.getValue();
+            var destColumn = destination.columns().get(name);
+            if (!source.projections().get(name).equals(destination.projections().get(name))
+                    && !source.projections().get(name).isEmpty() && !destination.projections().get(name).isEmpty()) {
+                throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询字段不一致，请检查 "+column.label()+" 对应的主表字段");
+            }
+            if (column.label().length()>100 || !column.label().matches("[A-Za-z_][A-Za-z0-9_$]*"))
+                throw ApiException.badRequest("INVALID_FIELD","字段英文名必须是 100 字符以内的英文标识符，请检查 "+column.label());
+            var field = rule(column,destColumn,previous.get(name));
+            fields.add(field);
+            labels.put(name,field.name());
+        }
+        var options = candidates(source,destination,labels);
+        if (options.isEmpty()) throw ApiException.badRequest("SQL_KEY_NOT_COVERED",
+            "查询字段中没有覆盖主键或者唯一索引所有字段，请在两侧直接查询主表 "+source.table()+" 的一组完整键列");
+        var result = options.size()==1 ? ConfigurationSqlAnalysis.withKeys(fields,options.get(0).columnSet()) : List.copyOf(fields);
+        var analysis = new ConfigurationSqlAnalysis(source.table(),destination.table(),result,options);
+        var stored = new TableSqlConfiguration(sql.origDatabaseId(),sql.destDatabaseId(),sourceQuery.stored(),
+            targetQuery.stored(),sql.recordQuery());
+        return new Checked(analysis,stored,origin,target);
+    }
+
+    void verifyConnections(Checked checked) {
+        if (!checked.origin().equals(repository.database(checked.sql().origDatabaseId()))
+                || !checked.target().equals(repository.database(checked.sql().destDatabaseId()))) {
+            throw ApiException.conflict("CONFIGURATION_DATABASE_CHANGED","校验期间数据库连接已变更，请重新保存");
+        }
+    }
+
+    private static Map<String,FieldRule> existingFields(List<FieldRule> fields) {
+        var byName = new HashMap<String,FieldRule>();
+        if (fields==null) return byName;
+        for (var field : fields) {
+            if (field==null || field.name()==null || field.name().isBlank())
+                throw ApiException.badRequest("INVALID_FIELD","字段名称不合法");
+            if (byName.putIfAbsent(canonical(field.name()),field)!=null)
+                throw ApiException.badRequest("DUPLICATE_FIELD_NAME","字段英文名必须唯一（不区分大小写）");
+        }
+        return byName;
+    }
+
+    private static String difference(Side left, Side right) {
+        return left.columns().entrySet().stream().filter(e -> !right.columns().containsKey(e.getKey()))
+            .map(e -> e.getValue().label()).limit(12).collect(Collectors.joining(", ","[","]"));
+    }
+
+    private static FieldRule rule(Column source, Column target, FieldRule previous) {
+        // FIELD_TYPE is a Spark comparison mode, not a JDBC type. Match new Axon fields.
+        if (previous==null) return new FieldRule(source.label(),"1",source.label(),source.position(),
+            target.position(),"0","0",null,"0",null,"0");
+        return new FieldRule(previous.name().trim(),previous.type(),previous.memo(),source.position(),target.position(),
+            "0",previous.enumFlag(),previous.enumIndex(),"0",previous.ignoreValue(),previous.ignoreFlag());
+    }
+
+    private static List<KeyOption> candidates(Side source, Side target, Map<String,String> labels) {
+        var result = new ArrayList<KeyOption>();
+        var seen = new HashSet<Set<String>>();
+        for (var key : source.keys()) {
+            var columns = key.columnSet();
+            if (columns.size()!=key.columns().size() || !columns.stream().allMatch(name ->
+                    name.equals(source.projections().get(name)) && name.equals(target.projections().get(name)))) continue;
+            if (!seen.add(columns)) continue; // Many drivers report the primary key's backing index as unique too.
+            result.add(new KeyOption(key.type(),key.name(),key.columns().stream()
+                .map(name -> labels.get(canonical(name))).toList()));
+        }
+        return List.copyOf(result);
+    }
+}

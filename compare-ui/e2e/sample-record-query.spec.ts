@@ -579,8 +579,10 @@ test('saves a full key mapping for one side and leaves the other side on auto-de
     const url = new URL(route.request().url())
     if (url.pathname === '/api/configurations/8' && route.request().method() === 'PUT') {
       const payload = route.request().postDataJSON() as ConfigurationDetail
-      saved.push(payload)
-      return route.fulfill({ json: { configuration: payload, saved: true, cacheRefreshed: true } })
+      // A direct save now asks the service to derive the only complete key (ID, BRANCH).
+      const stored = { ...payload, fields: configuration.fields }
+      saved.push(stored)
+      return route.fulfill({ json: { configuration: stored, saved: true, cacheRefreshed: true } })
     }
     if (url.pathname === '/api/configurations/8') return route.fulfill({ json: saved.at(-1) ?? configuration })
     if (url.pathname === '/api/configuration-options') return route.fulfill({ json: { states: ['1'], enums: [], ignoreValues: [] } })

@@ -27,7 +27,11 @@ class ConfigurationIdentityImportTest {
         var source=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";DB_CLOSE_DELAY=-1","sa","");
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
         jdbc=new JdbcTemplate(source);
-        jdbc.update("INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID) VALUES(1),(2)");
+        jdbc.execute("CREATE TABLE a(ID INT PRIMARY KEY,a int,b int)");
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION)
+            VALUES(1,'old',?,'sa','','org.h2.Driver','0'),(2,'new',?,'sa','','org.h2.Driver','0')
+            """,source.getUrl(),source.getUrl());
         mvc=MockMvcBuilders.standaloneSetup(new ConfigurationController(new ConfigurationService(new ConfigurationRepository(source,30),()->{})))
             .setControllerAdvice(new ApiExceptionHandler()).build();
     }

@@ -17,6 +17,13 @@ export interface TableSqlConfiguration {
   recordQuery?: RecordQueryConfiguration | null
 }
 export interface FieldRule { name: string; type: string; memo: string; oldIndex: number; newIndex: number; indexFlag: string; enumFlag: string; enumIndex: number | null; partitionFlag: string; ignoreValue: string | null; ignoreFlag: string }
+export interface KeyOption { type: 'PRIMARY_KEY' | 'UNIQUE_INDEX'; name: string; columns: string[] }
+export interface ConfigurationSqlAnalysis {
+  sourceTable: string
+  targetTable: string
+  fields: FieldRule[]
+  keyOptions: KeyOption[]
+}
 export interface ConfigurationDetail { basic: BasicConfiguration; tableSql: TableSqlConfiguration; fields: FieldRule[] }
 export interface ConfigurationSaveResult { configuration: ConfigurationDetail; saved: boolean; cacheRefreshed: boolean; warning?: string | null; storageWarning?: string | null }
 export interface FullStorage { full: boolean; tableName: string | null; ready: boolean; message: string | null }
@@ -26,7 +33,7 @@ export interface ConfigurationOptions { fieldMatchByName?: boolean; states: stri
 export interface DatabaseSummary { databaseId: number; databaseName: string | null; url: string; user: string; driver: string; encryption: string; passwordConfigured: boolean }
 export interface DatabaseSaveRequest { databaseId: number; databaseName: string; url: string; user: string; driver: string; encryption: string; newPassword: string | null }
 export interface DatabaseConnectionTestResult { success: boolean; databaseProduct: string; databaseVersion: string; elapsedMs: number }
-export interface ApiError { code: string; message: string; traceId: string }
+export interface ApiError { code: string; message: string; traceId: string; analysis?: ConfigurationSqlAnalysis }
 
 export type BatchScope = 'ALL' | 'SELECTED' | 'FAILED'
 export type BatchTaskStatus = 'ALL' | 'WAITING' | 'RUNNING' | 'CONSISTENT' | 'DIFFERENCE' | 'FAILED' | 'CANCELLED' | 'OTHER'
