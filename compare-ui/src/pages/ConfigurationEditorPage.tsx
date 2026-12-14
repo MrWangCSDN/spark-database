@@ -59,7 +59,7 @@ export function ConfigurationEditorPage() {
   const requestFailed = (error: Error) => {
     if (error instanceof RequestError && error.code === 'BUSINESS_KEY_SELECTION_REQUIRED' && error.analysis) {
       applyAnalysis(error.analysis)
-    } else if (error instanceof RequestError && (error.code.startsWith('SQL_') ||
+    } else if (error instanceof RequestError && (error.code?.startsWith('SQL_') ||
       ['INVALID_BUSINESS_KEY', 'CONFIGURATION_DATABASE_CHANGED', 'INVALID_CONFIGURATION_SQL', 'DUPLICATE_FIELD_NAME'].includes(error.code))) {
       invalidateAnalysis()
     }
@@ -97,7 +97,8 @@ export function ConfigurationEditorPage() {
       if (result.saved) {
         // The server is authoritative even on a direct save without an earlier preview.
         if (result.configuration.fields) {
-          setModel(current => ({ ...current, fields: result.configuration.fields, tableSql: result.configuration.tableSql }))
+          setModel(current => ({ ...current, fields: result.configuration.fields, tableSql: result.configuration.tableSql,
+            basic: { ...current.basic, sourceTableName: result.configuration.basic.sourceTableName } }))
         }
         setStale(false)
         setSaved(!settingError)
@@ -182,7 +183,7 @@ export function ConfigurationEditorPage() {
       <span>{validation}</span>{bindingConflict && <Link className="row-link" to={`/difference-rules?configurationId=${index}`}>查看并解绑差异规则</Link>}
     </div>}
     <fieldset className="configuration-fields" disabled={busy}>
-    <section className="section-block" aria-label="基本信息"><div className="section-heading"><div><h2>基本信息</h2><p>按全部主键字段 HASH 分区；运行前根据两侧数据量自动计算实际分区数，不超过本表上限，默认 64。</p></div></div><div className="editor-grid"><label>配置编号<input type="number" min="1" disabled={!creating} value={model.basic.bcompIndex || ''} onChange={e => basic({ bcompIndex: Number(e.target.value) })} /></label><label>固定配置标识<input maxLength={100} disabled={!creating} value={model.basic.name} onChange={e => basic({ name: e.target.value })} /></label><label>配置名称<input maxLength={200} value={model.basic.configurationName ?? model.basic.name} onChange={e => basic({ configurationName: e.target.value })} /></label><label>真实表名<input maxLength={256} readOnly={!creating} value={model.basic.sourceTableName ?? model.basic.name} onChange={e => basic({ sourceTableName: e.target.value })} /></label><label>所属模块<input value={model.basic.module} onChange={e => basic({ module: e.target.value })} /></label><label>状态<select value={model.basic.state} onChange={e => basic({ state: e.target.value })}><option value="">请选择</option>{options.data?.states.map(value => <option key={value}>{value}</option>)}</select></label><label>时点<input value={model.basic.timeNode} onChange={e => basic({ timeNode: e.target.value })} /></label><label>日期模式<select value={model.basic.dateMode ?? ''} onChange={e => basic({ dateMode: e.target.value || null })}><option value="">未指定</option><option value="1">1 · 同日</option><option value="2">2 · 指定核验日期</option></select></label>
+    <section className="section-block" aria-label="基本信息"><div className="section-heading"><div><h2>基本信息</h2><p>按全部业务键字段 HASH 分区；运行前根据两侧数据量自动计算实际分区数，不超过本表上限，默认 64。</p></div></div><div className="editor-grid"><label>配置编号<input type="number" min="1" disabled={!creating} value={model.basic.bcompIndex || ''} onChange={e => basic({ bcompIndex: Number(e.target.value) })} /></label><label>固定配置标识<input maxLength={100} disabled={!creating} value={model.basic.name} onChange={e => basic({ name: e.target.value })} /></label><label>配置名称<input maxLength={200} value={model.basic.configurationName ?? model.basic.name} onChange={e => basic({ configurationName: e.target.value })} /></label><label>真实表名<input maxLength={256} readOnly={!creating} placeholder="按源 SQL 主表自动填写" value={model.basic.sourceTableName ?? analysis?.sourceTable ?? ''} onChange={e => basic({ sourceTableName: e.target.value })} /></label><label>所属模块<input value={model.basic.module} onChange={e => basic({ module: e.target.value })} /></label><label>状态<select value={model.basic.state} onChange={e => basic({ state: e.target.value })}><option value="">请选择</option>{options.data?.states.map(value => <option key={value}>{value}</option>)}</select></label><label>时点<input value={model.basic.timeNode} onChange={e => basic({ timeNode: e.target.value })} /></label><label>日期模式<select value={model.basic.dateMode ?? ''} onChange={e => basic({ dateMode: e.target.value || null })}><option value="">未指定</option><option value="1">1 · 同日</option><option value="2">2 · 指定核验日期</option></select></label>
       <label>最大 HASH 分区数<input type="number" min="1" max="256" step="1" required value={model.basic.maxPartitionNum ?? ''} onChange={e => basic({ maxPartitionNum: e.target.value === '' ? null : Number(e.target.value) })} onInvalid={() => setValidation(partitionLimitError)} /></label>
       <div className={sampleMode === 'full' || savedSampleLimit === -1 ? 'full-storage-setting span-2' : 'full-storage-setting'}>
         <label>差异明细保存方式<select value={sampleMode} aria-describedby={sampleMode === 'full' ? 'full-storage-policy' : undefined}

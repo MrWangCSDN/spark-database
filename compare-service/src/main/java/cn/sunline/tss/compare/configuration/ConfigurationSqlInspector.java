@@ -22,7 +22,7 @@ final class ConfigurationSqlInspector {
     static final int TIMEOUT_SECONDS = 10;
 
     record Column(String label, int position) {}
-    record Side(String table, Map<String,Column> columns, Map<String,String> projections, List<KeyOption> keys) {}
+    record Side(String table, Map<String,Column> columns, Map<String,ConfigurationQuery.Projection> projections, List<KeyOption> keys) {}
 
     static Side inspect(Database database, ConfigurationQuery query, boolean readKeys) {
         JdbcCurrentSchemaPolicy.requireValid(database.url(),database.driver());
@@ -43,13 +43,14 @@ final class ConfigurationSqlInspector {
             try {
                 explain(connection, query, oracle);
                 var main = columns(connection, "SELECT * FROM "+query.table().getFullyQualifiedName(), query);
-                var projections = query.projections(main.values().stream().map(Column::label).toList());
+                var identifier = ConfigurationQuery.identifiers(metadata);
+                var projections = query.projections(main.values().stream().map(Column::label).toList(),identifier);
                 var output = columns(connection,query.statement(),query);
                 if (!projections.keySet().equals(output.keySet())) {
                     throw ApiException.badRequest("INVALID_CONFIGURATION_SQL",query.side()+" SQL 返回字段与解析结果不一致，请明确指定查询字段");
                 }
                 String table = unquote(query.table().getName());
-                List<KeyOption> keys = readKeys ? ConfigurationTableKeys.read(connection,query,product,mysql) : List.of();
+                List<KeyOption> keys = readKeys ? ConfigurationTableKeys.read(connection,query,product,mysql,identifier) : List.of();
                 return new Side(table, output, projections, keys);
             } finally {
                 connection.rollback();

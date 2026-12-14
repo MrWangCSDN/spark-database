@@ -69,12 +69,13 @@ public class ConfigurationService {
     private ConfigurationSaveResult save(Long index, ConfigurationCommand command) {
         validateBasic(command);
         if (command.fields()!=null) validateFieldInputs(command.fields());
-        if (index!=null) checkEditable(index,command);
+        var current=index==null ? null : checkEditable(index,command);
 
         // Do not block task creation or other configuration changes during business database I/O.
         var checked=sqlAnalyzer.inspect(command);
+        var basic=sourceIdentity(command.basic(),current,checked.analysis().sourceTable());
         var selected=checked.analysis().selectedFields(command.fields()==null ? List.of() : command.fields());
-        var prepared=new ConfigurationCommand(command.basic(),checked.sql(),selected);
+        var prepared=new ConfigurationCommand(basic,checked.sql(),selected);
         return cn.sunline.tss.compare.ControlPlaneLock.call(() -> {
             sqlAnalyzer.verifyConnections(checked);
             if (index==null) return createLocked(prepared,null);
@@ -90,11 +91,33 @@ public class ConfigurationService {
         if(repository.find(command.basic().bcompIndex())!=null)throw ApiException.conflict("CONFIGURATION_ID_CONFLICT","核对配置编号已存在");
         repository.insert(command,copySource);return finish(command.basic().bcompIndex());
     }
-    private void checkEditable(long index,ConfigurationCommand command) {
+    private static BasicConfiguration sourceIdentity(BasicConfiguration basic,ConfigurationDetail current,String source) {
+        String declared=current==null ? null : current.basic().sourceTableName();
+        if (blank(declared)) declared=basic.sourceTableName();
+        if (blank(declared)) return basic.withSourceTable(source);
+        String name=ConfigurationQuery.unquote(declared.substring(declared.lastIndexOf('.')+1).trim());
+        if (!source.equalsIgnoreCase(name)) {
+            // Older imports used the configuration code as a fallback, even for a suffixed code.
+            if (current!=null && declared.equals(current.basic().name())) {
+                String original=current.tableSql().origSql();
+                if (!blank(original)) {
+                    var previous=ConfigurationQuery.parse(original,true);
+                    if (source.equalsIgnoreCase(ConfigurationQuery.unquote(previous.table().getName())))
+                        return basic.withSourceTable(declared);
+                }
+            }
+            throw ApiException.badRequest("SQL_SOURCE_TABLE_MISMATCH",
+                "源 SQL 主表 "+source+" 与登记的真实表 "+declared+" 不一致，请检查 FROM 首表和配置标识");
+        }
+        return basic.withSourceTable(declared);
+    }
+
+    private ConfigurationDetail checkEditable(long index,ConfigurationCommand command) {
         var current=find(index);
         if(repository.inUse(index))throw ApiException.conflict("CONFIGURATION_IN_USE","核对配置正被等待或运行任务引用");
         if(!java.util.Objects.equals(current.basic().name(),command.basic().name()))throw ApiException.conflict("CONFIGURATION_CODE_IMMUTABLE","固定配置标识不可修改，请编辑配置名称或创建新配置");
-        if(command.basic().sourceTableName()!=null && current.basic().sourceTableName()!=null && !java.util.Objects.equals(current.basic().sourceTableName(),command.basic().sourceTableName()))throw ApiException.conflict("CONFIGURATION_SOURCE_IMMUTABLE","真实来源表不可修改，请创建新配置");
+        if(command.basic().sourceTableName()!=null && !blank(current.basic().sourceTableName()) && !java.util.Objects.equals(current.basic().sourceTableName(),command.basic().sourceTableName()))throw ApiException.conflict("CONFIGURATION_SOURCE_IMMUTABLE","真实来源表不可修改，请创建新配置");
+        return current;
     }
 
     public ConfigurationSaveResult updateSampleLimit(long index,Integer limit) {

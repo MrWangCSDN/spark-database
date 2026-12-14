@@ -285,6 +285,24 @@ const unique = { type: 'UNIQUE_INDEX', name: 'UX_REF', columns: ['REF_NO'] }
 const alternatives = { sourceTable: 'ACCT', targetTable: 'ACCT', fields: parsedFields, keyOptions: [primary, unique] }
 const oneKey = { ...alternatives, keyOptions: [primary], fields: parsedFields.map((f, index) => ({ ...f, indexFlag: index < 2 ? '1' : '0' })) }
 
+test('a new suffixed configuration shows the actual SQL source table instead of using its code', async () => {
+  const user = userEvent.setup()
+  server.use(http.post('/api/configurations/analyze-sql', () => HttpResponse.json(oneKey)))
+  renderPage(<ConfigurationEditorPage />, '/configurations/new')
+  await user.type(screen.getByLabelText('固定配置标识'), 'ACCT_1')
+  await screen.findAllByRole('option', { name: /1 · 核心旧库/ })
+  await user.selectOptions(screen.getByLabelText('数据库 A'), '1')
+  await user.selectOptions(screen.getByLabelText('数据库 B'), '2')
+  await user.type(screen.getByLabelText('核心旧库 SQL'), 'select * from acct')
+  await user.type(screen.getByLabelText('核心新库 SQL'), 'select * from acct')
+  await user.click(screen.getByRole('button', { name: '解析 SQL' }))
+  expect(await screen.findByText(/已自动勾选主键/)).toBeVisible()
+  expect(screen.getByLabelText('真实表名')).toHaveValue('ACCT')
+  expect(screen.getByLabelText('固定配置标识')).toHaveValue('ACCT_1')
+  await user.clear(screen.getByLabelText('核心旧库 SQL'))
+  expect(screen.getByLabelText('真实表名')).toHaveValue('')
+})
+
 test('direct save can start with no fields and displays the complete auto-selected key from the server', async () => {
   const user = userEvent.setup()
   const stored = { ...nameModeConfiguration, fields: oneKey.fields }

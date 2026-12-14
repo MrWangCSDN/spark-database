@@ -2,6 +2,9 @@ package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.database.ReadOnlySql;
+import net.sf.jsqlparser.expression.AnalyticExpression;
+import net.sf.jsqlparser.expression.Expression;
+import net.sf.jsqlparser.expression.ExpressionVisitorAdapter;
 import net.sf.jsqlparser.schema.Column;
 import net.sf.jsqlparser.schema.Table;
 import net.sf.jsqlparser.statement.select.AllColumns;
@@ -9,12 +12,19 @@ import net.sf.jsqlparser.statement.select.AllTableColumns;
 import net.sf.jsqlparser.statement.select.FromItem;
 import net.sf.jsqlparser.statement.select.ParenthesedSelect;
 import net.sf.jsqlparser.statement.select.PlainSelect;
+import net.sf.jsqlparser.statement.select.Select;
 
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
@@ -69,28 +79,45 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
         return text;
     }
 
-    /** Trace result_q and other projection layers so an expression or a joined column cannot impersonate a key. */
-    Map<String,String> projections(List<String> physical) {
-        var columns = new LinkedHashMap<String,String>();
-        for (String name : physical) add(columns, name, canonical(name));
-        var result = project(select, columns);
+    static UnaryOperator<String> identifiers(DatabaseMetaData metadata) throws SQLException {
+        boolean upper=metadata.storesUpperCaseIdentifiers();
+        boolean lower=metadata.storesLowerCaseIdentifiers();
+        return name -> {
+            if (name.startsWith("\"") || name.startsWith("`")) return unquote(name);
+            if (upper) return name.toUpperCase(Locale.ROOT);
+            if (lower) return name.toLowerCase(Locale.ROOT);
+            return name;
+        };
+    }
+
+    /** Keep comparison by result label separate from physical column ownership and key eligibility. */
+    record Projection(String direct, Set<String> inputs) {}
+
+    Map<String,Projection> projections(List<String> physical, UnaryOperator<String> identifier) {
+        var columns = new LinkedHashMap<String,Projection>();
+        for (String name : physical) {
+            String key=canonical(name);
+            add(columns, name, new Projection(key,Set.of(key)));
+        }
+        var result = project(select, columns, identifier);
         for (String label : result.keySet()) {
             if (!columns.containsKey(label)) throw unknown(label);
         }
         return result;
     }
 
-    // A blank value means the result is a computed value with no direct physical column.
-    private Map<String,String> project(PlainSelect layer, Map<String,String> physical) {
+    private Map<String,Projection> project(PlainSelect layer, Map<String,Projection> physical,
+                                           UnaryOperator<String> identifier) {
         FromItem main = layer.getFromItem();
         var input = main instanceof ParenthesedSelect nested
-            ? project((PlainSelect)nested.getSelect(), physical) : physical;
-        var result = new LinkedHashMap<String,String>();
+            ? project((PlainSelect)nested.getSelect(), physical, identifier) : physical;
+        var result = new LinkedHashMap<String,Projection>();
+        var resolver = new ProjectionResolver(layer,input,identifier);
         for (var item : layer.getSelectItems()) {
             var expression = item.getExpression();
             if (expression instanceof AllColumns) {
                 if (expression instanceof AllTableColumns star) {
-                    if (!belongs(star.getTable(),main)) throw unknown(star.toString());
+                    if (!resolver.belongs(star.getTable())) throw unknown(star.toString());
                 } else if (layer.getJoins()!=null && !layer.getJoins().isEmpty()) {
                     throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",side+" SQL 多表查询请使用主表别名.* 或逐列指定主表字段");
                 }
@@ -98,28 +125,90 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
                 continue;
             }
             String label = item.getAlias()==null ? null : unquote(item.getAlias().getName());
-            String direct = "";
             if (expression instanceof Column column) {
-                String name = unquote(column.getColumnName());
-                if (!belongs(column.getTable(),main) || !input.containsKey(canonical(name))) throw unknown(column.toString());
-                direct = input.get(canonical(name));
-                if (label==null) label = name;
+                if (label==null) label = unquote(column.getColumnName());
+                add(result,label,resolver.resolve(column));
+            } else {
+                if (label==null) throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",
+                    side+" SQL 查询字段在表中不存在，计算列请使用主表字段名作为别名");
+                add(result,label,resolver.expression(expression));
             }
-            if (label==null) throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",
-                side+" SQL 查询字段在表中不存在，计算列请使用主表字段名作为别名");
-            add(result,label,direct);
         }
         return result;
     }
 
-    private boolean belongs(Table qualifier, FromItem main) {
-        if (qualifier==null || qualifier.getName()==null) return true;
-        String name = main.getAlias()!=null ? main.getAlias().getName() : ((Table)main).getName();
-        return unquote(name).equalsIgnoreCase(unquote(qualifier.getName()));
+    private final class ProjectionResolver {
+        private final PlainSelect layer;
+        private final Map<String,Projection> input;
+        private final UnaryOperator<String> identifier;
+
+        ProjectionResolver(PlainSelect layer, Map<String,Projection> input, UnaryOperator<String> identifier) {
+            this.layer=layer;
+            this.input=input;
+            this.identifier=identifier;
+        }
+
+        private boolean belongs(Table qualifier) {
+            FromItem main=layer.getFromItem();
+            if (qualifier.getSchemaName()!=null) {
+                if (main.getAlias()!=null || !(main instanceof Table table) || table.getSchemaName()==null
+                        || !identifier.apply(table.getSchemaName()).equals(identifier.apply(qualifier.getSchemaName()))) {
+                    return false;
+                }
+            }
+            String name = main.getAlias()!=null ? main.getAlias().getName() : ((Table)main).getName();
+            return identifier.apply(name).equals(identifier.apply(qualifier.getName()));
+        }
+
+        private Projection resolve(Column column) {
+            String name = canonical(unquote(column.getColumnName()));
+            if (column.getTable()!=null && column.getTable().getName()!=null) {
+                if (!belongs(column.getTable())) throw unknown(column.toString());
+            } else if (layer.getJoins()!=null) {
+                // RIGHT/FULL joins with merged columns can return the other table's value.
+                for (var join : layer.getJoins()) {
+                    if (!(join.isRight() || join.isFull())) continue;
+                    if (join.isNatural() || join.getUsingColumns()!=null && join.getUsingColumns().stream()
+                            .anyMatch(c -> canonical(unquote(c.getColumnName())).equals(name))) {
+                        throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",
+                            side+" SQL 请用主表别名明确指定关联查询中的字段 "+column);
+                    }
+                }
+            }
+            var projection=input.get(name);
+            if (projection==null) throw unknown(column.toString());
+            return projection;
+        }
+
+        private Projection expression(Expression expression) {
+            var references=new HashSet<String>();
+            expression.accept(new ExpressionVisitorAdapter() {
+                @Override public void visit(Column column) {
+                    references.addAll(resolve(column).inputs());
+                }
+
+                @Override public void visit(AllTableColumns all) {
+                    if (!belongs(all.getTable())) throw unknown(all.toString());
+                    input.values().forEach(field -> references.addAll(field.inputs()));
+                }
+
+                @Override public void visit(AnalyticExpression window) {
+                    super.visit(window);
+                    if (window.getPartitionExpressionList()!=null) window.getPartitionExpressionList().accept(this);
+                    if (window.getOrderByElements()!=null)
+                        window.getOrderByElements().forEach(order -> order.getExpression().accept(this));
+                    if (window.getFilterExpression()!=null) window.getFilterExpression().accept(this);
+                }
+
+                @Override public void visit(ParenthesedSelect select) { throw unknown("（标量子查询）"); }
+                @Override public void visit(Select select) { throw unknown("（子查询）"); }
+            });
+            return new Projection(null,Set.copyOf(references));
+        }
     }
 
-    private void add(Map<String,String> result, String label, String direct) {
-        if (result.putIfAbsent(canonical(label),direct)!=null) {
+    private void add(Map<String,Projection> result, String label, Projection projection) {
+        if (result.putIfAbsent(canonical(label),projection)!=null) {
             throw ApiException.badRequest("DUPLICATE_FIELD_NAME",side+" SQL 查询字段重复，请检查字段名或别名 "+label);
         }
     }

@@ -50,8 +50,7 @@ final class ConfigurationSqlAnalyzer {
             String name = entry.getKey();
             var column = entry.getValue();
             var destColumn = destination.columns().get(name);
-            if (!source.projections().get(name).equals(destination.projections().get(name))
-                    && !source.projections().get(name).isEmpty() && !destination.projections().get(name).isEmpty()) {
+            if (!source.projections().get(name).inputs().equals(destination.projections().get(name).inputs())) {
                 throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询字段不一致，请检查 "+column.label()+" 对应的主表字段");
             }
             if (column.label().length()>100 || !column.label().matches("[A-Za-z_][A-Za-z0-9_$]*"))
@@ -108,7 +107,8 @@ final class ConfigurationSqlAnalyzer {
         for (var key : source.keys()) {
             var columns = key.columnSet();
             if (columns.size()!=key.columns().size() || !columns.stream().allMatch(name ->
-                    name.equals(source.projections().get(name)) && name.equals(target.projections().get(name)))) continue;
+                    source.projections().containsKey(name) && name.equals(source.projections().get(name).direct())
+                        && name.equals(target.projections().get(name).direct()))) continue;
             if (!seen.add(columns)) continue; // Many drivers report the primary key's backing index as unique too.
             result.add(new KeyOption(key.type(),key.name(),key.columns().stream()
                 .map(name -> labels.get(canonical(name))).toList()));

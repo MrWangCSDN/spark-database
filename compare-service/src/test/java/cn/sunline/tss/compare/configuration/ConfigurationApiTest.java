@@ -646,8 +646,12 @@ class ConfigurationApiTest {
             .andExpect(jsonPath("$.configurationCount").value(1));
         assertThat(jdbc.queryForObject("SELECT REVISER_NAME FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",String.class)).isEqualTo("张三 O'Brien");
         assertThat(jdbc.queryForObject("SELECT REVISER_USERNAME FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",String.class)).isEqualTo("c-zhangsan");
-        mvc(() -> {}).perform(put("/api/configurations/1").contentType(APPLICATION_JSON).content(valid(1,"HASH_TABLE")))
-            .andExpect(status().isOk());
+        jdbc.execute("CREATE TABLE T(ID INT PRIMARY KEY, UPDATED_AT TIMESTAMP, NOTE VARCHAR(50))");
+        String edited=valid(1,"HASH_TABLE").replace("OLD_SQL","select id, updated_at from T where id > 0")
+            .replace("NEW_SQL","select id, updated_at from T");
+        mvc(() -> {}).perform(put("/api/configurations/1").contentType(APPLICATION_JSON).content(edited))
+            .andExpect(status().isOk())
+            .andExpect(jsonPath("$.configuration.basic.sourceTableName").value("HASH_TABLE"));
         assertThat(jdbc.queryForObject("SELECT REVISER_NAME FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",String.class)).isEqualTo("张三 O'Brien");
         assertThat(jdbc.queryForObject("SELECT REVISER_USERNAME FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",String.class)).isEqualTo("c-zhangsan");
     }

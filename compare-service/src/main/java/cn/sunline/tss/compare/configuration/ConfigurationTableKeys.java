@@ -8,26 +8,38 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
+import java.util.function.UnaryOperator;
 import java.util.TreeMap;
 
-import static cn.sunline.tss.compare.configuration.ConfigurationQuery.unquote;
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlInspector.TIMEOUT_SECONDS;
 
 final class ConfigurationTableKeys {
     private record Relation(String catalog, String schema, String name) {}
 
-    static List<KeyOption> read(Connection connection, ConfigurationQuery query, String product, boolean mysql)
-            throws SQLException {
-        var metadata = connection.getMetaData();
-        var table = relation(connection,metadata,query,mysql);
-        if (!mysql && (product.contains("postgres") || product.contains("gauss"))) return postgresKeys(connection,table);
-        return jdbcKeys(metadata,table);
+    static List<KeyOption> read(Connection connection, ConfigurationQuery query, String product, boolean mysql,
+                                UnaryOperator<String> identifier) throws SQLException {
+        String name = identifier.apply(query.table().getName());
+        String namespace = query.table().getSchemaName();
+        if (namespace!=null) namespace = identifier.apply(namespace);
+        if (!mysql && (product.contains("postgres") || product.contains("gauss"))) {
+            return postgresKeys(connection,namespace,name);
+        }
+        String catalog = connection.getCatalog();
+        if (mysql) {
+            if (namespace!=null) catalog=namespace;
+            namespace=null;
+        } else if (namespace==null) {
+            namespace=connection.getSchema();
+            if (namespace==null || namespace.isBlank()) throw new SQLException("No active schema");
+        }
+        return jdbcKeys(connection.getMetaData(),new Relation(catalog,namespace,name));
     }
 
     // JDBC getIndexInfo includes INCLUDE columns and can return SQL text for expression keys.
     // Use the index attribute position, then map its attnum back to the physical table (which may have dropped columns).
-    private static List<KeyOption> postgresKeys(Connection connection, Relation table) throws SQLException {
+    private static List<KeyOption> postgresKeys(Connection connection, String schema, String table) throws SQLException {
+        // current_schema() can be earlier on the search path than the table the query actually reads.
+        String visibility = schema==null ? "pg_catalog.pg_table_is_visible(t.oid)" : "ns.nspname=?";
         String sql = """
             SELECT idx.relname AS key_name, part.attnum AS key_position, col.attname AS column_name, i.*
             FROM pg_catalog.pg_index i
@@ -36,15 +48,15 @@ final class ConfigurationTableKeys {
             JOIN pg_catalog.pg_class idx ON idx.oid=i.indexrelid
             JOIN pg_catalog.pg_attribute part ON part.attrelid=idx.oid AND part.attnum>0
             JOIN pg_catalog.pg_attribute col ON col.attrelid=t.oid AND col.attnum=i.indkey[part.attnum-1]
-            WHERE ns.nspname=? AND t.relname=? AND i.indisunique AND i.indisvalid AND i.indisready
+            WHERE t.relname=? AND %s AND i.indisunique AND i.indisvalid AND i.indisready
               AND i.indpred IS NULL AND i.indexprs IS NULL AND NOT col.attisdropped
             ORDER BY i.indisprimary DESC, idx.relname, part.attnum
-            """;
+            """.formatted(visibility);
         var grouped = new LinkedHashMap<String,KeyColumns>();
         try (var statement = connection.prepareStatement(sql)) {
             statement.setQueryTimeout(TIMEOUT_SECONDS);
-            statement.setString(1,table.schema());
-            statement.setString(2,table.name());
+            statement.setString(1,table);
+            if (schema!=null) statement.setString(2,schema);
             try (var rows = statement.executeQuery()) {
                 // Older openGauss/PostgreSQL catalogs only expose indnatts.
                 var columns = rows.getMetaData();
@@ -67,24 +79,6 @@ final class ConfigurationTableKeys {
                 keys.add(new KeyOption(key.primary ? "PRIMARY_KEY" : "UNIQUE_INDEX", name, key.columns()));
         });
         return keys;
-    }
-
-    private static Relation relation(Connection connection, DatabaseMetaData metadata, ConfigurationQuery query,
-                                     boolean mysql) throws SQLException {
-        String table = storedName(metadata,query.table().getName());
-        String namespace = query.table().getSchemaName();
-        if (namespace!=null) namespace = storedName(metadata,namespace);
-        if (mysql) return new Relation(namespace==null ? connection.getCatalog() : namespace,null,table);
-        if (namespace==null) namespace = connection.getSchema();
-        if (namespace==null || namespace.isBlank()) throw new SQLException("No active schema");
-        return new Relation(connection.getCatalog(),namespace,table);
-    }
-
-    private static String storedName(DatabaseMetaData metadata, String identifier) throws SQLException {
-        if (!identifier.equals(unquote(identifier))) return unquote(identifier);
-        if (metadata.storesUpperCaseIdentifiers()) return identifier.toUpperCase(Locale.ROOT);
-        if (metadata.storesLowerCaseIdentifiers()) return identifier.toLowerCase(Locale.ROOT);
-        return identifier;
     }
 
     private static List<KeyOption> jdbcKeys(DatabaseMetaData metadata, Relation table) throws SQLException {

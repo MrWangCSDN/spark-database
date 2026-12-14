@@ -221,6 +221,75 @@ class ConfigurationSqlApiTest {
         assertThat(row.path("origSql").asText()).isEqualTo("("+projected+") orig");
     }
 
+    @Test void savesTheSqlSourceIndependentlyOfItsConfigurationSuffixAndRejectsSwitchingTables() throws Exception {
+        var command=(com.fasterxml.jackson.databind.node.ObjectNode)JSON.readTree(body(SELECT,SELECT));
+        var basic=(com.fasterxml.jackson.databind.node.ObjectNode)command.get("basic");
+        basic.remove("sourceTableName");
+        var saved=request("create",201,command.toString()).path("configuration");
+        assertThat(saved.at("/basic/name").asText()).isEqualTo("acct_1");
+        assertThat(saved.at("/basic/sourceTableName").asText()).isEqualToIgnoringCase("acct");
+        var sql=(com.fasterxml.jackson.databind.node.ObjectNode)command.get("tableSql");
+        sql.put("origSql","select id from detail");
+        sql.put("destSql","select id from detail");
+        var error=request("edit",400,command.toString());
+        assertThat(error.path("code").asText()).isEqualTo("SQL_SOURCE_TABLE_MISMATCH");
+        assertThat(error.path("message").asText()).containsIgnoringCase("acct").containsIgnoringCase("detail");
+        assertThat(reloads).hasValue(1);
+        assertThat(meta.queryForObject("select ORIG_SQL from TSS_BCOMP_TABLE_SQL_NEW",String.class)).contains("acct");
+    }
+
+    @Test void rejectsAnExplicitWrongSourceAndAllowsLegacyCodeFallbackOnlyForTheSameTable() throws Exception {
+        String mismatched=body("select id from detail","select id from detail");
+        assertThat(request("create",400,mismatched).path("code").asText()).isEqualTo("SQL_SOURCE_TABLE_MISMATCH");
+        request("create",201,body(SELECT,SELECT));
+        meta.update("update TSS_BCOMP_CONF_NEW set SOURCE_TABLE_NAME=BCOMP_NAME");
+        String legacy=body(SELECT+" where amount>0",SELECT).replace("\"sourceTableName\":\"acct\"","\"sourceTableName\":\"acct_1\"");
+        var saved=request("edit",200,legacy).path("configuration");
+        assertThat(saved.at("/basic/sourceTableName").asText()).isEqualTo("acct_1");
+        var wrong=mismatched.replace("\"sourceTableName\":\"acct\"","\"sourceTableName\":\"acct_1\"");
+        assertThat(request("edit",400,wrong).path("code").asText()).isEqualTo("SQL_SOURCE_TABLE_MISMATCH");
+        assertThat(reloads).hasValue(2);
+    }
+
+    @Test void expressionMustUseTheMainTableEvenIfItsAliasMatchesARealField() throws Exception {
+        String from = " from acct a join detail d on d.id=a.id";
+        String prefix = "select a.tenant, a.id, ";
+        String valid = prefix+"round(a.amount,2) as amount"+from;
+        var good = request("preview",200,body(valid,prefix+"a.amount"+from));
+        assertThat(good.path("fields")).hasSize(3);
+        for (String projection : List.of("upper(d.extra) as ref_no",
+                "case when d.id>0 then a.amount else 0 end as amount",
+                "(select max(x.id) from detail x) as amount")) {
+            String query = prefix+projection+from;
+            var rejected=request("create",400,body(query,query));
+            assertThat(rejected.path("code").asText()).as(query).isEqualTo("SQL_FIELD_NOT_FOUND");
+        }
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void aSharedAliasCannotMaskDifferentPhysicalInputs() throws Exception {
+        String source="select tenant,id,round(amount,2) as amount from acct";
+        String other="select tenant,id,round(id,2) as amount from acct";
+        var error=request("create",400,body(source,other));
+        assertThat(error.path("code").asText()).isEqualTo("SQL_FIELDS_MISMATCH");
+        assertThat(error.path("message").asText()).containsIgnoringCase("amount");
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void joinedColumnsCannotImpersonateMainKeysUsingAnAliasOrMergedOutput() throws Exception {
+        String good="select a.tenant,a.id from acct a join detail d on d.id=a.id";
+        assertThat(request("preview",200,body(good,good)).path("keyOptions")).hasSize(1);
+        String invalid="select a.tenant,\"a\".id from acct a join detail \"a\" on 1=1";
+        assertThat(request("create",400,body(invalid,invalid)).path("code").asText())
+            .isEqualTo("SQL_FIELD_NOT_FOUND");
+        // H2 rejects the unqualified column during EXPLAIN. PostgreSQL resolves it to the right side.
+        String merged="select a.tenant,id from acct a right join detail d using(id)";
+        var error=request("create",400,body(merged,merged));
+        assertThat(error.path("code").asText()).isEqualTo("SQL_EXPLAIN_FAILED");
+        assertThat(error.path("message").asText()).containsIgnoringCase("ambiguous").contains("ID");
+        assertThat(reloads).hasValue(0);
+    }
+
     @Test void zeroRowMetadataDoesNotEvaluateBusinessRows() throws Exception {
         origin.execute("insert into acct(tenant,id,amount) values(1,1,0)");
         target.execute("insert into acct(tenant,id,amount) values(1,1,0)");
