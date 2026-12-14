@@ -8,7 +8,7 @@ import type { ConfigurationDetail } from '../api/types'
 
 const nameModeConfiguration = {
   basic: { bcompIndex: 8, name: '客户余额核对', module: '', memo: '', range: '', timeNode: 'D', state: '1', partitionNum: 1, dateMode: '1' },
-  tableSql: { origDatabaseId: 1, destDatabaseId: 2, origSql: 'select ID, AMOUNT from old_customer', destSql: 'select AMOUNT, ID from new_customer' },
+  tableSql: { origDatabaseId: 1, destDatabaseId: 2, origSql: 'select ID, AMOUNT from old_core.customer', destSql: 'select AMOUNT, ID from new_core.customer' },
   fields: [
     { name: 'ID', type: '1', oldIndex: 37, newIndex: 0, indexFlag: '1' },
     { name: 'AMOUNT', type: '2', oldIndex: 37, newIndex: 0, indexFlag: '0' }
@@ -61,9 +61,9 @@ test('labels configuration editor sections for direct navigation', async () => {
 
 test('names SQL and field positions after the selected database', async () => {
   renderPage(<ConfigurationEditorPage />, '/configurations/8')
-  expect(await screen.findByLabelText('核心旧库 SQL')).toHaveValue('select * from old_customer')
+  expect(await screen.findByLabelText('核心旧库 SQL')).toHaveValue('select * from old_core.customer')
   expect(screen.getByLabelText('核心旧库 字段位置 1')).toHaveValue(1)
-  expect(screen.getByLabelText('核心新库 SQL')).toHaveValue('select * from new_customer')
+  expect(screen.getByLabelText('核心新库 SQL')).toHaveValue('select * from new_core.customer')
   expect(document.body.textContent).not.toMatch(/旧侧|新侧/)
 })
 
@@ -311,7 +311,7 @@ test('direct save can start with no fields and displays the complete auto-select
     http.put('/api/configurations/8', () => HttpResponse.json({ saved: true, configuration: stored, cacheRefreshed: true }))
   )
   renderPage(<ConfigurationEditorPage />, '/configurations/8')
-  await screen.findByDisplayValue('select ID, AMOUNT from old_customer')
+  await screen.findByDisplayValue('select ID, AMOUNT from old_core.customer')
   await user.click(screen.getByRole('button', { name: '保存配置' }))
   expect(await screen.findByDisplayValue('TENANT')).toBeVisible()
   expect(screen.getByLabelText('业务键 1')).toBeChecked()
@@ -378,7 +378,28 @@ test('preview populates rules, clears the selection when SQL or either database 
   error = true
   await user.click(preview)
   expect(await screen.findByRole('alert')).toHaveTextContent('目标 SQL EXPLAIN 校验失败，列 TX_DATE 不存在')
-  expect(sql).toHaveValue('select * from old_customer where id > 0')
+  expect(sql).toHaveValue('select * from old_core.customer where id > 0')
+})
+
+test('explains the main table requirement and keeps both SQL drafts on a table mismatch', async () => {
+  const user = userEvent.setup()
+  const message = '源 SQL 和目标 SQL 主表不一致。源端主表 acct，目标端主表 acct_archive。请检查两侧 FROM 首表。'
+  const original = 'select id from acct'
+  const other = 'select id from acct_archive'
+  server.use(
+    http.get('/api/configurations/8', () => HttpResponse.json({
+      ...nameModeConfiguration, tableSql: { ...nameModeConfiguration.tableSql, origSql: original, destSql: other }
+    })),
+    http.put('/api/configurations/8', () => HttpResponse.json({ code: 'SQL_MAIN_TABLE_MISMATCH', message }, { status: 400 }))
+  )
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  await screen.findByDisplayValue(other)
+  expect(screen.getByRole('region', { name: '两侧查询' })).toHaveTextContent('两侧 SQL 必须归属同一张主表，查询字段必须一致')
+  await user.click(screen.getByRole('button', { name: '保存配置' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent(message)
+  expect(screen.getByLabelText('核心旧库 SQL')).toHaveValue(original)
+  expect(screen.getByLabelText('核心新库 SQL')).toHaveValue(other)
+  expect(screen.getByLabelText('业务键 1')).not.toBeChecked()
 })
 
 test('failed revalidation removes outdated automatic key notices and keeps the draft', async () => {

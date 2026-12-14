@@ -35,10 +35,14 @@ final class ConfigurationSqlAnalyzer {
         var previous = existingFields(command.fields());
         var sourceQuery = ConfigurationQuery.parse(sql.origSql(),true);
         var targetQuery = ConfigurationQuery.parse(sql.destSql(),false);
+        String sourceTable = sourceQuery.mainTableName();
+        String targetTable = targetQuery.mainTableName();
+        if (!sourceTable.equalsIgnoreCase(targetTable)) throw differentTables(sourceTable,targetTable);
         var origin = repository.database(sql.origDatabaseId());
         var target = repository.database(sql.destDatabaseId());
         var source = ConfigurationSqlInspector.inspect(origin,sourceQuery,true);
         var destination = ConfigurationSqlInspector.inspect(target,targetQuery,false);
+        if (!source.sameMainTable(destination)) throw differentTables(source.resolvedTable(),destination.resolvedTable());
         if (!source.columns().keySet().equals(destination.columns().keySet())) {
             throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询语句不一致或者查询字段不一致。源端独有 "
                 +difference(source,destination)+"，目标端独有 "+difference(destination,source));
@@ -61,12 +65,17 @@ final class ConfigurationSqlAnalyzer {
         }
         var options = candidates(source,destination,labels);
         if (options.isEmpty()) throw ApiException.badRequest("SQL_KEY_NOT_COVERED",
-            "查询字段中没有覆盖主键或者唯一索引所有字段，请在两侧直接查询主表 "+source.table()+" 的一组完整键列");
+            "查询字段中没有覆盖主键或者唯一索引所有字段，请在两侧直接查询主表 "+sourceTable+" 的一组完整键列");
         var result = options.size()==1 ? ConfigurationSqlAnalysis.withKeys(fields,options.get(0).columnSet()) : List.copyOf(fields);
-        var analysis = new ConfigurationSqlAnalysis(source.table(),destination.table(),result,options);
+        var analysis = new ConfigurationSqlAnalysis(sourceTable,targetTable,result,options);
         var stored = new TableSqlConfiguration(sql.origDatabaseId(),sql.destDatabaseId(),sourceQuery.stored(),
             targetQuery.stored(),sql.recordQuery());
         return new Checked(analysis,stored,origin,target);
+    }
+
+    private static ApiException differentTables(String sourceTable, String targetTable) {
+        return ApiException.badRequest("SQL_MAIN_TABLE_MISMATCH",
+            "源 SQL 和目标 SQL 主表不一致。源端主表 "+sourceTable+"，目标端主表 "+targetTable+"。请检查两侧 FROM 首表。");
     }
 
     void verifyConnections(Checked checked) {

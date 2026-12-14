@@ -1,10 +1,13 @@
 package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.Database;
+import cn.sunline.tss.compare.api.ApiException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 
 import java.sql.DriverManager;
+import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -18,6 +21,35 @@ class PostgresConfigurationSqlTest {
             System.getenv("BD_SQL_TEST_PG_PASSWORD"),"org.postgresql.Driver","0",null);
     }
 
+    @Test void checksTheResolvedMainTableWhenPostgresQuotesChangeItsCase() throws Exception {
+        Database db=database();
+        var repository=org.mockito.Mockito.mock(ConfigurationRepository.class);
+        org.mockito.Mockito.when(repository.database(1L)).thenReturn(db);
+        var analyzer=new ConfigurationSqlAnalyzer(repository);
+        String name="qa_primary_"+UUID.randomUUID().toString().replace("-","");
+        String upper=name.toUpperCase(Locale.ROOT);
+        try (var connection=DriverManager.getConnection(db.url(),db.user(),db.password());
+             var stmt=connection.createStatement()) {
+            connection.setAutoCommit(false);
+            try {
+                stmt.execute("create table "+name+"(id int primary key)");
+                stmt.execute("create table \""+upper+"\"(id int primary key)");
+                connection.commit();
+                var equivalent=new TableSqlConfiguration(1,1,upper,"select id from \""+name+"\"");
+                assertThat(analyzer.inspect(new ConfigurationCommand(null,equivalent,List.of()))
+                    .analysis().fields()).hasSize(1);
+                var distinct=new TableSqlConfiguration(1,1,upper,"select id from \""+upper+"\"");
+                assertThatThrownBy(() -> analyzer.inspect(new ConfigurationCommand(null,distinct,List.of())))
+                    .isInstanceOf(ApiException.class)
+                    .hasMessageContaining("主表不一致").hasMessageContaining(name).hasMessageContaining(upper);
+            } finally {
+                connection.rollback();
+                stmt.execute("drop table if exists "+name+",\""+upper+"\"");
+                connection.commit();
+            }
+        }
+    }
+
     @Test void looksUpTheSameVisibleTableAsExplainBeyondTheFirstSchema() throws Exception {
         Database db = database();
         var path = new Database(db.url().replaceFirst("(?i)([?&]currentSchema=)", "$1pg_catalog,"),
@@ -27,7 +59,7 @@ class PostgresConfigurationSqlTest {
              var stmt=connection.createStatement()) {
             stmt.execute("create table "+name+"(id int primary key)");
             try {
-                for (String table : java.util.List.of(name, "\""+connection.getSchema()+"\"."+name)) {
+                for (String table : List.of(name, "\""+connection.getSchema()+"\"."+name)) {
                     var query=ConfigurationQuery.parse("select id from "+table,true);
                     var side=ConfigurationSqlInspector.inspect(path,query,true);
                     assertThat(side.keys()).hasSize(1);
@@ -48,13 +80,13 @@ class PostgresConfigurationSqlTest {
             try {
                 var good=ConfigurationQuery.parse("select \"a\".id from "+name+" A join "+name+" b on a.id=b.id",true);
                 assertThat(ConfigurationSqlInspector.inspect(db,good,true).keys()).hasSize(1);
-                for (String sql : java.util.List.of(
+                for (String sql : List.of(
                         "select \"A\".id from "+name+" a join "+name+" \"A\" on true",
                         "select id from "+name+" a right join "+name+" d using(id)",
                         "select id from "+name+" a full join "+name+" d using(id)",
                         "select id from "+name+" a natural right join "+name+" d")) {
                     assertThatThrownBy(() -> ConfigurationSqlInspector.inspect(db,ConfigurationQuery.parse(sql,true),true))
-                        .as(sql).isInstanceOf(cn.sunline.tss.compare.api.ApiException.class).hasMessageContaining("主表");
+                        .as(sql).isInstanceOf(ApiException.class).hasMessageContaining("主表");
                 }
             } finally {
                 stmt.execute("drop table "+name);

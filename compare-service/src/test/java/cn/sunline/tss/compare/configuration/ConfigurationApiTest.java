@@ -31,7 +31,6 @@ class ConfigurationApiTest {
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
         jdbc=new JdbcTemplate(source); repository=new ConfigurationRepository(source,30);
         jdbc.execute("CREATE TABLE OLD_SQL(ID INT PRIMARY KEY)");
-        jdbc.execute("CREATE TABLE NEW_SQL(ID INT PRIMARY KEY)");
         jdbc.update("""
             INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION)
             VALUES(1,'old',?,'sa','','org.h2.Driver','0'),(2,'new',?,'sa','','org.h2.Driver','0')
@@ -470,7 +469,7 @@ class ConfigurationApiTest {
 
     String valid(long index,String name){return """
         {"basic":{"bcompIndex":%d,"name":"%s","module":"ACCOUNT","memo":"日终","range":"ALL","timeNode":"EOD","state":"1","partitionNum":16,"dateMode":"2"},
-         "tableSql":{"origDatabaseId":1,"destDatabaseId":2,"origSql":"OLD_SQL","destSql":"NEW_SQL"},
+         "tableSql":{"origDatabaseId":1,"destDatabaseId":2,"origSql":"OLD_SQL","destSql":"old_sql"},
          "fields":[{"name":"ID","type":"1","memo":"主键","oldIndex":1,"newIndex":1,"indexFlag":"1","enumFlag":"0","enumIndex":null,"partitionFlag":"1","ignoreValue":null,"ignoreFlag":"0"}]}
         """.formatted(index,name);}
 
@@ -648,7 +647,7 @@ class ConfigurationApiTest {
         assertThat(jdbc.queryForObject("SELECT REVISER_USERNAME FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=1",String.class)).isEqualTo("c-zhangsan");
         jdbc.execute("CREATE TABLE T(ID INT PRIMARY KEY, UPDATED_AT TIMESTAMP, NOTE VARCHAR(50))");
         String edited=valid(1,"HASH_TABLE").replace("OLD_SQL","select id, updated_at from T where id > 0")
-            .replace("NEW_SQL","select id, updated_at from T");
+            .replace("old_sql","select id, updated_at from T");
         mvc(() -> {}).perform(put("/api/configurations/1").contentType(APPLICATION_JSON).content(edited))
             .andExpect(status().isOk())
             .andExpect(jsonPath("$.configuration.basic.sourceTableName").value("HASH_TABLE"));

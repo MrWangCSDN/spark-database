@@ -158,6 +158,59 @@ class ConfigurationSqlApiTest {
         assertThat(reloads).hasValue(0);
     }
 
+    @Test void previewRejectsDifferentMainTablesEvenWithMatchingFieldsAndAliases() throws Exception {
+        target.execute("create table acct_archive as select * from acct where 1=0");
+        String other="select acct.tenant,acct.id,acct.amount from acct_archive acct";
+        var error=request("preview",400,body(SELECT,other));
+        assertThat(error.path("code").asText()).isEqualTo("SQL_MAIN_TABLE_MISMATCH");
+        assertThat(error.path("message").asText()).contains("源 SQL","目标 SQL","主表不一致","源端主表 acct，目标端主表 acct_archive");
+        assertThat(error.has("keyOptions")).isFalse();
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void createRejectsARealTableNamedLikeTheConfigurationCode() throws Exception {
+        target.execute("create table acct_1 as select * from acct where 1=0");
+        var error=request("create",400,body("acct","acct_1",field("ref_no",true)));
+        assertThat(error.path("code").asText()).isEqualTo("SQL_MAIN_TABLE_MISMATCH");
+        assertThat(meta.queryForObject("select count(*) from TSS_BCOMP_CONF_NEW",Integer.class)).isZero();
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void updateRejectsAnotherFirstTableHiddenInsideAxonWrapperAndPreservesExistingExport() throws Exception {
+        request("create",201,body(SELECT,SELECT));
+        var exporter=new TssConfigurationExporter(meta.getDataSource(),30,100);
+        byte[] before=exporter.export();
+        target.execute("create table acct_history as select * from acct where 1=0");
+        String other="(select result_q.tenant,result_q.id,result_q.amount from ("
+            +"select h.tenant,h.id,h.amount from acct_history h join acct a on a.id=h.id "
+            +"where exists (select 1 from acct b where b.id=h.id)) result_q) dest";
+        var error=request("edit",400,body(SELECT,other,field("tenant",true),field("id",true)));
+        assertThat(error.path("code").asText()).isEqualTo("SQL_MAIN_TABLE_MISMATCH");
+        assertThat(error.path("message").asText()).contains("acct_history");
+        assertThat(exporter.export()).isEqualTo(before);
+        assertThat(reloads).hasValue(1);
+    }
+
+    @Test void aCaseDistinctQuotedTableIsNotTheSamePhysicalMainTable() throws Exception {
+        // In H2 unquoted acct resolves to ACCT. Quoted "acct" is a second real table.
+        target.execute("create table \"acct\" as select * from acct where 1=0");
+        var error=request("create",400,body(SELECT,"select tenant,id,amount from \"acct\""));
+        assertThat(error.path("code").asText()).isEqualTo("SQL_MAIN_TABLE_MISMATCH");
+        assertThat(error.path("message").asText()).contains("ACCT","acct");
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void logicalMainTableIsIndependentOfSchemaAliasAndColumnOrder() throws Exception {
+        target.execute("create schema new_core");
+        target.execute("create table new_core.acct as select * from acct where 1=0");
+        String source="select a.tenant,a.id,a.amount from public.acct a join detail d on d.id=a.id";
+        String other="select t.amount,t.tenant,t.id from new_core.\"ACCT\" t where t.amount>0";
+        var saved=request("create",201,body(source,other)).path("configuration");
+        assertThat(saved.at("/basic/sourceTableName").asText()).isEqualTo("acct");
+        assertThat(saved.at("/fields/0/newIndex").asInt()).isEqualTo(2);
+        assertThat(saved.at("/fields/2/newIndex").asInt()).isEqualTo(1);
+    }
+
     @Test void rejectsForeignMissingDuplicateOrDifferentFieldsWithTheSideAndName() throws Exception {
         for (String invalid : List.of("select tenant,id,amount as extra from acct",
                 "select a.tenant,a.id,d.extra from acct a join detail d on d.id=a.id",

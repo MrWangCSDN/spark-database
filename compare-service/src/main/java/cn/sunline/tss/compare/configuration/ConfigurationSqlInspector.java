@@ -15,14 +15,19 @@ import java.util.Locale;
 import java.util.Map;
 
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
-import static cn.sunline.tss.compare.configuration.ConfigurationQuery.unquote;
 
 /** One short-lived connection per side. Never execute the submitted SELECT as a data query. */
 final class ConfigurationSqlInspector {
     static final int TIMEOUT_SECONDS = 10;
 
     record Column(String label, int position) {}
-    record Side(String table, Map<String,Column> columns, Map<String,ConfigurationQuery.Projection> projections, List<KeyOption> keys) {}
+    record Side(String resolvedTable, boolean caseSensitive, Map<String,Column> columns,
+                Map<String,ConfigurationQuery.Projection> projections, List<KeyOption> keys) {
+        boolean sameMainTable(Side other) {
+            return resolvedTable.equals(other.resolvedTable)
+                || (!caseSensitive && !other.caseSensitive && resolvedTable.equalsIgnoreCase(other.resolvedTable));
+        }
+    }
 
     static Side inspect(Database database, ConfigurationQuery query, boolean readKeys) {
         JdbcCurrentSchemaPolicy.requireValid(database.url(),database.driver());
@@ -49,9 +54,12 @@ final class ConfigurationSqlInspector {
                 if (!projections.keySet().equals(output.keySet())) {
                     throw ApiException.badRequest("INVALID_CONFIGURATION_SQL",query.side()+" SQL 返回字段与解析结果不一致，请明确指定查询字段");
                 }
-                String table = unquote(query.table().getName());
                 List<KeyOption> keys = readKeys ? ConfigurationTableKeys.read(connection,query,product,mysql,identifier) : List.of();
-                return new Side(table, output, projections, keys);
+                // An explicitly quoted identifier can name a different table from its unquoted spelling.
+                String resolved = identifier.apply(query.table().getName());
+                boolean exact = metadata.supportsMixedCaseIdentifiers()
+                    || !resolved.equals(identifier.apply(query.mainTableName()));
+                return new Side(resolved, exact, output, projections, keys);
             } finally {
                 connection.rollback();
             }

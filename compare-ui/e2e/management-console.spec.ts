@@ -87,7 +87,7 @@ for (const theme of ['light', 'dark']) {
   test(`edits the HASH partition limit with browser validation in ${theme} theme`, async ({ page }) => {
     const configuration: ConfigurationDetail = {
       basic: { bcompIndex: 8, name: '客户余额核对', module: 'CORE', memo: '', range: '', timeNode: 'D', state: '1', partitionNum: 1, maxPartitionNum: 128, dateMode: '1' },
-      tableSql: { origDatabaseId: 1, destDatabaseId: 2, origSql: 'select CUSTOMER_ID from old_customer', destSql: 'select CUSTOMER_ID from new_customer' },
+      tableSql: { origDatabaseId: 1, destDatabaseId: 2, origSql: 'select CUSTOMER_ID from old_core.customer', destSql: 'select CUSTOMER_ID from new_core.customer' },
       fields: [{ name: 'CUSTOMER_ID', type: '1', memo: '', oldIndex: 1, newIndex: 1, indexFlag: '1', enumFlag: '0', enumIndex: null, partitionFlag: '0', ignoreValue: null, ignoreFlag: '0' }]
     }
     const saved: ConfigurationDetail[] = []

@@ -71,6 +71,11 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
         return ApiException.badRequest("INVALID_CONFIGURATION_SQL",side+" SQL 仅支持表名或单条只读 SELECT 查询，请检查语法、函数及主表");
     }
 
+    // A schema selects the database-local namespace. The first physical table identifies the configuration.
+    String mainTableName() {
+        return unquote(table.getName());
+    }
+
     static String unquote(String text) {
         if (text.length()>1 && (text.startsWith("\"") || text.startsWith("`"))) {
             String quote = text.substring(0,1);

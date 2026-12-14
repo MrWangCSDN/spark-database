@@ -102,7 +102,7 @@ public class ConfigurationService {
                 String original=current.tableSql().origSql();
                 if (!blank(original)) {
                     var previous=ConfigurationQuery.parse(original,true);
-                    if (source.equalsIgnoreCase(ConfigurationQuery.unquote(previous.table().getName())))
+                    if (source.equalsIgnoreCase(previous.mainTableName()))
                         return basic.withSourceTable(declared);
                 }
             }
