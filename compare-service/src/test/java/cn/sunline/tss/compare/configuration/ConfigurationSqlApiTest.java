@@ -86,6 +86,12 @@ class ConfigurationSqlApiTest {
         return JSON.readTree(result.getResponse().getContentAsByteArray());
     }
 
+    private JsonNode exportedConfiguration() throws Exception {
+        var bytes = new TssConfigurationExporter(meta.getDataSource(),30,100).export();
+        var payload = new String(bytes,java.nio.charset.StandardCharsets.UTF_8).split("'")[1];
+        return JSON.readTree(java.util.Base64.getDecoder().decode(payload));
+    }
+
     @Test void previewsWithoutWritingAndSavesFromEmptyFieldsWithACompleteCompositeKey() throws Exception {
         String command = body(SELECT+" where amount > 0", "select id, amount, tenant from acct where amount >= 0");
         var result = request("preview",200,command);
@@ -212,7 +218,8 @@ class ConfigurationSqlApiTest {
     }
 
     @Test void rejectsForeignMissingDuplicateOrDifferentFieldsWithTheSideAndName() throws Exception {
-        for (String invalid : List.of("select tenant,id,amount as extra from acct",
+        for (String invalid : List.of("select tenant,id,extra as amount from acct",
+                "select a.tenant,a.id,d.extra as balance from acct a join detail d on d.id=a.id",
                 "select a.tenant,a.id,d.extra from acct a join detail d on d.id=a.id",
                 "select tenant,id,extra from acct")) {
             var error = request("create",400,body(invalid,invalid));
@@ -264,9 +271,7 @@ class ConfigurationSqlApiTest {
         assertThat(request("create",400,body(partial,partial)).path("code").asText()).isEqualTo("SQL_KEY_NOT_COVERED");
         var data = body(projected,"select ref_no, amount, posted from acct", field("amount",true),field("posted",true));
         request("create",201,data);
-        var bytes = new TssConfigurationExporter(meta.getDataSource(),30,100).export();
-        var payload = new String(bytes,java.nio.charset.StandardCharsets.UTF_8).split("'")[1];
-        var row = JSON.readTree(java.util.Base64.getDecoder().decode(payload));
+        var row = exportedConfiguration();
         assertThat(row.at("/fields/0/key").asBoolean()).isTrue();
         assertThat(row.at("/fields/1/key").asBoolean()).isTrue();
         assertThat(row.at("/fields/2/key").asBoolean()).isFalse();
@@ -320,13 +325,84 @@ class ConfigurationSqlApiTest {
         assertThat(reloads).hasValue(0);
     }
 
-    @Test void aSharedAliasCannotMaskDifferentPhysicalInputs() throws Exception {
-        String source="select tenant,id,round(amount,2) as amount from acct";
+    @Test void matchesDifferentMainColumnsByResultAliasAndExportsBothPositions() throws Exception {
+        origin.execute("alter table acct add old_amt decimal(15,2)");
+        target.execute("alter table acct add new_amt decimal(15,2)");
+        String source="select a.tenant,a.id,a.old_amt as balance from acct a join detail d on d.id=a.id";
+        String other="select new_amt as \"Balance\",id,tenant from acct";
+        String command=body(source,other,field("balance",false));
+        var preview=request("preview",200,command);
+        assertThat(preview.path("fields")).hasSize(3);
+        assertThat(preview.at("/fields/2/name").asText()).isEqualTo("balance");
+        assertThat(preview.at("/fields/2/memo").asText()).isEqualTo("保留设置");
+        assertThat(preview.at("/fields/2/indexFlag").asText()).isEqualTo("0");
+        assertThat(preview.at("/keyOptions/0/columns").toString()).isEqualTo("[\"TENANT\",\"ID\"]");
+        request("create",201,command);
+        var row=exportedConfiguration();
+        assertThat(row.path("origSql").asText()).isEqualTo("("+source+") orig");
+        assertThat(row.path("destSql").asText()).isEqualTo("("+other+") dest");
+        var alias=row.at("/fields/2");
+        assertThat(alias.path("name").asText()).isEqualTo("balance");
+        assertThat(alias.path("oldIndex").asInt()).isEqualTo(3);
+        assertThat(alias.path("newIndex").asInt()).isEqualTo(1);
+        assertThat(alias.path("key").asBoolean()).isFalse();
+    }
+
+    @Test void ordinaryAliasCanMatchAColumnOrANamedExpressionThroughAnAxonWrapper() throws Exception {
         String other="select tenant,id,round(id,2) as amount from acct";
-        var error=request("create",400,body(source,other));
+        request("create",201,body(SELECT,other));
+        String source="(select result_q.tenant,result_q.id,result_q.balance from "
+            +"(select tenant,id,round(amount,2) as balance from acct) result_q) orig";
+        var saved=request("edit",200,body(source,other.replace("as amount","as balance"))).path("configuration");
+        assertThat(saved.at("/fields/2/name").asText()).isEqualTo("BALANCE");
+        assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("0");
+        var error=request("edit",400,body(source,other));
         assertThat(error.path("code").asText()).isEqualTo("SQL_FIELDS_MISMATCH");
-        assertThat(error.path("message").asText()).containsIgnoringCase("amount");
+        assertThat(error.path("message").asText()).contains("BALANCE","AMOUNT");
+        assertThat(reloads).hasValue(2);
+    }
+
+    @Test void renamedKeyMembersDoNotCoverTheOriginalKeyEvenWhenBothSidesAgree() throws Exception {
+        for (String sql : List.of("select tenant,id as id1 from acct",
+                "select ref_no as reference_no,amount from acct",
+                "select tenant,id as id1,amount as id from acct",
+                "select q.tenant,q.id1 as id from (select tenant,id as id1 from acct) q")) {
+            for (String action : List.of("preview","create")) {
+                var error=request(action,400,body(sql,sql));
+                assertThat(error.path("code").asText()).as(sql).isEqualTo("SQL_KEY_NOT_COVERED");
+                assertThat(error.path("message").asText()).contains("保留原名",
+                    sql.contains("ref_no") ? "唯一索引 UX_REF 缺少 REF_NO" : "主键缺少 ID");
+            }
+        }
+        String fake="select tenant,amount as id,amount from acct";
+        for (String command : List.of(body(SELECT,fake),body(fake,SELECT))) {
+            assertThat(request("create",400,command).path("code").asText()).isEqualTo("SQL_KEY_NOT_COVERED");
+        }
         assertThat(reloads).hasValue(0);
+    }
+
+    @Test void aRenamedPrimaryKeyIsOrdinaryAndOnlyTheIntactUniqueIndexIsSelectable() throws Exception {
+        String sql="select tenant,id as id1,ref_no from acct";
+        var preview=request("preview",200,body(sql,sql));
+        assertThat(preview.path("keyOptions")).hasSize(1);
+        assertThat(preview.at("/keyOptions/0/type").asText()).isEqualTo("UNIQUE_INDEX");
+        assertThat(preview.at("/keyOptions/0/columns").toString()).isEqualTo("[\"REF_NO\"]");
+        assertThat(preview.at("/fields/1/name").asText()).isEqualTo("ID1");
+        assertThat(preview.at("/fields/1/indexFlag").asText()).isEqualTo("0");
+        for (String key : List.of("id","id1")) {
+            var error=request("create",400,body(sql,sql,field("tenant",true),field(key,true)));
+            assertThat(error.path("code").asText()).isEqualTo("INVALID_BUSINESS_KEY");
+            assertThat(error.path("message").asText()).contains("保留原名");
+            if (key.equals("id")) assertThat(error.path("message").asText()).containsIgnoringCase("缺少 id");
+        }
+        var saved=request("create",201,body(sql,sql)).path("configuration");
+        assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("1");
+        assertThat(saved.at("/fields/1/indexFlag").asText()).isEqualTo("0");
+        String both="select tenant,id,id as id1,ref_no as reference_no from acct";
+        var updated=request("edit",200,body(both,both)).path("configuration");
+        assertThat(updated.at("/fields/1/indexFlag").asText()).isEqualTo("1");
+        assertThat(updated.at("/fields/2/indexFlag").asText()).isEqualTo("0");
+        assertThat(updated.at("/fields/3/indexFlag").asText()).isEqualTo("0");
     }
 
     @Test void joinedColumnsCannotImpersonateMainKeysUsingAnAliasOrMergedOutput() throws Exception {

@@ -2,6 +2,7 @@ package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.api.ApiException;
+import cn.sunline.tss.compare.configuration.ConfigurationQuery.Projection;
 import cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.KeyOption;
 import cn.sunline.tss.compare.configuration.ConfigurationSqlInspector.Column;
 import cn.sunline.tss.compare.configuration.ConfigurationSqlInspector.Side;
@@ -44,7 +45,7 @@ final class ConfigurationSqlAnalyzer {
         var destination = ConfigurationSqlInspector.inspect(target,targetQuery,false);
         if (!source.sameMainTable(destination)) throw differentTables(source.resolvedTable(),destination.resolvedTable());
         if (!source.columns().keySet().equals(destination.columns().keySet())) {
-            throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询语句不一致或者查询字段不一致。源端独有 "
+            throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询字段不一致，请核对结果列名或 AS 别名。源端独有 "
                 +difference(source,destination)+"，目标端独有 "+difference(destination,source));
         }
 
@@ -54,18 +55,13 @@ final class ConfigurationSqlAnalyzer {
             String name = entry.getKey();
             var column = entry.getValue();
             var destColumn = destination.columns().get(name);
-            if (!source.projections().get(name).inputs().equals(destination.projections().get(name).inputs())) {
-                throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询字段不一致，请检查 "+column.label()+" 对应的主表字段");
-            }
             if (column.label().length()>100 || !column.label().matches("[A-Za-z_][A-Za-z0-9_$]*"))
                 throw ApiException.badRequest("INVALID_FIELD","字段英文名必须是 100 字符以内的英文标识符，请检查 "+column.label());
             var field = rule(column,destColumn,previous.get(name));
             fields.add(field);
             labels.put(name,field.name());
         }
-        var options = candidates(source,destination,labels);
-        if (options.isEmpty()) throw ApiException.badRequest("SQL_KEY_NOT_COVERED",
-            "查询字段中没有覆盖主键或者唯一索引所有字段，请在两侧直接查询主表 "+sourceTable+" 的一组完整键列");
+        var options = candidates(sourceTable,source,destination,labels);
         var result = options.size()==1 ? ConfigurationSqlAnalysis.withKeys(fields,options.get(0).columnSet()) : List.copyOf(fields);
         var analysis = new ConfigurationSqlAnalysis(sourceTable,targetTable,result,options);
         var stored = new TableSqlConfiguration(sql.origDatabaseId(),sql.destDatabaseId(),sourceQuery.stored(),
@@ -110,17 +106,29 @@ final class ConfigurationSqlAnalyzer {
             "0",previous.enumFlag(),previous.enumIndex(),"0",previous.ignoreValue(),previous.ignoreFlag());
     }
 
-    private static List<KeyOption> candidates(Side source, Side target, Map<String,String> labels) {
+    private static List<KeyOption> candidates(String table, Side source, Side target, Map<String,String> labels) {
         var result = new ArrayList<KeyOption>();
+        var hints = new ArrayList<String>();
         var seen = new HashSet<Set<String>>();
         for (var key : source.keys()) {
             var columns = key.columnSet();
-            if (columns.size()!=key.columns().size() || !columns.stream().allMatch(name ->
-                    source.projections().containsKey(name) && name.equals(source.projections().get(name).direct())
-                        && name.equals(target.projections().get(name).direct()))) continue;
-            if (!seen.add(columns)) continue; // Many drivers report the primary key's backing index as unique too.
-            result.add(new KeyOption(key.type(),key.name(),key.columns().stream()
-                .map(name -> labels.get(canonical(name))).toList()));
+            // Many drivers also report the primary key's backing index as a unique index.
+            if (columns.size()!=key.columns().size() || !seen.add(columns)) continue;
+            var missing = key.columns().stream().filter(name ->
+                source.projections().get(canonical(name))!=Projection.ORIGINAL ||
+                target.projections().get(canonical(name))!=Projection.ORIGINAL).toList();
+            if (missing.isEmpty()) {
+                result.add(new KeyOption(key.type(),key.name(),key.columns().stream()
+                    .map(name -> labels.get(canonical(name))).toList()));
+            } else if (hints.size()<3) {
+                String type = "PRIMARY_KEY".equals(key.type()) ? "主键" : "唯一索引 "+key.name()+" ";
+                hints.add(type+"缺少 "+String.join("、",missing));
+            }
+        }
+        if (result.isEmpty()) {
+            String hint = hints.isEmpty() ? "" : "。"+String.join("，",hints);
+            throw ApiException.badRequest("SQL_KEY_NOT_COVERED",
+                "查询字段中没有覆盖主键或者唯一索引所有字段，请在两侧直接查询主表 "+table+" 的任一组完整键列并保留原名"+hint);
         }
         return List.copyOf(result);
     }

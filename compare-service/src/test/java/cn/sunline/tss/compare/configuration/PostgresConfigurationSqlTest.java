@@ -50,6 +50,35 @@ class PostgresConfigurationSqlTest {
         }
     }
 
+    @Test void comparesOrdinaryAliasesButRequiresTheOriginalPrimaryKeyColumn() throws Exception {
+        Database db=database();
+        var repository=org.mockito.Mockito.mock(ConfigurationRepository.class);
+        org.mockito.Mockito.when(repository.database(1L)).thenReturn(db);
+        var analyzer=new ConfigurationSqlAnalyzer(repository);
+        String name="qa_alias_"+UUID.randomUUID().toString().replace("-","");
+        try (var connection=DriverManager.getConnection(db.url(),db.user(),db.password());
+             var stmt=connection.createStatement()) {
+            stmt.execute("create table "+name+"(a int primary key,old_amt numeric,new_amt numeric)");
+            try {
+                String source="select a,old_amt as balance from "+name;
+                String target="select new_amt as \"Balance\",a from "+name;
+                var sql=new TableSqlConfiguration(1,1,source,target);
+                var analysis=analyzer.inspect(new ConfigurationCommand(null,sql,List.of())).analysis();
+                assertThat(analysis.keyOptions()).singleElement().satisfies(key ->
+                    assertThat(key.columns()).containsExactly("a"));
+                assertThat(analysis.fields()).extracting(FieldRule::name).containsExactly("a","balance");
+                assertThat(analysis.fields()).extracting(FieldRule::indexFlag).containsExactly("1","0");
+                assertThat(analysis.fields()).extracting(FieldRule::newIndex).containsExactly(2L,1L);
+                String renamed="select a as a1,old_amt as balance from "+name;
+                var invalid=new TableSqlConfiguration(1,1,renamed,renamed);
+                assertThatThrownBy(() -> analyzer.inspect(new ConfigurationCommand(null,invalid,List.of())))
+                    .isInstanceOf(ApiException.class).hasMessageContaining("保留原名").hasMessageContaining("主键缺少 a");
+            } finally {
+                stmt.execute("drop table "+name);
+            }
+        }
+    }
+
     @Test void looksUpTheSameVisibleTableAsExplainBeyondTheFirstSchema() throws Exception {
         Database db = database();
         var path = new Database(db.url().replaceFirst("(?i)([?&]currentSchema=)", "$1pg_catalog,"),

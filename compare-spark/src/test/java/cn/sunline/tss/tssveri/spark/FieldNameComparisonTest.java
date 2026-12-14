@@ -16,8 +16,8 @@ import static org.junit.jupiter.api.Assertions.*;
 class FieldNameComparisonTest {
     @Test void resolvesLabelsDespiteStalePositionsAndPreservesPublishedRunWhenAFieldIsMissing() throws Exception {
         String url="jdbc:h2:mem:field_names_"+UUID.randomUUID()+";DB_CLOSE_DELAY=-1";
-        String origin="(SELECT ID AS \"id\",VAL AS \"VaL\",CARD_TP_ID AS \"CARD_TP_ID\" FROM NAME_OLD) old_src";
-        String destination="(SELECT CARD_TP_ID AS \"card_tp_id\",ID AS \"ID\",VAL AS \"val\" FROM NAME_NEW) new_src";
+        String origin="(SELECT ID AS \"id\",OLD_VAL AS \"VaL\",CARD_TP_ID AS \"CARD_TP_ID\" FROM NAME_OLD) old_src";
+        String destination="(SELECT CARD_TP_ID AS \"card_tp_id\",ID AS \"ID\",NEW_VAL AS \"val\" FROM NAME_NEW) new_src";
         try(var connection=DriverManager.getConnection(url,"sa","");var statement=connection.createStatement()) {
             try(var schema=Files.newBufferedReader(Path.of("../sql/create_bcomp_new.sql"))) {
                 org.h2.tools.RunScript.execute(connection,schema);
@@ -27,8 +27,8 @@ class FieldNameComparisonTest {
             statement.execute("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID) VALUES(1,1,2)");
             statement.execute("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_IGNORE_FLAG) VALUES(1,'ID','1',99,99,'1','0'),(1,'VAL','1',7,7,'0','0'),(1,'card_tp_id','1',37,37,'0','0')");
             statement.execute("INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE) VALUES(1,'20261117','1','A','2')");
-            statement.execute("CREATE TABLE NAME_OLD(ID VARCHAR(30),VAL VARCHAR(30),CARD_TP_ID VARCHAR(30))");
-            statement.execute("CREATE TABLE NAME_NEW(ID VARCHAR(30),VAL VARCHAR(30),CARD_TP_ID VARCHAR(30))");
+            statement.execute("CREATE TABLE NAME_OLD(ID VARCHAR(30),OLD_VAL VARCHAR(30),CARD_TP_ID VARCHAR(30))");
+            statement.execute("CREATE TABLE NAME_NEW(ID VARCHAR(30),NEW_VAL VARCHAR(30),CARD_TP_ID VARCHAR(30))");
             statement.execute("INSERT INTO NAME_OLD VALUES('1','same','common'),('2','old-value','common'),('3','same','old-card'),('4','origin-only','origin-card')");
             statement.execute("INSERT INTO NAME_NEW VALUES('1','same','common'),('2','new-value','common'),('3','same','new-card'),('5','destination-only','destination-card')");
 
@@ -73,7 +73,7 @@ class FieldNameComparisonTest {
             }
 
             statement.execute("INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE) VALUES(1,'20261117','2','A','2')");
-            String missingDestination="(SELECT CARD_TP_ID AS \"missing_card\",ID AS \"ID\",VAL AS \"val\" FROM NAME_NEW) new_src";
+            String missingDestination="(SELECT CARD_TP_ID AS \"missing_card\",ID AS \"ID\",NEW_VAL AS \"val\" FROM NAME_NEW) new_src";
             assertThrows(Exception.class,()->runWithDefaultNameMode(url,"2",origin,missingDestination));
             try(var task=statement.executeQuery("SELECT TASK_STATE,FTASK_REASON FROM TSS_BCOMP_TASK_NEW WHERE TASK_BATCH='2'")) {
                 assertTrue(task.next());
@@ -97,7 +97,7 @@ class FieldNameComparisonTest {
             }
 
             statement.execute("INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE) VALUES(1,'20261117','3','A','2')");
-            String duplicateDestination="(SELECT CARD_TP_ID,ID AS \"ID\",ID AS \"id\",VAL FROM NAME_NEW) new_src";
+            String duplicateDestination="(SELECT CARD_TP_ID,ID AS \"ID\",ID AS \"id\",NEW_VAL AS VAL FROM NAME_NEW) new_src";
             assertThrows(QueryFieldResolver.FieldResolutionException.class,
                 ()->runWithDefaultNameMode(url,"3",origin,duplicateDestination));
             try(var task=statement.executeQuery("SELECT TASK_STATE,FTASK_REASON FROM TSS_BCOMP_TASK_NEW WHERE TASK_BATCH='3'")) {

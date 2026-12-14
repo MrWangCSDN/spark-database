@@ -6,6 +6,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.stream.Collectors;
 
 /** Only field rules and candidate keys cross the HTTP boundary, never credentials or plan output. */
@@ -31,7 +32,11 @@ public record ConfigurationSqlAnalysis(String sourceTable, String targetTable, L
             throw new ChoiceRequired(this);
         }
         if (keyOptions.stream().noneMatch(option -> option.columnSet().equals(keys))) {
-            throw ApiException.badRequest("INVALID_BUSINESS_KEY","业务键必须完整匹配一组主键或唯一索引，请重新解析 SQL 并选择");
+            var missing = new TreeSet<>(keys);
+            fields.forEach(field -> missing.remove(canonical(field.name())));
+            String hint = missing.isEmpty() ? "" : "查询结果缺少 "+String.join("、",missing)+"。";
+            throw ApiException.badRequest("INVALID_BUSINESS_KEY",
+                hint+"业务键必须完整匹配一组主键或唯一索引，键列须在两侧保留原名。请重新解析 SQL 并选择");
         }
         return withKeys(fields, keys);
     }

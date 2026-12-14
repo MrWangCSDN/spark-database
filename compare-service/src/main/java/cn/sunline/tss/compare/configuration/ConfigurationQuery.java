@@ -18,12 +18,10 @@ import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
@@ -95,20 +93,13 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
         };
     }
 
-    /** Keep comparison by result label separate from physical column ownership and key eligibility. */
-    record Projection(String direct, Set<String> inputs) {}
+    /** Only a direct, unrenamed column can still represent an indexed main-table column. */
+    enum Projection { ORIGINAL, RENAMED, COMPUTED }
 
     Map<String,Projection> projections(List<String> physical, UnaryOperator<String> identifier) {
         var columns = new LinkedHashMap<String,Projection>();
-        for (String name : physical) {
-            String key=canonical(name);
-            add(columns, name, new Projection(key,Set.of(key)));
-        }
-        var result = project(select, columns, identifier);
-        for (String label : result.keySet()) {
-            if (!columns.containsKey(label)) throw unknown(label);
-        }
-        return result;
+        for (String name : physical) add(columns, name, Projection.ORIGINAL);
+        return project(select, columns, identifier);
     }
 
     private Map<String,Projection> project(PlainSelect layer, Map<String,Projection> physical,
@@ -131,11 +122,14 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
             }
             String label = item.getAlias()==null ? null : unquote(item.getAlias().getName());
             if (expression instanceof Column column) {
-                if (label==null) label = unquote(column.getColumnName());
-                add(result,label,resolver.resolve(column));
+                String name = unquote(column.getColumnName());
+                var projection = resolver.resolve(column);
+                // A later wrapper cannot turn a renamed or computed result back into a key.
+                if (label!=null && !canonical(label).equals(canonical(name))) projection = Projection.RENAMED;
+                add(result,label==null ? name : label,projection);
             } else {
                 if (label==null) throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",
-                    side+" SQL 查询字段在表中不存在，计算列请使用主表字段名作为别名");
+                    side+" SQL 计算列请使用 AS 指定结果别名");
                 add(result,label,resolver.expression(expression));
             }
         }
@@ -186,15 +180,13 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
         }
 
         private Projection expression(Expression expression) {
-            var references=new HashSet<String>();
             expression.accept(new ExpressionVisitorAdapter() {
                 @Override public void visit(Column column) {
-                    references.addAll(resolve(column).inputs());
+                    resolve(column);
                 }
 
                 @Override public void visit(AllTableColumns all) {
                     if (!belongs(all.getTable())) throw unknown(all.toString());
-                    input.values().forEach(field -> references.addAll(field.inputs()));
                 }
 
                 @Override public void visit(AnalyticExpression window) {
@@ -208,7 +200,7 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
                 @Override public void visit(ParenthesedSelect select) { throw unknown("（标量子查询）"); }
                 @Override public void visit(Select select) { throw unknown("（子查询）"); }
             });
-            return new Projection(null,Set.copyOf(references));
+            return Projection.COMPUTED;
         }
     }
 
