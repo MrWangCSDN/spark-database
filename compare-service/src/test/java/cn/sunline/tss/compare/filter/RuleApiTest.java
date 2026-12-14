@@ -150,6 +150,17 @@ class RuleApiTest {
     }
     long count(String table){return jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FILTER_"+table+"_NEW",Long.class);}
 
+    @Test void substringRuleFiltersExistingUncroppedArchive() throws Exception {
+        setup(MetadataDbType.GAUSSDB);
+        var rule = draft("match suffix", "SUBSTRING(a.memo,2001,1)='!'", "ROW", List.of(), List.of(1));
+        assertThat(postJson(RULES+"/validate",rule,200).at("/referencedFields/0").asText()).isEqualTo("memo");
+        String ruleId = postJson(RULES,rule,201).required("ruleId").asText();
+        var summary = apply(id(),List.of(ruleId),201);
+        assertThat(summary.required("originalDifferentCount").asLong()).isEqualTo(2);
+        assertThat(summary.required("remainingDifferentCount").asLong()).isOne();
+        assertThat(summary.required("excludedRowCount").asLong()).isOne();
+    }
+
     @ParameterizedTest @EnumSource(MetadataDbType.class)
     void independentRulesDeduplicateAndFreezeExactPartialResults(MetadataDbType dialect) throws Exception {
         setup(dialect);

@@ -67,7 +67,15 @@ ABS(a.amount - b.amount) <= 0.1
 ABS(CAST(a.amount AS DECIMAL(20, 4)) - CAST(b.amount AS DECIMAL(20, 4))) <= 0.1
 ```
 
-多个规则各自基于原始值判断，按命中并集豁免，重复命中只排除一次。只豁免指定差异字段；需排除整条记录时显式选择“整行排除”，也支持仅一侧存在的记录。
+要排除原侧编号第 9 个字符为小写 `t` 的整行，选择“排除整行”，填写：
+
+```sql
+SUBSTRING(a.loan_duebill_cd, 9, 1) = 't'
+```
+
+`SUBSTR` 与 `SUBSTRING` 等价。按字符计数，从 1 开始，负数从末尾倒数；省略长度时取到末尾，例如 `SUBSTR(b.code, -2)` 取目标侧末两位。起点为 0、越界或长度非正时返回空串，长度超过剩余字符时截到末尾。任一参数为 NULL 时返回 NULL。位置与长度须为 32 位整数，数值字段需先用 `CAST(a.code AS VARCHAR)` 转为字符串。已有全量专表归档包含该字段时，无需重新核对。
+
+多个规则各自基于原始值判断，按命中并集豁免，重复命中只排除一次。只豁免指定差异字段；需排除整条记录时显式选择“排除整行”，也支持仅一侧存在的记录。
 
 条件使用 `a.字段` / `b.字段`，以及 `origin_exists`、`destination_exists`、`difference_type`（3 仅原侧、2 仅目标侧、4 字段不同）。只有 SQL TRUE 命中，NULL/UNKNOWN 不命中。支持受限的算术、比较、AND/OR、NULL 判断、CASE、COALESCE、CAST、ABS、ROUND 等表达式；不接受 SELECT、子查询、DML 或任意脚本。精确小数运算，除零、非法数值转换及不能精确完成的除法使整次过滤失败，ROUND 和显式 DECIMAL 转换对已求值参数按 HALF_UP 舍入。
 

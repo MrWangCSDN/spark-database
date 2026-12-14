@@ -334,8 +334,33 @@ final class FilterExpression {
             });
         }
 
+        private Term substring(List<Term> args) {
+            require(args.size() == 2 || args.size() == 3);
+            Term source = args.get(0);
+            Term position = args.get(1);
+            Term length = args.size() == 3 ? args.get(2) : literal(Type.NUMBER, BigDecimal.valueOf(Integer.MAX_VALUE));
+            compatible(source.type, Type.STRING);
+            compatible(position.type, Type.NUMBER);
+            compatible(length.type, Type.NUMBER);
+            return new Term(Type.STRING, row -> {
+                String value = (String) source.get(row);
+                BigDecimal start = (BigDecimal) position.get(row);
+                BigDecimal size = (BigDecimal) length.get(row);
+                if (value == null || start == null || size == null) return null;
+                int index = start.intValueExact();
+                int limit = size.intValueExact();
+                int count = value.codePointCount(0, value.length());
+                int offset = index > 0 ? index - 1 : count + index;
+                if (offset < 0 || offset >= count || limit <= 0) return "";
+                int begin = value.offsetByCodePoints(0, offset);
+                int end = value.offsetByCodePoints(begin, Math.min(limit, count - offset));
+                return value.substring(begin, end);
+            });
+        }
+
         private Term function(String name, List<Term> args) {
             require(!args.isEmpty());
+            if (name.equals("SUBSTRING") || name.equals("SUBSTR")) return substring(args);
             Term first = args.get(0);
             if (name.equals("COALESCE")) {
                 require(args.size() >= 2);

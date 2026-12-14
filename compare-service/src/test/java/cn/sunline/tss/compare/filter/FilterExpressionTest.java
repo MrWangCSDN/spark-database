@@ -26,16 +26,44 @@ class FilterExpressionTest {
         "9999999999999999999999999999999 + 1 = 10000000000000000000000000000000"})
     void exactAndLazy(String sql){assertThat(FilterExpression.compile(sql,fields).matches(row)).isTrue();}
 
-    @ParameterizedTest @ValueSource(strings={"NOT (b.memo='x')","1 NOT IN (2,NULL)","2 BETWEEN NULL AND 3","NULL = NULL","b.memo='x' OR 1=2"})
+    @Test void loanCodeMatchesOnlyTheNinthCharacter() {
+        var names = List.of(new FilterExpression.Field("LOAN_DUEBILL_CD", "1"));
+        var condition = FilterExpression.compile("substring(a.loan_duebill_cd ,9,1)='t'", names);
+        assertThat(condition.referencedFields()).containsExactly("LOAN_DUEBILL_CD");
+        assertThat(condition.matches(new FilterExpression.Row(List.of("12345678t0"), null, 3))).isTrue();
+        for (String code : List.of("1234567t0t", "12345678", "", "12345678T")) {
+            assertThat(condition.matches(new FilterExpression.Row(List.of(code), null, 3))).isFalse();
+        }
+        assertThat(condition.matches(new FilterExpression.Row(null, List.of("12345678t"), 2))).isFalse();
+    }
+
+    @ParameterizedTest @ValueSource(strings={
+        "SuBsTr(a.memo, 2, 1) = '😀'", "SUBSTRING(a.memo, 3) = '中文'",
+        "substr(a.memo, -2, 2147483647) = '中文'", "substr(a.memo,-4,1) = 'A'",
+        "substring(b.memo,LENGTH(b.memo)-1) = 'xy'", "substr(a.memo,-5) = ''",
+        "substr(a.memo,0,1) = ''", "substr(a.memo,1,0) = ''", "substr(a.memo,1,-1) = ''",
+        "substr(a.memo,2147483647,1) = ''", "substr(a.memo,-2147483648) = ''",
+        "substr(a.memo,NULL) IS NULL", "substr(a.memo,1,NULL) IS NULL", "substr(NULL,1,2) IS NULL"})
+    void substringsUseCodePointsAndRespectBounds(String sql) {
+        var values = new FilterExpression.Row(List.of("1","A😀中文"), List.of("2","xy"), 4);
+        assertThat(FilterExpression.compile(sql, fields).matches(values)).isTrue();
+    }
+
+    @ParameterizedTest @ValueSource(strings={"NOT (b.memo='x')","1 NOT IN (2,NULL)","2 BETWEEN NULL AND 3","NULL = NULL","b.memo='x' OR 1=2",
+        "NOT (SUBSTRING(b.memo, 9, 1) = 't')"})
     void unknownNeverMatches(String sql){assertThat(FilterExpression.compile(sql,fields).matches(row)).isFalse();}
 
-    @ParameterizedTest @ValueSource(strings={"1/3=0","1/0=1","CAST(a.memo AS DECIMAL)=0","CAST(123 AS DECIMAL(2,0))=1","CAST('1e99999' AS DECIMAL)>0"})
+    @ParameterizedTest @ValueSource(strings={"1/3=0","1/0=1","CAST(a.memo AS DECIMAL)=0","CAST(123 AS DECIMAL(2,0))=1","CAST('1e99999' AS DECIMAL)>0",
+        "substr(a.memo,1.5)='x'", "substring(a.memo,1,2147483648)='x'"})
     void executionErrorsHaveFixedCode(String sql){
         var expression=FilterExpression.compile(sql,fields);
         assertThatThrownBy(()->expression.matches(row)).isInstanceOfSatisfying(ApiException.class,e->assertThat(e.code()).isEqualTo("FILTER_EVALUATION_FAILED"));
     }
 
     @ParameterizedTest @ValueSource(strings={"a.missing=1","amount=1","c.amount=1","a.memo>1","a.memo+1=2","a.amount","ABS(a.memo)=0",
+        "substr(a.memo)='a'", "substring(a.memo,1,2,3)='a'", "substr(a.amount,1)='1'",
+        "substring(a.memo,'1',1)='a'", "substr(a.memo,1,true)='a'", "schema.substr(a.memo,1)='a'",
+        "substring(DISTINCT a.memo,1,1)='a'", "substr(a.memo,(SELECT 1))='a'",
         "1 IN (SELECT 1)","EXISTS (SELECT 1)","random()>0","schema.abs(1)=1","sum(a.amount)>0",
         "ABS(DISTINCT a.amount)>0","1=1; SELECT 1","a.amount=1 trailing","CAST(1 AS CHAR(0))='x'",
         "CAST(1 AS DECIMAL(5000,0))=1","CASE WHEN 1=2 THEN a.memo ELSE 1 END = 1"})
