@@ -33,7 +33,14 @@ export interface ConfigurationOptions { fieldMatchByName?: boolean; states: stri
 export interface DatabaseSummary { databaseId: number; databaseName: string | null; url: string; user: string; driver: string; encryption: string; passwordConfigured: boolean }
 export interface DatabaseSaveRequest { databaseId: number; databaseName: string; url: string; user: string; driver: string; encryption: string; newPassword: string | null }
 export interface DatabaseConnectionTestResult { success: boolean; databaseProduct: string; databaseVersion: string; elapsedMs: number }
-export interface ApiError { code: string; message: string; traceId: string; analysis?: ConfigurationSqlAnalysis }
+export interface TssExportIssue {
+  bcompIndex: number; comparisonCode: string | null; sourceTableName: string | null; configurationName: string
+  module: string | null; reviserName: string | null; reviserUsername: string | null; code: string; message: string
+}
+export interface ApiError {
+  code: string; message: string; traceId: string; analysis?: ConfigurationSqlAnalysis
+  total?: number; issues?: TssExportIssue[]
+}
 
 export type BatchScope = 'ALL' | 'SELECTED' | 'FAILED'
 export type BatchTaskStatus = 'ALL' | 'WAITING' | 'RUNNING' | 'CONSISTENT' | 'DIFFERENCE' | 'FAILED' | 'CANCELLED' | 'OTHER'

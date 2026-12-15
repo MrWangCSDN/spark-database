@@ -1,11 +1,12 @@
 import { useState } from 'react'
 import { useMutation, useQuery } from '@tanstack/react-query'
 import { Link } from 'react-router-dom'
-import { api, download } from '../api/client'
+import { api, download, RequestError } from '../api/client'
 import type { BatchRuntime, BatchSummary, PageResult } from '../api/types'
 import { BatchTable } from '../components/BatchTable'
 import { ContentState } from '../components/ContentState'
 import { PageHeader } from '../components/PageHeader'
+import { TssExportIssues } from '../components/TssExportIssues'
 
 export function DashboardPage() {
   const runtime = useQuery({ queryKey: ['batch-runtime'], queryFn: () => api<BatchRuntime>('/api/batches/runtime'), refetchInterval: 30000 })
@@ -13,6 +14,8 @@ export function DashboardPage() {
   const exportTss = useMutation({
     mutationFn: () => download('/api/configurations/export-tss', 'bd-tss-config.sql')
   })
+  const issues = exportTss.error instanceof RequestError && exportTss.error.status === 422
+    ? exportTss.error.body.issues : undefined
   const [cacheRefresh, setCacheRefresh] = useState<{ state: 'idle' | 'loading' | 'success' | 'failed', message?: string }>({ state: 'idle' })
   const refreshCache = async () => {
     setCacheRefresh({ state: 'loading' })
@@ -25,11 +28,14 @@ export function DashboardPage() {
   return <div className="page"><PageHeader eyebrow="WORKSPACE" title="核对工作台" description="导入配置、发起整批比对，按批次跟踪本轮进度与结果。" actions={<>
       <Link className="button ghost" to="/configurations/new">导入 Axon 配置</Link>
       <button className="button ghost" disabled={exportTss.isPending} onClick={() => exportTss.mutate()}>
-        {exportTss.isPending ? '正在导出…' : '导出 TSS 配置'}
+        {exportTss.isPending ? '正在校验…' : '导出 TSS 配置'}
       </button>
       <Link className="button primary" to="/batches/new">发起全部比对</Link>
     </>} />
-    {exportTss.isError && <div className="notice error" role="alert">{exportTss.error.message}</div>}
+    {exportTss.isPending && <div className="notice" role="status">正在检查全部库表配置的两侧 SQL、字段规则和业务键。全部通过后将下载 SQL 文件。</div>}
+    {exportTss.isError && (Array.isArray(issues) && issues.length
+      ? <TssExportIssues issues={issues} summary={exportTss.error.message} retry={() => exportTss.mutate()} />
+      : <div className="notice error" role="alert">{exportTss.error.message}</div>)}
     {runtime.isLoading && <ContentState state="loading" title="正在读取调度状态" />}
     {runtime.isError && <ContentState state="error" title="调度状态读取失败" action={<button className="button ghost small" onClick={() => runtime.refetch()}>重新加载</button>} />}
     {runtime.data && <section className="runtime-summary" aria-label="任务调度状态"><div><span>后台调度</span><strong className={runtime.data.tasksEnabled ? 'runtime-enabled' : ''}>{runtime.data.tasksEnabled ? '已启用' : '未启用'}</strong></div><div><span>执行并发</span><strong>{runtime.data.concurrency}<small>个任务同时运行</small></strong></div><p>{runtime.data.tasksEnabled ? '全部发起后任务统一入队，后台完成一个任务后自动领取下一个。' : '当前后台调度未启用。可创建等待任务，需由运维启用调度后才会执行。'}<small>单批最多 {runtime.data.maxBatchSize} 项；运行资源由后台配置控制。</small></p></section>}

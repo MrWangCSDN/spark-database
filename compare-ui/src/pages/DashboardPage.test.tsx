@@ -99,3 +99,128 @@ test('exports the current TSS configuration from the action beside Axon import',
   expect(count).toBe(1)
   expect(exportAction).toBeEnabled()
 })
+
+describe('TSS export validation', () => {
+  const issues = Array.from({ length: 11 }, (_, i) => ({
+    bcompIndex: i+1, comparisonCode: 'acct_'+(i+1), sourceTableName: 'acct',
+    configurationName: i === 0 ? '期末账户' : '账户'+(i+1), module: i === 10 ? 'loan' : 'dept',
+    reviserName: i === 10 ? '钱明' : '李华', reviserUsername: i === 10 ? null : 'lihua',
+    code: 'SQL_FIELD_NOT_FOUND', message: '目标 SQL EXPLAIN 校验失败，查询字段在表中不存在。列 "balance" 缺失'
+  }))
+  const failure = () => HttpResponse.json({
+    code: 'TSS_CONFIGURATION_VALIDATION_FAILED', message: '共校验 32 条配置，11 条未通过，未生成 SQL 文件',
+    total: 32, traceId: 'ref', issues
+  }, { status: 422 })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  function mockDownloads() {
+    const downloads: string[] = []
+    const blobs: Blob[] = []
+    const original = URL
+    vi.stubGlobal('URL', class extends original {
+      static createObjectURL(blob: Blob) { blobs.push(blob); return 'blob:test' }
+      static revokeObjectURL() {}
+    })
+    vi.spyOn(HTMLAnchorElement.prototype,'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download)
+    })
+    return { downloads, blobs }
+  }
+
+  test('shows failure reasons, assignee and edit links, filters and paginates without a second request', async () => {
+    const { downloads } = mockDownloads()
+    let calls = 0
+    server.use(http.get('/api/configurations/export-tss', () => { calls++; return failure() }))
+    renderPage(<DashboardPage />)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button',{ name: '导出 TSS 配置' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('共校验 32 条配置，11 条未通过，未生成 SQL 文件')
+    expect(screen.getByRole('region', { name: '导出校验清单' })).toBeVisible()
+    const row = screen.getByRole('row',{ name: /期末账户/ })
+    expect(row).toHaveTextContent('acct_1')
+    expect(row).toHaveTextContent('存款组')
+    expect(row).toHaveTextContent('李华')
+    expect(row).toHaveTextContent('lihua')
+    expect(row).toHaveTextContent('目标 SQL EXPLAIN 校验失败')
+    const edit = screen.getByRole('link',{ name: '编辑配置 #1' })
+    expect(edit).toHaveAttribute('href','/configurations/1')
+    expect(edit).toHaveAttribute('target','_blank')
+    expect(screen.queryByText('钱明')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button',{ name: '下一页' }))
+    expect(screen.getByText('钱明')).toBeVisible()
+    const filter = screen.getByRole('searchbox',{ name: '筛选未通过配置' })
+    await user.type(filter, '存款组')
+    expect(screen.queryByText('钱明')).not.toBeInTheDocument()
+    expect(screen.getByText('期末账户')).toBeVisible()
+    await user.clear(filter)
+    await user.type(filter,'钱明')
+    expect(screen.getByText('钱明')).toBeVisible()
+    expect(downloads).toEqual([])
+    expect(calls).toBe(1)
+  })
+
+  test('exports a safe UTF-8 CSV containing all issues even while filtered', async () => {
+    let calls=0
+    const { downloads,blobs } = mockDownloads()
+    server.use(http.get('/api/configurations/export-tss', () => {
+      calls++
+      return HttpResponse.json({
+        code: 'INCOMPLETE_TSS_CONFIGURATION',message: '有 11 项待修改', total: 11,
+        issues: [{ ...issues[0], configurationName: '  =1+2', reviserName: '+test', message: '第一行,"引号"\r\n下一行' }, ...issues.slice(1)]
+      },{ status:422 })
+    }))
+    renderPage(<DashboardPage />)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button',{ name: '导出 TSS 配置' }))
+    await screen.findByRole('alert')
+    await user.type(screen.getByRole('searchbox'), '钱明')
+    await user.click(screen.getByRole('button',{ name: /下载清单/ }))
+    expect(calls).toBe(1)
+    expect(downloads).toEqual(['bd-tss-validation.csv'])
+    expect(blobs[0].type).toContain('text/csv')
+    const bytes = await new Promise<ArrayBuffer>((resolve,reject) => {
+      const reader = new FileReader()
+      reader.onload = () => resolve(reader.result as ArrayBuffer)
+      reader.onerror = () => reject(reader.error)
+      reader.readAsArrayBuffer(blobs[0])
+    })
+    expect([...new Uint8Array(bytes).slice(0,3)]).toEqual([239,187,191])
+    const csv = new TextDecoder().decode(bytes)
+    expect(csv).toContain('修订人')
+    expect(csv).toContain('acct_11')
+    expect(csv).toContain('钱明')
+    expect(csv).toContain('SQL_FIELD_NOT_FOUND')
+    expect(csv).toContain('第一行,""引号""')
+    expect(csv).toContain("'  =1+2")
+    expect(csv).toContain("'+test")
+    expect(csv).not.toContain('undefined')
+  })
+
+  test('rechecks once, clears the failure report and downloads SQL only after success', async () => {
+    const { downloads } = mockDownloads()
+    let calls=0
+    let release!: () => void
+    const gate=new Promise<void>(resolve => { release=resolve })
+    server.use(http.get('/api/configurations/export-tss', async () => {
+      if (++calls===1) return failure()
+      await gate
+      return new HttpResponse('-- BD TSS BACKFILL V1\n', { headers: { 'Content-Type': 'application/sql' } })
+    }))
+    renderPage(<DashboardPage />)
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button',{ name:'导出 TSS 配置' }))
+    await screen.findByRole('alert')
+    await user.click(screen.getByRole('button',{ name:'重新校验并导出' }))
+    expect(screen.getByRole('button',{ name:/正在校验/ })).toBeDisabled()
+    expect(downloads).toEqual([])
+    release()
+    await screen.findByRole('button',{ name: '导出 TSS 配置' })
+    expect(downloads).toEqual(['bd-tss-config.sql'])
+    expect(screen.queryByRole('region',{ name:'导出校验清单' })).not.toBeInTheDocument()
+    expect(calls).toBe(2)
+  })
+})

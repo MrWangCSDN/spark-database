@@ -1,0 +1,26 @@
+.tss-export-issues {
+  margin-bottom: 24px;
+  padding: 20px;
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--danger);
+  border-radius: var(--radius);
+  background: var(--surface);
+  box-shadow: var(--shadow-soft);
+}
+.tss-export-issues .section-heading, .tss-export-issues .row-actions, .tss-issues-tools { flex-wrap: wrap; gap: 10px; }
+.tss-export-issues [role="alert"] { color: var(--danger); font-weight: 650; }
+.tss-issues-tools { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+.tss-issues-tools input { width: min(100%, 320px); font-size: 13px; min-height: 36px; }
+.tss-issues-tools p { margin: 0; font-size: 12px; }
+.tss-export-issues table { table-layout: fixed; min-width: 760px; }
+.tss-export-issues th:first-child { width: 21%; }
+.tss-export-issues th:nth-child(2) { width: 17%; }
+.tss-export-issues th:nth-child(3) { width: 17%; }
+.tss-export-issues th:last-child { width: 66px; }
+.tss-export-issues td { overflow-wrap: anywhere; line-height: 1.55; }
+.tss-export-issues td small { display: block; color: var(--muted); margin-top: 2px; font-size: 12px; }
+@media (max-width: 680px) {
+  .tss-export-issues { padding: 14px; }
+  .tss-export-issues .row-actions { gap: 6px; }
+  .tss-export-issues th:last-child, .tss-export-issues td:last-child { position: sticky; right: 0; background: var(--surface); }
+}

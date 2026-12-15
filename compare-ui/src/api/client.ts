@@ -1,7 +1,10 @@
 import type { ApiError } from './types'
 
 export class RequestError extends Error {
-  constructor(public status: number, public code: string, message: string, public traceId?: string, public analysis?: ApiError['analysis']) { super(message) }
+  constructor(public status: number, public body: ApiError) { super(body.message) }
+  get code() { return this.body.code }
+  get traceId() { return this.body.traceId }
+  get analysis() { return this.body.analysis }
 }
 
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
@@ -10,7 +13,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, { ...init, headers })
   if (!response.ok) {
     const body = await response.json().catch(() => ({ code: 'HTTP_ERROR', message: '请求失败' })) as ApiError
-    throw new RequestError(response.status, body.code, body.message, body.traceId, body.analysis)
+    throw new RequestError(response.status, body)
   }
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
@@ -20,7 +23,7 @@ export async function download(path: string, fallbackFilename: string): Promise<
   const response = await fetch(path)
   if (!response.ok) {
     const body = await response.json().catch(() => ({ code: 'HTTP_ERROR', message: '请求失败' })) as ApiError
-    throw new RequestError(response.status, body.code, body.message, body.traceId)
+    throw new RequestError(response.status, body)
   }
   const disposition = response.headers.get('Content-Disposition') ?? ''
   const encoded = disposition.match(/filename\*\s*=\s*UTF-8''([^;]+)/i)?.[1]
@@ -29,7 +32,11 @@ export async function download(path: string, fallbackFilename: string): Promise<
   if (encoded) {
     try { filename = decodeURIComponent(encoded) } catch { filename = quoted ?? fallbackFilename }
   }
-  const objectUrl = URL.createObjectURL(await response.blob())
+  downloadBlob(await response.blob(), filename)
+}
+
+export function downloadBlob(blob: Blob, filename: string): void {
+  const objectUrl = URL.createObjectURL(blob)
   try {
     const anchor = document.createElement('a')
     anchor.href = objectUrl
