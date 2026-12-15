@@ -248,6 +248,73 @@ class ConfigurationSqlApiTest {
         assertThat(reloads).hasValue(1);
     }
 
+    private static final String GROUPED = """
+        from acct a left join (
+            select f.id, sum(f.id) as delta from detail f where f.id>0 group by f.id
+        ) g on g.id=a.id
+        where not exists (select 1 from detail x where x.id=a.id and x.extra='skip')""";
+
+    @Test void groupedAdjustmentWorksInAxonWrapperOnEitherSideAndIsNeverAKey() throws Exception {
+        String sql="select a.tenant, a.id, (a.amount + coalesce(g.delta,0)) as amount "+GROUPED;
+        String shell="(select result_q.tenant, result_q.id, result_q.amount from ("+sql+") result_q) orig";
+        var preview=request("preview",200,body(SELECT,sql));
+        assertThat(preview.at("/keyOptions/0/columns").toString()).isEqualTo("[\"TENANT\",\"ID\"]");
+        var saved=request("create",201,body(shell,SELECT)).path("configuration");
+        assertThat(saved.path("fields")).hasSize(3);
+        assertThat(saved.at("/fields/2/name").asText()).isEqualTo("AMOUNT");
+        assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("0");
+        assertThat(exportedConfiguration().path("origSql").asText()).isEqualTo(shell);
+        String fake="select a.tenant, a.id + g.delta as id, a.amount "+GROUPED;
+        assertThat(request("edit",400,body(fake,SELECT)).path("code").asText()).isEqualTo("SQL_KEY_NOT_COVERED");
+        assertThat(exportedConfiguration().path("origSql").asText()).isEqualTo(shell);
+    }
+
+    @Test void groupedCountStillChecksEveryNestedClauseAndRequiresReadOnlySql() throws Exception {
+        String sql="select a.tenant,a.id,a.amount+g.delta as amount "+GROUPED.replace("sum(f.id)","COUNT ( * )");
+        assertThat(request("preview",200,body(sql,SELECT)).path("fields")).hasSize(3);
+        for (String bad : List.of(sql.replace("f.id>0", "unapproved(f.id)>0"),
+                sql.replace("f.id>0","f.id=?"), sql.replace("group by f.id","group by f.id for update"),
+                sql.replace("from detail f", "into scratch from detail f"), sql+"; delete from detail")) {
+            assertThat(request("create",400,body(bad,SELECT)).path("code").asText())
+                .as(bad).isEqualTo("INVALID_CONFIGURATION_SQL");
+        }
+        assertThat(reloads).hasValue(0);
+    }
+
+    @Test void groupedExpressionsRecognizeOnlyTheNamedAggregatesInTheirOwnScope() throws Exception {
+        String sql = """
+            select a.tenant,a.id,coalesce("GroupA"."Delta",0) + a.amount + g2.num as amount
+            from acct a join (
+                select f.id as ref, sum(f.id) as "Delta" from detail f group by f.id
+            ) "GroupA" on "GroupA".ref=a.id
+            left outer join (
+                select b.id, count(*) as num from detail b group by b.id
+            ) g2 on g2.id=a.id""";
+        assertThat(request("preview",200,body(sql,SELECT)).path("fields")).hasSize(3);
+        String wrong=sql.replace("g2.num as amount", "g2.id as amount");
+        assertThat(request("preview",400,body(wrong,SELECT)).path("code").asText()).isEqualTo("SQL_FIELD_NOT_FOUND");
+    }
+
+    @Test void rejectsStandaloneTotalsGroupKeysAndForeignFieldsWithinGroupedCalculations() throws Exception {
+        for (String expr : List.of("g.delta", "coalesce(g.delta,0)", "a.amount + g.id", "a.amount + delta")) {
+            String sql="select a.tenant, a.id,"+expr+" as amount "+GROUPED;
+            var error=request("create",400,body(sql,SELECT));
+            assertThat(error.path("code").asText()).as(expr).isEqualTo("SQL_FIELD_NOT_FOUND");
+            if (expr.startsWith("g.") || expr.startsWith("coalesce")) {
+                assertThat(error.path("message").asText()).as(expr).contains("汇总列", "主表", "不能单独输出");
+            }
+        }
+        String sql="select a.tenant,a.id,a.amount+g.delta as amount "+GROUPED;
+        for (String bad : List.of(sql.replace("sum(f.id)", "f.id"),
+                sql.replace("group by f.id", "group by f.id limit 1"),
+                sql.replace("detail f", "(select id from detail) f"),
+                sql.replace("left join", "right join"))) {
+            assertThat(request("create",400,body(bad,SELECT)).path("code").asText())
+                .as(bad).isEqualTo("SQL_FIELD_NOT_FOUND");
+        }
+        assertThat(reloads).hasValue(0);
+    }
+
     @Test void acceptsAxonShellMainStarJoinsExistsAndDatePlaceholder() throws Exception {
         String template = "(select result_q.\"TENANT\" as \"tenant\", result_q.\"ID\" as \"id\" from (\n"
             +"select a.tenant,a.id from acct a join detail d on a.id=d.id "

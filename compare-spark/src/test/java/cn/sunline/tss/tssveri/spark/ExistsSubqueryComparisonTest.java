@@ -45,6 +45,45 @@ class ExistsSubqueryComparisonTest {
         }
     }
 
+    @Test void groupedAdjustmentsStayOneRowPerAccountInsideAnAxonNotExistsQuery() throws Exception {
+        try (var fixture = fixture(); var ignored = new LocalSpark()) {
+            var base = fixture.jobs.get(1);
+            try (var sql = fixture.origin.createStatement()) {
+                sql.execute("create table adjustments(account_id varchar(10), amount integer, active int)");
+                sql.execute("insert into adjustments values ('G5',5,1),('G5',3,1),('G5',99,0)");
+            }
+            // Retain the generated projection, composite key and NOT EXISTS. Adjust the source only.
+            String source = base.originSql.replace("kci.amount", "cast(kci.amount as integer) + coalesce(g.delta,0) as amount")
+                .replace("FROM kgnb_chrg_item kci", """
+                    FROM kgnb_chrg_item kci
+                    LEFT JOIN (
+                        SELECT f.account_id, SUM(f.amount) AS delta
+                        FROM adjustments f WHERE f.active=1 GROUP BY f.account_id
+                    ) g ON g.account_id=kci.gntltr_id""");
+            String target = base.destinationSql.replace("kci.amount", "cast(kci.amount as integer) as amount");
+            var job = new Job(base.index, base.code, base.limit, base.scope, source, target);
+            try (var sql = fixture.metadata.createStatement()) {
+                sql.execute("INSERT INTO TSS_BCOMP_TASK_NEW(BCOMP_INDEX,TASK_BUSI_DATE,TASK_BATCH,BCOMP_TIME_NODE,TASK_STATE) VALUES("
+                    + job.index + ",'" + DATE + "','exists','D','2')");
+            }
+            SparkHandlerTable.main(fixture.arguments(job));
+            try (var sql = fixture.metadata.createStatement(); var rows = sql.executeQuery(
+                    "SELECT ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,DIFFERENT_COUNT FROM TSS_BCOMP_RESULT_NEW WHERE BCOMP_INDEX=" + job.index)) {
+                assertTrue(rows.next());
+                assertEquals(4, rows.getLong(1));
+                assertEquals(4, rows.getLong(2));
+                assertEquals(2, rows.getLong(3));
+                assertEquals(1, rows.getLong(4));
+            }
+            var actual = details(fixture.metadata, job);
+            assertEquals(3, actual.size());
+            var amount = JSON.readTree(actual.get("4:[\"T1\",\"5\"]")).path("fields").get(0);
+            assertEquals("amount", amount.path("name").asText());
+            assertEquals("508", amount.path("originValue").asText());
+            assertEquals("500", amount.path("destinationValue").asText());
+        }
+    }
+
     @Test void readsEveryCompositeKeyExactlyOnceAcrossFourJdbcHashPartitionsOfTheGeneratedWrapper() throws Exception {
         try (var fixture = fixture(); var ignored = new LocalSpark();
              var spark = SparkSession.builder().appName("exists-subquery-hash").getOrCreate()) {

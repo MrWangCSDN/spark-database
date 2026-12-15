@@ -22,6 +22,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
@@ -140,11 +141,13 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
         private final PlainSelect layer;
         private final Map<String,Projection> input;
         private final UnaryOperator<String> identifier;
+        private final Map<String,Set<String>> groupedTotals;
 
         ProjectionResolver(PlainSelect layer, Map<String,Projection> input, UnaryOperator<String> identifier) {
             this.layer=layer;
             this.input=input;
             this.identifier=identifier;
+            this.groupedTotals=GroupedJoin.totals(layer,identifier);
         }
 
         private boolean belongs(Table qualifier) {
@@ -159,10 +162,25 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
             return identifier.apply(name).equals(identifier.apply(qualifier.getName()));
         }
 
+        private boolean isGroupedTotal(Column column) {
+            Table owner=column.getTable();
+            return owner!=null && owner.getSchemaName()==null && owner.getName()!=null
+                    && groupedTotals.getOrDefault(identifier.apply(owner.getName()),Set.of())
+                            .contains(identifier.apply(column.getColumnName()));
+        }
+
+        private ApiException standaloneTotal() {
+            return ApiException.badRequest("SQL_FIELD_NOT_FOUND",
+                side+" SQL 分组汇总列须与主表字段在同一结果表达式中计算，不能单独输出");
+        }
+
         private Projection resolve(Column column) {
             String name = canonical(unquote(column.getColumnName()));
             if (column.getTable()!=null && column.getTable().getName()!=null) {
-                if (!belongs(column.getTable())) throw unknown(column.toString());
+                if (!belongs(column.getTable())) {
+                    if (isGroupedTotal(column)) throw standaloneTotal();
+                    throw unknown(column.toString());
+                }
             } else if (layer.getJoins()!=null) {
                 // RIGHT/FULL joins with merged columns can return the other table's value.
                 for (var join : layer.getJoins()) {
@@ -180,9 +198,17 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
         }
 
         private Projection expression(Expression expression) {
-            expression.accept(new ExpressionVisitorAdapter() {
+            var visitor = new ExpressionVisitorAdapter() {
+                boolean mainColumn;
+                boolean groupedTotal;
+
                 @Override public void visit(Column column) {
-                    resolve(column);
+                    if (isGroupedTotal(column)) {
+                        groupedTotal=true;
+                    } else {
+                        resolve(column);
+                        mainColumn=true;
+                    }
                 }
 
                 @Override public void visit(AllTableColumns all) {
@@ -199,7 +225,9 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
 
                 @Override public void visit(ParenthesedSelect select) { throw unknown("（标量子查询）"); }
                 @Override public void visit(Select select) { throw unknown("（子查询）"); }
-            });
+            };
+            expression.accept(visitor);
+            if (visitor.groupedTotal && !visitor.mainColumn) throw standaloneTotal();
             return Projection.COMPUTED;
         }
     }

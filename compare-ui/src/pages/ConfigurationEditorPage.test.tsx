@@ -396,6 +396,7 @@ test('explains the main table requirement and keeps both SQL drafts on a table m
   await screen.findByDisplayValue(other)
   const queries = screen.getByRole('region', { name: '两侧查询' })
   expect(queries).toHaveTextContent('两侧 SQL 必须归属同一张主表')
+  expect(queries).toHaveTextContent('分组汇总列可与主表字段共同计算')
   expect(queries).toHaveTextContent('old_amt AS balance')
   expect(queries).toHaveTextContent('new_amt AS balance')
   expect(queries).toHaveTextContent('业务键必须保留原名')

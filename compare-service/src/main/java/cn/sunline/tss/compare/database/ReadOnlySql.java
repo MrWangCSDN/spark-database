@@ -33,9 +33,11 @@ public final class ReadOnlySql {
 
     public static PlainSelect parse(String sql) {
         try {
-            verifyTokens(sql);
+            // JSQLParser 4.9 needs its bounded fallback for COUNT(*) in a joined SELECT.
+            // The token checks and read-only AST checks apply to both parsing paths.
+            boolean groupedCount = verifyTokens(sql);
             var statement = CCJSqlParserUtil.parse(sql, parser -> parser.withTimeOut(2_000)
-                .withAllowComplexParsing(false));
+                .withAllowComplexParsing(groupedCount));
             if (!(statement instanceof PlainSelect select) || select.getFromItem() == null) throw unsafe();
             new ReadOnlySelect().getTables(statement);
             return select;
@@ -44,7 +46,9 @@ public final class ReadOnlySql {
         }
     }
 
-    private static void verifyTokens(String sql) {
+    private static boolean verifyTokens(String sql) {
+        boolean joinedQuery = false;
+        boolean countStar = false;
         if (sql.length() > 65_536) throw unsafe();
         int parentheses = 0;
         for (int i=0;i<sql.length();) {
@@ -68,14 +72,18 @@ public final class ReadOnlySql {
                 String token = sql.substring(i,end).toUpperCase(Locale.ROOT);
                 if (FORBIDDEN.contains(token)) throw unsafe();
                 int next = skipSpace(sql,end);
-                if (at(sql,next,'(')
-                    && (!SAFE_BEFORE_PARENTHESIS.contains(token) || followsDot(sql,i))) throw unsafe();
+                if (at(sql,next,'(')) {
+                    if (!SAFE_BEFORE_PARENTHESIS.contains(token) || followsDot(sql,i)) throw unsafe();
+                    if ("JOIN".equals(token)) joinedQuery = true;
+                    if ("COUNT".equals(token) && at(sql,skipSpace(sql,next+1),'*')) countStar = true;
+                }
                 i=end;
             } else {
                 i++;
             }
         }
         if (parentheses!=0) throw unsafe();
+        return joinedQuery && countStar;
     }
 
     private static int quotedEnd(String sql, int start, char quote) {
