@@ -20,17 +20,21 @@ final class AutoHashPartitionPlanner {
     }
 
     static int plan(String[] args, int maxPartitionNum) throws Exception {
-        return plan(args, maxPartitionNum, null);
+        return plan(args, maxPartitionNum, null, new ComparisonTiming(0, false));
     }
 
-    static int plan(String[] args, int maxPartitionNum, String fullRun) throws Exception {
+    static int plan(String[] args, int maxPartitionNum, String fullRun, ComparisonTiming timing) throws Exception {
         PrimaryKeyHashPlanner.partitionCount(maxPartitionNum);
+        timing.next("countA");
         long oldRows = timedCount(fullRun, "origin", args[SparkHandlerTable.OLD_URL_INDEX],
                 args[SparkHandlerTable.OLD_USER_INDEX], args[SparkHandlerTable.OLD_PASSWORD_INDEX],
                 args[SparkHandlerTable.OLD_DRIVER_INDEX], args[SparkHandlerTable.OLD_TABLE_INDEX]);
+        timing.value("rowsA", oldRows);
+        timing.next("countB");
         long newRows = timedCount(fullRun, "destination", args[SparkHandlerTable.NEW_URL_INDEX],
                 args[SparkHandlerTable.NEW_USER_INDEX], args[SparkHandlerTable.NEW_PASSWORD_INDEX],
                 args[SparkHandlerTable.NEW_DRIVER_INDEX], args[SparkHandlerTable.NEW_TABLE_INDEX]);
+        timing.value("rowsB", newRows);
         return partitions(Math.max(oldRows, newRows), maxPartitionNum);
     }
 

@@ -3,6 +3,7 @@ package cn.sunline.tss.tssveri.spark;
 import org.junit.jupiter.api.Test;
 import org.apache.spark.sql.SparkSession;
 import org.apache.spark.scheduler.SparkListener;
+import org.apache.spark.scheduler.SparkListenerJobStart;
 import org.apache.spark.scheduler.SparkListenerStageSubmitted;
 import scala.collection.JavaConverters;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -78,6 +79,7 @@ class SparkCompatibilityTest {
             previous.put("spark.extraListeners",System.getProperty("spark.extraListeners"));
             System.setProperty("spark.extraListeners",JdbcPartitionListener.class.getName());
             JdbcPartitionListener.partitions=jdbcStagePartitions;
+            JdbcPartitionListener.jobs=0;
             try {
                 SparkHandlerTable.main(new String[]{"compat",url,"sa","","org.h2.Driver","2","1","20260920","1","A",url,"sa","","org.h2.Driver",("HASH".equals(strategy) ? "(SELECT ID AS \"old id\",VAL,TENANT FROM OLD_DATA) old_src" : "OLD_DATA"),url,"sa","","org.h2.Driver",("HASH".equals(strategy) ? "(SELECT TENANT AS \"new tenant\",ID AS \"new id\",VAL FROM NEW_DATA) new_src" : "NEW_DATA"),"20260919"});
             } finally {
@@ -98,6 +100,8 @@ class SparkCompatibilityTest {
                 assertEquals(List.of(1,1),jdbcStagePartitions);
             }
             int resolved=tableLimit==null?globalLimit:tableLimit;
+            // Two metadata jobs, then the existing full collect or the two sample reductions.
+            assertEquals(resolved==-1?3:4,JdbcPartitionListener.jobs,"Timing must not materialize another RDD");
             int samples=resolved==-1?2:Math.min(2,resolved);
             String detailQuery=resolved==-1?"""
                 SELECT r.LINE_RESULT,r.DETAIL_JSON,a.RESULT_DATE
@@ -131,6 +135,8 @@ class SparkCompatibilityTest {
     }
     public static class JdbcPartitionListener extends SparkListener {
         static volatile List<Integer> partitions=new CopyOnWriteArrayList<>();
+        static volatile int jobs;
+        @Override public void onJobStart(SparkListenerJobStart event) { jobs++; }
         @Override public void onStageSubmitted(SparkListenerStageSubmitted event) {
             // Stage RDDs follow narrow dependencies only. Configuration scans are result stages.
             var stage=event.stageInfo();

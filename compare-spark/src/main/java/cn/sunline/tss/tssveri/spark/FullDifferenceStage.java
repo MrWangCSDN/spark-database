@@ -36,6 +36,7 @@ final class FullDifferenceStage {
         final int partition;
         final long attempt;
         final ResultAggregate totals = new ResultAggregate(0);
+        long executeNanos, commitNanos;
 
         PartitionManifest(int partition, long attempt) {
             this.partition = partition;

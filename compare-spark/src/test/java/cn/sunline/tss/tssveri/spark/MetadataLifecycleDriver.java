@@ -64,6 +64,8 @@ public final class MetadataLifecycleDriver implements Driver {
                         if(metadata&&normalized.startsWith("UPDATE TSS_BCOMP_TASK_NEW SET TASK_STATE='4'"))scenario.failureWrittenBeforeSparkClose=SparkSession.getDefaultSession().isDefined()&&!SparkSession.getDefaultSession().get().sparkContext().isStopped();
                         if(!metadata&&normalized.startsWith("SELECT COUNT(*)")) {
                             scenario.sourceCounts.incrementAndGet();scenario.checkClosed("COUNT","STARTUP");
+                            if(scenario.destinationCountFailure!=null && normalized.contains("PHASE_NEW"))
+                                throw scenario.destinationCountFailure;
                         }
                         if(!metadata&&TaskContext.get()!=null) {
                             scenario.distributedReads.incrementAndGet();scenario.checkClosed("COMPARE","STARTUP","STRATEGY");
@@ -93,7 +95,7 @@ public final class MetadataLifecycleDriver implements Driver {
         final List<TrackedConnection> connections=new CopyOnWriteArrayList<>();
         final List<String> violations=new CopyOnWriteArrayList<>();
         final AtomicInteger sourceCounts=new AtomicInteger(),distributedReads=new AtomicInteger(),publications=new AtomicInteger();
-        volatile SQLException publicationFailure,commitFailure,strategyFailure,strategyOpenFailure,strategyCloseFailure;
+        volatile SQLException destinationCountFailure,publicationFailure,commitFailure,strategyFailure,strategyOpenFailure,strategyCloseFailure;
         volatile String stateBeforePublication;
         volatile String editBeforePublication;
         volatile Boolean failureWrittenBeforeSparkClose;
