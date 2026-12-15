@@ -15,14 +15,22 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
 
 /** One validation request. Reuse only its two most recent connections and roll back after each query. */
 final class ConfigurationSqlInspector implements AutoCloseable {
+    private static final Pattern MISSING_COLUMN = Pattern.compile(
+        "(?i)^(?:ERROR:\\s*)?(?:unknown\\s+)?column\\s+[\"']?([a-z_][a-z0-9_$.]{0,127})[\"']?\\s+(?:not found|does not exist|in\\b)");
     private final Map<Database,Connection> connections = new LinkedHashMap<>(2,0.75f,true);
     private final Set<Database> unreachable = new HashSet<>();
+    private final boolean sharedReport;
     static final int TIMEOUT_SECONDS = 10;
+
+    ConfigurationSqlInspector() { this(false); }
+    private ConfigurationSqlInspector(boolean sharedReport) { this.sharedReport = sharedReport; }
+    static ConfigurationSqlInspector forExport() { return new ConfigurationSqlInspector(true); }
 
     record Column(String label, int position) {}
     record Side(String resolvedTable, boolean caseSensitive, Map<String,Column> columns,
@@ -113,7 +121,7 @@ final class ConfigurationSqlInspector implements AutoCloseable {
         List.copyOf(connections.keySet()).forEach(this::release);
     }
 
-    private static void explain(Connection connection, ConfigurationQuery query, boolean oracle) {
+    private void explain(Connection connection, ConfigurationQuery query, boolean oracle) {
         try (var statement = connection.createStatement()) {
             statement.setQueryTimeout(TIMEOUT_SECONDS);
             statement.execute((oracle ? "EXPLAIN PLAN FOR " : "EXPLAIN ")+query.statement());
@@ -121,9 +129,26 @@ final class ConfigurationSqlInspector implements AutoCloseable {
             String state = error.getSQLState();
             boolean unknown = "42703".equals(state) || "42S22".equals(state) || "42122".equals(state)
                 || error.getErrorCode()==904 || error.getErrorCode()==1054;
-            String prefix = query.side()+" SQL EXPLAIN 校验失败，"+(unknown ? "查询字段在表中不存在。":"");
-            throw ApiException.badRequest(unknown ? "SQL_FIELD_NOT_FOUND":"SQL_EXPLAIN_FAILED",prefix+diagnostic(error));
+            String reason = sharedReport ? reportReason(error,unknown)
+                : (unknown ? "查询字段在表中不存在。":"")+diagnostic(error);
+            throw ApiException.badRequest(unknown ? "SQL_FIELD_NOT_FOUND":"SQL_EXPLAIN_FAILED",
+                query.side()+" SQL EXPLAIN 校验失败，"+reason);
         }
+    }
+
+    // Reports can be shared. Even the first line of a driver error can include a literal, login or host.
+    static String reportReason(SQLException error, boolean unknownColumn) {
+        if (unknownColumn) {
+            var match = MISSING_COLUMN.matcher(error.getMessage()==null ? "" : error.getMessage());
+            String name = match.find() ? " "+match.group(1)+" " : "";
+            return "查询字段"+name+"在表中不存在，请核对列名";
+        }
+        String state = error.getSQLState();
+        if ("42501".equals(state) || error.getErrorCode()==1142 || error.getErrorCode()==1031)
+            return "当前连接权限不足，请核对查询和执行计划权限";
+        if ("42P01".equals(state) || "42S02".equals(state)) return "找不到表或视图，请核对表名和模式";
+        if (state!=null && state.startsWith("22")) return "值或类型不匹配，请核对字段类型和查询条件";
+        return "请在编辑页解析 SQL，检查语法、字段类型和数据库权限";
     }
 
     static String diagnostic(SQLException error) {

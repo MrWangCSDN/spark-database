@@ -25,6 +25,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.TreeMap;
 
 @Service
 class TssConfigurationExporter {
@@ -42,18 +43,15 @@ class TssConfigurationExporter {
     private record Saved(BasicConfiguration basic, long origin, long target, String origSql, String destSql,
                          String mapping, List<Field> fields, String reviserName, String reviserUsername) {
         ConfigurationCommand command() {
-            RecordQueryMapping recordQuery;
-            try {
-                recordQuery = ConfigurationRepository.readMapping(mapping);
-            } catch (SQLException error) {
-                throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","物理表回查映射格式错误，请检查映射配置");
-            }
-            return new ConfigurationCommand(basic, new TableSqlConfiguration(origin,target,origSql,destSql,recordQuery),
+            var recordQuery = ConfigurationRepository.readMapping(mapping);
+            if (recordQuery.invalid())
+                throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","物理表回查映射格式错误，请重新填写映射或确认恢复自动识别");
+            return new ConfigurationCommand(basic, new TableSqlConfiguration(origin,target,origSql,destSql,recordQuery.value()),
                 fields.stream().map(Field::rule).toList());
         }
 
-        Configuration payload() {
-            return new Configuration(orDefault(basic.sourceTableName(),basic.name()),basic.name(),
+        Configuration payload(String table) {
+            return new Configuration(table,basic.name(),
                 orDefault(basic.configurationName(),"默认配置"),basic.partitionNum(),basic.sampleLimit(),
                 MaxPartitionNum.effective(basic.maxPartitionNum()),origSql,destSql,fields);
         }
@@ -66,6 +64,7 @@ class TssConfigurationExporter {
     }
 
     private record Snapshot(List<Saved> rows, Map<Long, Database> databases) {}
+    private record Identity(String table, String code) {}
 
     private static final ObjectWriter JSON = new ObjectMapper().writerFor(Configuration.class);
     private static final byte[] HEADER = "-- BD TSS BACKFILL V1\n".getBytes(StandardCharsets.US_ASCII);
@@ -101,21 +100,31 @@ class TssConfigurationExporter {
         }
 
         // No control-plane lock or open metadata transaction during business JDBC calls.
-        var issues = new ArrayList<Issue>();
-        try (var inspector = new ConfigurationSqlInspector()) {
+        var issues = new TreeMap<Long,Issue>();
+        var identities = new HashMap<Identity,Saved>();
+        var entries = new ArrayList<Configuration>();
+        try (var inspector = ConfigurationSqlInspector.forExport()) {
             for (var row : saved.rows()) {
                 try {
-                    TssExportValidation.check(row.command(), saved.databases(), matchByName, inspector);
+                    String table = TssExportValidation.check(row.command(), saved.databases(), matchByName, inspector);
+                    var previous = identities.putIfAbsent(new Identity(table,row.basic.name()),row);
+                    if (previous!=null) {
+                        var duplicate=ApiException.badRequest("DUPLICATE_TSS_CONFIGURATION",
+                            "来源表 "+table+" 和固定配置标识重复，请核对是否重复登记或导入");
+                        issues.putIfAbsent(previous.basic.bcompIndex(),previous.issue(duplicate));
+                        issues.put(row.basic.bcompIndex(),row.issue(duplicate));
+                    }
+                    entries.add(row.payload(table));
                 } catch (ApiException error) {
-                    issues.add(row.issue(error));
+                    issues.put(row.basic.bcompIndex(),row.issue(error));
                 }
             }
         }
-        if (!issues.isEmpty()) throw new TssExportValidation.Failed(saved.rows().size(), issues);
+        if (!issues.isEmpty()) throw new TssExportValidation.Failed(saved.rows().size(), List.copyOf(issues.values()));
         if (!saved.equals(snapshot.execute(status -> readSnapshot()))) {
             throw ApiException.conflict("TSS_CONFIGURATION_CHANGED","校验期间配置或数据库连接已更改，请重新导出");
         }
-        return script(saved.rows());
+        return script(entries);
     }
 
     private Snapshot readSnapshot() {
@@ -162,13 +171,13 @@ class TssConfigurationExporter {
         return new Snapshot(rows,databases);
     }
 
-    private static byte[] script(List<Saved> rows) {
+    private static byte[] script(List<Configuration> rows) {
         var script = new ByteArrayOutputStream();
         script.writeBytes(HEADER);
         for (var row : rows) {
             try {
                 script.writeBytes(PREFIX);
-                script.writeBytes(Base64.getEncoder().encode(JSON.writeValueAsBytes(row.payload())));
+                script.writeBytes(Base64.getEncoder().encode(JSON.writeValueAsBytes(row)));
                 script.writeBytes(SUFFIX);
             } catch (JsonProcessingException error) {
                 throw ApiException.internal("TSS_CONFIGURATION_EXPORT_FAILED", "生成 TSS 配置脚本失败", error);

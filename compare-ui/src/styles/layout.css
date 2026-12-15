@@ -343,6 +343,8 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
 
 /* Configuration SQL analysis */
 .configuration-fields { display: contents; }
+.configuration-fields .mapping-reset { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
+.configuration-fields .mapping-reset input { width: 16px; min-height: 16px; margin: 0; }
 .configuration-editor .notice { overflow-wrap: anywhere; }
 .configuration-editor .section-heading { flex-wrap: wrap; }
 .configuration-editor .section-heading .button { white-space: nowrap; }

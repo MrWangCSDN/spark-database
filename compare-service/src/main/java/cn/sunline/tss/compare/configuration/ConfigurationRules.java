@@ -69,29 +69,43 @@ final class ConfigurationRules {
         if (blank(declared)) declared=basic.sourceTableName();
         if (blank(declared)) return basic.withSourceTable(source);
         String name=ConfigurationQuery.unquote(declared.substring(declared.lastIndexOf('.')+1).trim());
-        if (!source.equalsIgnoreCase(name)) {
-            // Older imports used the configuration code as a fallback, even for a suffixed code.
-            if (current!=null && declared.equals(current.basic().name())) {
-                String original=current.tableSql().origSql();
-                if (!blank(original)) {
-                    var previous=ConfigurationQuery.parse(original,true);
-                    if (source.equalsIgnoreCase(previous.mainTableName()))
-                        return basic.withSourceTable(declared);
-                }
-            }
+        boolean matches=source.equalsIgnoreCase(name);
+        if (current!=null && declared.equals(current.basic().name())) {
+            // An old import could store the fixed code instead of the physical table.
+            String previous=originalTable(current.tableSql().origSql());
+            if (previous!=null && (!matches || suffixed(declared,previous))) matches=source.equalsIgnoreCase(previous);
+            if (previous==null && suffixed(declared,source)) matches=true;
+        }
+        if (!matches) {
             throw ApiException.badRequest("SQL_SOURCE_TABLE_MISMATCH",
                 "源 SQL 主表 "+source+" 与登记的真实表 "+declared+" 不一致，请检查 FROM 首表和配置标识");
         }
         return basic.withSourceTable(declared);
     }
 
-    static void checkSavedSource(BasicConfiguration basic, String source) {
-        // On export the SQL cannot serve as its own proof of the historical source.
-        // A legacy defaulted code such as acct_1 can still identify a query against acct.
+    private static String originalTable(String sql) {
+        if (blank(sql)) return null;
+        try {
+            return ConfigurationQuery.parse(sql,true).mainTableName();
+        } catch (ApiException invalid) {
+            if (!"INVALID_CONFIGURATION_SQL".equals(invalid.code())) throw invalid;
+            return null;
+        }
+    }
+
+    private static boolean suffixed(String code, String source) {
+        return code.regionMatches(true,0,source+"_",0,source.length()+1)
+            && code.substring(source.length()+1).matches("[0-9]+");
+    }
+
+    static String exportSource(BasicConfiguration basic, String source) {
+        // Do not infer a suffix when the physical table itself is named e.g. acct_1.
         String declared=basic.sourceTableName();
-        if (declared!=null && declared.equals(basic.name()) && declared.regionMatches(true,0,source+"_",0,source.length()+1)
-                && declared.substring(source.length()+1).matches("[0-9]+")) return;
-        sourceIdentity(basic,null,source);
+        if (blank(declared) || declared.equals(basic.name())) {
+            if (suffixed(basic.name(),source)) return basic.name().substring(0,source.length());
+            if (basic.name().equalsIgnoreCase(source)) return basic.name();
+        }
+        return sourceIdentity(basic,null,source).sourceTableName();
     }
 
     private static boolean blank(String value) { return value==null || value.isBlank(); }

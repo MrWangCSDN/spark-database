@@ -28,9 +28,9 @@
 
 **Interfaces** 使用 ConfigurationCommand、ConfigurationSqlAnalysis 和已保存的字段规则。GET /api/configurations/export-tss 成功仍为 application/sql。422 返回 code、message、traceId、total、issues，行含 bcompIndex、comparisonCode、sourceTableName、configurationName、module、reviserName、reviserUsername、code、message。
 
-- [ ] 修改导出测试为实际两侧业务库，加入类型、字段、主表、唯一键、EXPLAIN、缺连接、脚本保真、并发变更及多失败配置测试。先用 `mvn -o -B -ntp -Plocal-servlet-tests -Dgauss-jdbc.version=6.0.0 -Dskip.installnodenpm=true -Dskip.npm=true -pl compare-service -Dtest=TssConfigurationExportTest,ConfigurationSqlApiTest,PostgresConfigurationSqlTest test` 观察旧代码错误放行。
-- [ ] 复用保存规则与候选业务键确认。用只读一致快照导出，验证实际字段与键，批内复用连接，对每个失败项收集安全诊断。保留原成功协议，补充 README。
-- [ ] 再运行同一命令，要求全部通过。提交服务端、测试与计划。
+- [x] 修改导出测试为实际两侧业务库，加入类型、字段、主表、唯一键、EXPLAIN、缺连接、脚本保真、并发变更及多失败配置测试。先用 `mvn -o -B -ntp -Plocal-servlet-tests -Dgauss-jdbc.version=6.0.0 -Dskip.installnodenpm=true -Dskip.npm=true -pl compare-service -Dtest=TssConfigurationExportTest,ConfigurationSqlApiTest,PostgresConfigurationSqlTest test` 观察旧代码错误放行。
+- [x] 复用保存规则与候选业务键确认。用只读一致快照导出，验证实际字段与键，批内复用连接，对每个失败项收集安全诊断。保留原成功协议，补充 README。
+- [x] 再运行同一命令，要求全部通过。提交服务端、测试与计划。
 
 ### Task 2: 工作台失败清单和重试
 
@@ -38,10 +38,16 @@
 
 **Interfaces** 读取任务 1 的 422 响应。下载失败配置清单不再发请求，编辑进入 /configurations/{index} 的新标签页。使用原导出接口复查。
 
-- [ ] 为工作台编写多项失败、修订人、分页下载全部 CSV、安全编码、编辑和成功重试测试。运行 `cd compare-ui && npm test -- --run src/pages/DashboardPage.test.tsx` 观察旧页面没有清单。
-- [ ] 保留普通错误。结构化失败时显示清单并支持编辑、下载和重查。导出期间禁用重复提交。
-- [ ] 运行 `cd compare-ui && npm test -- --run && npm run build` 及 Chromium 场景，要求通过。提交 UI 及其测试。
+- [x] 为工作台编写多项失败、修订人、分页下载全部 CSV、安全编码、编辑和成功重试测试。运行 `cd compare-ui && npm test -- --run src/pages/DashboardPage.test.tsx` 观察旧页面没有清单。
+- [x] 保留普通错误。结构化失败时显示清单并支持编辑、下载和重查。导出期间禁用重复提交。
+- [x] 运行 `cd compare-ui && npm test -- --run && npm run build` 及 Chromium 场景，要求通过。提交 UI 及其测试。
 
 ## Final verification
 
 全量 compare-service 测试和打包，检查打包静态文件，检查浏览器导出行为以及 git diff --check。执行独立代码审查，按发现补测试及修复。
+
+## Review and verification
+
+- [x] 在 PostgreSQL 重现错误回显查询字面量，改为只在导出清单使用可分派的说明。
+- [x] 覆盖旧标识与真实数字后缀表、损坏的物理回查映射、空白或重复的字段规则和长整数编号。
+- [x] 拦截 Axon 回补端拒收的重复身份与 NUL 字符。通过前端、浏览器、服务及 Spark 回归，并确认本次免迁移。

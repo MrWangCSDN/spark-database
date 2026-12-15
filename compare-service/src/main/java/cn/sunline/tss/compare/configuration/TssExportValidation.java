@@ -2,6 +2,8 @@ package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.api.ApiException;
+import com.fasterxml.jackson.annotation.JsonInclude;
+import com.fasterxml.jackson.annotation.JsonProperty;
 import org.springframework.http.HttpStatus;
 
 import java.util.ArrayList;
@@ -19,7 +21,12 @@ final class TssExportValidation {
     static final String INCOMPLETE = "INCOMPLETE_TSS_CONFIGURATION";
 
     record Issue(long bcompIndex, String comparisonCode, String sourceTableName, String configurationName,
-                 String module, String reviserName, String reviserUsername, String code, String message) {}
+                 String module, String reviserName, String reviserUsername, String code, String message) {
+        @JsonProperty("bcompIndexText") @JsonInclude(JsonInclude.Include.NON_NULL)
+        public String exactIndex() {
+            return bcompIndex < -9007199254740991L || bcompIndex > 9007199254740991L ? Long.toString(bcompIndex) : null;
+        }
+    }
 
     static final class Failed extends ApiException {
         final int total;
@@ -34,7 +41,7 @@ final class TssExportValidation {
         }
     }
 
-    static void check(ConfigurationCommand command, Map<Long,Database> databases, boolean matchByName,
+    static String check(ConfigurationCommand command, Map<Long,Database> databases, boolean matchByName,
                       ConfigurationSqlInspector inspector) {
         var basic = command.basic();
         var sql = command.tableSql();
@@ -44,6 +51,8 @@ final class TssExportValidation {
         if (blank(sql.destSql())) missing.add("目标 SQL");
         if (command.fields().isEmpty()) missing.add("字段规则");
         if (!missing.isEmpty()) throw ApiException.badRequest(INCOMPLETE, "请补全" + String.join("、",missing));
+        checkText(basic.sourceTableName(),basic.name(),basic.configurationName(),sql.origSql(),sql.destSql());
+        for (var field : command.fields()) checkText(field.name(),field.memo());
         ConfigurationRules.validateBasic(command);
         if (basic.sampleLimit() < -1 || basic.sampleLimit() > 10000) throw ConfigurationService.invalidSampleLimit();
         ConfigurationRules.validateFields(command, matchByName);
@@ -53,10 +62,18 @@ final class TssExportValidation {
             throw ApiException.badRequest("INVALID_CONFIGURATION", "目标库连接不存在，请重新选择目标库");
 
         var analysis = ConfigurationSqlAnalyzer.inspect(command, databases::get, inspector).analysis();
-        ConfigurationRules.checkSavedSource(basic, analysis.sourceTable());
+        String table = ConfigurationRules.exportSource(basic, analysis.sourceTable());
         // validateFields requires an explicit saved key, even if there is only one possible key.
         analysis.selectedFields(command.fields());
         checkStoredColumns(command.fields(), analysis.fields(), matchByName);
+        return table;
+    }
+
+    private static void checkText(String... values) {
+        for (String value:values) {
+            if (value!=null && value.indexOf('\0')>=0)
+                throw ApiException.badRequest("INVALID_TSS_TEXT","配置名称、标识、查询或字段备注含有 NUL 字符，无法回补，请清除后重试");
+        }
     }
 
     private static void checkStoredColumns(List<FieldRule> saved, List<FieldRule> actual, boolean matchByName) {

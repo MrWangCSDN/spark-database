@@ -170,13 +170,16 @@ describe('TSS export validation', () => {
       calls++
       return HttpResponse.json({
         code: 'INCOMPLETE_TSS_CONFIGURATION',message: '有 11 项待修改', total: 11,
-        issues: [{ ...issues[0], configurationName: '  =1+2', reviserName: '+test', message: '第一行,"引号"\r\n下一行' }, ...issues.slice(1)]
+        issues: [{ ...issues[0], bcompIndex: Number('9007199254740993'), bcompIndexText: '9007199254740993',
+          configurationName: '  =1+2', reviserName: '+test', message: '第一行,"引号"\r\n下一行' }, ...issues.slice(1)]
       },{ status:422 })
     }))
     renderPage(<DashboardPage />)
     const user = userEvent.setup()
     await user.click(screen.getByRole('button',{ name: '导出 TSS 配置' }))
     await screen.findByRole('alert')
+    expect(screen.getByRole('table',{ name: '未通过的核对配置' })).toHaveTextContent('#9007199254740993')
+    expect(screen.queryByRole('link',{name: /编辑配置 #9007199/})).not.toBeInTheDocument()
     await user.type(screen.getByRole('searchbox'), '钱明')
     await user.click(screen.getByRole('button',{ name: /下载清单/ }))
     expect(calls).toBe(1)
@@ -191,6 +194,8 @@ describe('TSS export validation', () => {
     expect([...new Uint8Array(bytes).slice(0,3)]).toEqual([239,187,191])
     const csv = new TextDecoder().decode(bytes)
     expect(csv).toContain('修订人')
+    expect(csv).toContain('9007199254740993')
+    expect(csv).not.toContain('9007199254740992')
     expect(csv).toContain('acct_11')
     expect(csv).toContain('钱明')
     expect(csv).toContain('SQL_FIELD_NOT_FOUND')

@@ -123,6 +123,14 @@ class PostgresConfigurationSqlTest {
                 assertThat(row.message()).contains("目标 SQL EXPLAIN").doesNotContain(db.url());
             });
         });
+        // PostgreSQL can echo the literal in a conversion error. The downloadable report must not.
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set DEST_SQL=? where BCOMP_INDEX=1",
+            "select bill,tenant,status from "+table+" where bill='private_customer_value'");
+        assertThatThrownBy(exporter::export).isInstanceOfSatisfying(TssExportValidation.Failed.class, failure ->
+            assertThat(failure.issues).singleElement().satisfies(row -> {
+                assertThat(row.code()).isEqualTo("SQL_EXPLAIN_FAILED");
+                assertThat(row.message()).contains("目标 SQL EXPLAIN").doesNotContain("private_customer_value",db.url());
+            }));
         jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set DEST_SQL=? where BCOMP_INDEX=1",checked.sql().destSql());
         assertThat(new String(exporter.export(),java.nio.charset.StandardCharsets.UTF_8).lines()).hasSize(4);
     }

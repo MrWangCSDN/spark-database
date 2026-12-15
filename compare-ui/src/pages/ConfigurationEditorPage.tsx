@@ -15,6 +15,14 @@ const partitionLimitError = '最大 HASH 分区数必须为 1～256 的整数'
 const sampleLimitError = '每组样本上限必须为 0～10000 的整数'
 type SampleMode = 'inherit' | 'sample' | 'full'
 
+function reusableFields(fields: ConfigurationDetail['fields']) {
+  const counts = new Map<string, number>()
+  const names = fields.map(field => field.name?.trim().toLowerCase() ?? '')
+  for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1)
+  // Never arbitrarily retain one of several conflicting rules for the same result label.
+  return fields.filter((_, i) => names[i] && counts.get(names[i]) === 1)
+}
+
 export function ConfigurationEditorPage() {
   const location = useLocation()
   const raw = location.pathname.split('/').filter(Boolean)[1], creating = raw === 'new', index = Number(raw)
@@ -28,6 +36,9 @@ export function ConfigurationEditorPage() {
   const [analysis, setAnalysis] = useState<ConfigurationSqlAnalysis>()
   const [stale, setStale] = useState(false)
   const [saved, setSaved] = useState(false)
+  const [resetMapping, setResetMapping] = useState(false)
+  const previewFields = useMemo(() => reusableFields(model.fields), [model.fields])
+  const needsRebuild = previewFields.length !== model.fields.length
   const alert = useRef<HTMLDivElement>(null)
   const client = useQueryClient()
   const detail = useQuery({ queryKey: ['configuration', index], queryFn: () => api<ConfigurationDetail>(`/api/configurations/${index}`), enabled: !creating && validIndex })
@@ -38,6 +49,7 @@ export function ConfigurationEditorPage() {
     setAnalysis(undefined)
     setStale(false)
     setSaved(false)
+    setResetMapping(false)
     const { basic } = detail.data
     setModel({ ...detail.data, basic: { ...basic, maxPartitionNum: basic.maxPartitionNum ?? 64, configurationName: basic.configurationName ?? basic.name } })
     const stored = basic.sampleLimit ?? null
@@ -67,7 +79,7 @@ export function ConfigurationEditorPage() {
   }
   const preview = useMutation({
     mutationFn: () => api<ConfigurationSqlAnalysis>('/api/configurations/analyze-sql', {
-      method: 'POST', body: JSON.stringify({ tableSql: model.tableSql, fields: model.fields })
+      method: 'POST', body: JSON.stringify({ tableSql: model.tableSql, fields: previewFields })
     }),
     onSuccess: applyAnalysis,
     onError: requestFailed
@@ -97,7 +109,8 @@ export function ConfigurationEditorPage() {
       if (result.saved) {
         // The server is authoritative even on a direct save without an earlier preview.
         if (result.configuration.fields) {
-          setModel(current => ({ ...current, fields: result.configuration.fields, tableSql: result.configuration.tableSql,
+          setModel(current => ({ ...current, recordQueryInvalid: result.configuration.recordQueryInvalid,
+            fields: result.configuration.fields, tableSql: result.configuration.tableSql,
             basic: { ...current.basic, sourceTableName: result.configuration.basic.sourceTableName } }))
         }
         setStale(false)
@@ -128,7 +141,7 @@ export function ConfigurationEditorPage() {
     if (limit == null || !Number.isInteger(limit) || limit < 1 || limit > 256) return partitionLimitError
     return ''
   }, [model.basic])
-  const keyFields = model.fields.filter(field => field.indexFlag === '1').map(field => field.name)
+  const keyFields = previewFields.filter(field => field.indexFlag === '1').map(field => field.name)
   const needsChoice = !!analysis && analysis.keyOptions.length > 1 && !keyFields.length
   useEffect(() => {
     if (validation && !needsChoice) alert.current?.focus()
@@ -153,6 +166,7 @@ export function ConfigurationEditorPage() {
     const badSample = sampleMode === 'sample' && (!sampleSize || !Number.isInteger(sampleLimit) || Number(sampleLimit) < 0 || Number(sampleLimit) > 10000)
     const error = localError || sqlError || (badSample ? sampleLimitError : '')
     if (error) return setValidation(error)
+    if (needsRebuild) return setValidation('旧字段名为空或重复，请先从 SQL 重新生成字段，核对类型和业务键后保存')
     if (needsChoice) return setValidation('请选择一组业务键后保存')
     if (stale && model.tableSql.recordQuery) {
       preview.mutate(undefined, { onSuccess: () => setValidation('查询已变更，请核对新的业务键和物理表回查映射后保存') })
@@ -160,9 +174,12 @@ export function ConfigurationEditorPage() {
     }
     const mapping = normalizeRecordQuery(model.tableSql.recordQuery, keyFields)
     if (mapping.error) return setValidation(mapping.error)
+    if (model.recordQueryInvalid && !mapping.value && !resetMapping)
+      return setValidation('请重新填写物理表回查映射，或确认恢复自动识别')
+    const recordQuery = model.recordQueryInvalid && !mapping.value ? {} : mapping.value
     // Imported flags describe the previous query. Only submit a key selected in this analysis.
     const fields = analysis ? model.fields : model.fields.map(field => ({ ...field, indexFlag: '0' }))
-    save.mutate({ configuration: { ...model, fields, tableSql: { ...model.tableSql, recordQuery: mapping.value } }, sampleLimit })
+    save.mutate({ configuration: { basic: model.basic, fields, tableSql: { ...model.tableSql, recordQuery } }, sampleLimit })
   }
   const basic = (patch: Partial<ConfigurationDetail['basic']>) => setModel(value => ({ ...value, basic: { ...value.basic, ...patch } }))
   const sql = (patch: Partial<ConfigurationDetail['tableSql']>) => {
@@ -203,12 +220,26 @@ export function ConfigurationEditorPage() {
     <section className="section-block" aria-label="两侧查询"><div className="section-heading"><div><h2>两侧查询</h2><p>两侧 SQL 必须归属同一张主表，以 FROM 首表为准。筛选条件和列顺序可不同。解析和保存时分别执行 EXPLAIN。</p>
       <p>普通字段按结果列名匹配，例如 <code>old_amt AS balance</code> 和 <code>new_amt AS balance</code>。分组汇总列可与主表字段共同计算。</p>
       <p>业务键按两侧最终结果列名匹配主表完整主键或唯一索引。<code>MAX(id) AS id</code> 可匹配 id，<code>id AS id1</code> 不覆盖 id。请确认键值稳定、唯一且非空。</p></div>
-      <button type="button" className="button ghost" onClick={analyze} disabled={busy}>{preview.isPending ? '解析中…' : '解析 SQL'}</button>
+      <button type="button" className="button ghost" onClick={analyze} disabled={busy}>
+        {preview.isPending ? '解析中…' : needsRebuild ? '从 SQL 重新生成字段' : '解析 SQL'}
+      </button>
     </div><div className="sql-grid"><div><label>数据库 A<select value={model.tableSql.origDatabaseId || ''} onChange={e => sql({ origDatabaseId: Number(e.target.value) })}><option value="">请选择</option>{databases.data?.items.map(db => <option key={db.databaseId} value={db.databaseId}>{db.databaseId} · {db.databaseName}</option>)}</select></label><label>{names.origin} SQL<textarea rows={10} value={model.tableSql.origSql} onChange={e => sql({ origSql: e.target.value })} /></label></div><div><label>数据库 B<select value={model.tableSql.destDatabaseId || ''} onChange={e => sql({ destDatabaseId: Number(e.target.value) })}><option value="">请选择</option>{databases.data?.items.map(db => <option key={db.databaseId} value={db.databaseId}>{db.databaseId} · {db.databaseName}</option>)}</select></label><label>{names.destination} SQL<textarea rows={10} value={model.tableSql.destSql} onChange={e => sql({ destSql: e.target.value })} /></label></div></div></section>
+    {needsRebuild && <div className="notice warning" role="status">
+      旧字段名为空或重复。请点击「从 SQL 重新生成字段」，仅保留能按名称唯一匹配的规则。核对字段类型和业务键后再保存。
+    </div>}
     <FieldRulesEditor fieldMatchByName={fieldMatchByName} names={names} fields={model.fields} analysis={analysis} stale={stale}
       onChange={fields => { clearFeedback(); setModel(value => ({ ...value, fields })) }} />
+    {model.recordQueryInvalid && <div className="notice warning" role="status">
+      <span>原物理表回查映射已损坏。请在下方重新填写，或确认恢复自动识别。保存后才会替换原配置。</span>
+      <label className="mapping-reset"><input type="checkbox" checked={resetMapping} disabled={!!model.tableSql.recordQuery}
+        onChange={event => { clearFeedback(); setResetMapping(event.target.checked) }} />确认恢复自动识别</label>
+    </div>}
     <RecordQueryMappingEditor names={names} mapping={model.tableSql.recordQuery} keyFields={keyFields}
-      onChange={recordQuery => setModel(value => ({ ...value, tableSql: { ...value.tableSql, recordQuery } }))} />
+      onChange={recordQuery => {
+        clearFeedback()
+        setResetMapping(false)
+        setModel(value => ({ ...value, tableSql: { ...value.tableSql, recordQuery } }))
+      }} />
     </fieldset>
   </form>
 }

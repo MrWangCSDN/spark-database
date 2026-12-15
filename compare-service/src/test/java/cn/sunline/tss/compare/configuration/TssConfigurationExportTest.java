@@ -22,6 +22,7 @@ import java.util.Properties;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -202,6 +203,16 @@ class TssConfigurationExportTest {
         failed(3,"INVALID_BUSINESS_KEY","INVALID_RECORD_QUERY_MAPPING","INVALID_RECORD_QUERY_MAPPING");
     }
 
+    @Test void includesOnlyKnownColumnIdentifiersOrSafeReasonsInSharedDiagnostics() {
+        var denied = new SQLException("SELECT command denied to user 'private_login'@'private_host'", "42501");
+        assertThat(ConfigurationSqlInspector.reportReason(denied,false))
+            .contains("权限").doesNotContain("private_login","private_host");
+        var unknown = new SQLException("ERROR: column \"missing_amt\" does not exist\ninput 'private_value'", "42703");
+        assertThat(ConfigurationSqlInspector.reportReason(unknown,true)).contains("missing_amt").doesNotContain("private_value");
+        var unrecognized = new SQLException("ERROR: column \"odd name=private_value\" does not exist", "42703");
+        assertThat(ConfigurationSqlInspector.reportReason(unrecognized,true)).doesNotContain("private_value");
+    }
+
     @Test void unavailableOrMissingConnectionIsReportedForEveryAffectedConfiguration() throws Exception {
         for(int i=1;i<=3;i++) save(i,SQL,SQL);
         jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set dest_database_id=99 where bcomp_index=2");
@@ -256,6 +267,79 @@ class TssConfigurationExportTest {
         assertThat(download().lines()).hasSize(2);
         jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set orig_sql=null where bcomp_index=8");
         assertThat(service.find(8).tableSql().origSql()).isEmpty();
+    }
+
+    @Test void repairsMissingOrUnparseableSqlForASuffixedCodeWithoutAllowingAChangeOfPhysicalTable() throws Exception {
+        var service=new ConfigurationService(new ConfigurationRepository(jdbc.getDataSource(),30),()->{},1024,true);
+        save(1,SQL,SQL);
+        save(2,"not a select",SQL);
+        save(3,"select id from bill_2","select id from bill_2");
+        jdbc.update("delete from TSS_BCOMP_TABLE_SQL_NEW where bcomp_index=1");
+        jdbc.update("update TSS_BCOMP_CONF_NEW set source_table_name=bcomp_name");
+        failed(3,"INCOMPLETE_TSS_CONFIGURATION","INVALID_CONFIGURATION_SQL","SQL_SOURCE_TABLE_MISMATCH");
+        for (long index : List.of(1L,2L,3L)) {
+            var current=service.find(index);
+            var next=new ConfigurationCommand(current.basic(),new TableSqlConfiguration(1,2,SQL,SQL),current.fields());
+            if (index==3) {
+                assertThatThrownBy(() -> service.update(index,next)).hasMessageContaining("真实表");
+                continue;
+            }
+            var other=new ConfigurationCommand(current.basic(),new TableSqlConfiguration(1,2,"bill_2","bill_2"),current.fields());
+            assertThatThrownBy(() -> service.update(index,other)).hasMessageContaining("真实表");
+            assertThat(service.update(index,next).saved()).isTrue();
+        }
+        jdbc.update("delete from TSS_BCOMP_CONF_NEW where bcomp_index=3");
+        var lines=download().lines().toList();
+        assertThat(lines).hasSize(3);
+        for (int index=1; index<=2; index++) {
+            var row=record(lines.get(index));
+            assertThat(row.path("sourceTableName").asText()).isEqualTo("acct");
+            assertThat(row.path("comparisonCode").asText()).isEqualTo("acct_"+index);
+        }
+    }
+
+    @Test void marksBothDuplicateIdentitiesAndInvalidTextButAcceptsRealNumberedTables() throws Exception {
+        for (int i=1;i<=4;i++) save(i,SQL,SQL);
+        jdbc.update("update TSS_BCOMP_CONF_NEW set source_table_name='acct_1',bcomp_name='acct_1' where bcomp_index in (2,3)");
+        origin.execute("create table acct_1(id int primary key,note varchar(128))");
+        target.execute("create table acct_1(id int primary key,note varchar(128))");
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set orig_sql='acct_1',dest_sql='acct_1' where bcomp_index=3");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_memo=? where bcomp_index=4","memo\u0000bad");
+        var issues=failed(4,"DUPLICATE_TSS_CONFIGURATION","DUPLICATE_TSS_CONFIGURATION","INVALID_TSS_TEXT").path("issues");
+        assertThat(issues.get(0).path("bcompIndex").asInt()).isEqualTo(1);
+        assertThat(issues.get(1).path("bcompIndex").asInt()).isEqualTo(2);
+        assertThat(issues.get(2).path("bcompIndex").asInt()).isEqualTo(4);
+        jdbc.update("update TSS_BCOMP_CONF_NEW set bcomp_name='acct_2',source_table_name=null where bcomp_index=2");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_memo=null where bcomp_index=4");
+        var lines=download().lines().toList();
+        assertThat(record(lines.get(2)).path("sourceTableName").asText()).isEqualTo("acct");
+        assertThat(record(lines.get(3)).path("sourceTableName").asText()).isEqualTo("acct_1");
+    }
+
+    @Test void exposesAnExactIndexWhenTheBrowserCannotRepresentIt() throws Exception {
+        save(9007199254740993L,SQL,"");
+        var issue=failed(1,"INCOMPLETE_TSS_CONFIGURATION").at("/issues/0");
+        assertThat(issue.path("bcompIndexText").asText()).isEqualTo("9007199254740993");
+    }
+
+    @Test void malformedPhysicalMappingsAreEditableAndOnlyResetByExplicitConfirmation() throws Exception {
+        var service=new ConfigurationService(new ConfigurationRepository(jdbc.getDataSource(),30),()->{},1024,true);
+        save(1,SQL,SQL);
+        for (String bad: List.of("malformed", "{\"origin\":{\"table\":\"acct\"}}")) {
+            jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set record_query_config=?",bad);
+            failed(1,"INVALID_RECORD_QUERY_MAPPING");
+            var current=service.find(1);
+            assertThat(json.valueToTree(current).path("recordQueryInvalid").asBoolean()).isTrue();
+            assertThat(current.tableSql().recordQuery()).isNull();
+            assertThatThrownBy(() -> service.update(1,new ConfigurationCommand(current.basic(),current.tableSql(),current.fields())))
+                .hasMessageContaining("回查映射");
+            assertThatThrownBy(() -> service.copy(1,new CopyConfigurationRequest(2,"other"))).hasMessageContaining("回查映射");
+            assertThat(jdbc.queryForObject("select record_query_config from TSS_BCOMP_TABLE_SQL_NEW",String.class)).isEqualTo(bad);
+            var reset=new TableSqlConfiguration(1,2,SQL,SQL,new RecordQueryMapping(null,null));
+            assertThat(service.update(1,new ConfigurationCommand(current.basic(),reset,current.fields())).saved()).isTrue();
+            assertThat(json.valueToTree(service.find(1)).has("recordQueryInvalid")).isFalse();
+            assertThat(download().lines()).hasSize(2);
+        }
     }
 
     @Test void emptySetStillReturnsNotFound() throws Exception {

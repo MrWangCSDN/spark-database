@@ -89,6 +89,8 @@ public class ConfigurationService {
     }
     private ConfigurationDetail checkEditable(long index,ConfigurationCommand command) {
         var current=find(index);
+        if(current.recordQueryInvalid() && command.tableSql().recordQuery()==null)
+            throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","物理表回查映射已损坏，请重新填写或确认恢复自动识别");
         if(repository.inUse(index))throw ApiException.conflict("CONFIGURATION_IN_USE","核对配置正被等待或运行任务引用");
         if(!java.util.Objects.equals(current.basic().name(),command.basic().name()))throw ApiException.conflict("CONFIGURATION_CODE_IMMUTABLE","固定配置标识不可修改，请编辑配置名称或创建新配置");
         if(command.basic().sourceTableName()!=null && !blank(current.basic().sourceTableName()) && !java.util.Objects.equals(current.basic().sourceTableName(),command.basic().sourceTableName()))throw ApiException.conflict("CONFIGURATION_SOURCE_IMMUTABLE","真实来源表不可修改，请创建新配置");
@@ -115,6 +117,8 @@ public class ConfigurationService {
 
     private ConfigurationSaveResult copyLocked(long index,CopyConfigurationRequest request) {
         var source=find(index);
+        if(source.recordQueryInvalid())
+            throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","请先修复原配置的物理表回查映射再复制");
         if(request==null||request.newIndex()<=0||blank(request.newName()))throw ApiException.badRequest("INVALID_COPY_REQUEST","新编号和名称不能为空");
         var b=source.basic();
         var command=new ConfigurationCommand(new BasicConfiguration(request.newIndex(),request.newName().trim(),b.module(),b.memo(),b.range(),b.timeNode(),b.state(),b.partitionNum(),b.dateMode(),b.maxPartitionNum(),b.sourceTableName(),b.configurationName(),b.configurationScope()),source.tableSql(),source.fields());

@@ -57,9 +57,10 @@ export function FieldRulesEditor({ fields, onChange, names, fieldMatchByName, an
         {!fieldMatchByName && <><th>{names.origin} 字段位置</th><th>{names.destination} 字段位置</th></>}
         <th>业务键</th>
       </tr></thead><tbody>{fields.map((field, index) => <tr key={index}>
-        <td><input aria-label={`字段英文名 ${index + 1}`} value={field.name} readOnly /></td>
-        <td><select aria-label={`字段类型 ${index + 1}`} value={field.type} onChange={event =>
+        <td><input aria-label={`字段英文名 ${index + 1}`} value={field.name ?? ''} readOnly /></td>
+        <td><select aria-label={`字段类型 ${index + 1}`} value={field.type ?? ''} onChange={event =>
           onChange(fields.map((value, i) => i === index ? { ...value, type: event.target.value } : value))}>
+          {!['1','2','3','4'].includes(field.type) && <option value={field.type ?? ''} disabled>类型无效，请重选</option>}
           <option value="1">字符</option><option value="2">数值</option><option value="3" disabled={field.enumIndex == null}>枚举</option><option value="4">日期时间</option>
         </select></td>
         {!fieldMatchByName && <>

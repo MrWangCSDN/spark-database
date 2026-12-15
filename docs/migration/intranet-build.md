@@ -6,6 +6,20 @@
 
 源码包不包含 `.git`、`compare-ui` 源码、`node_modules`、`target`、本地数据库配置、密码或完整依赖缓存；仅提供下述精选离线补充。`SOURCE-COMMIT.txt` 记录打包提交，ZIP 旁的 `.sha256` 文件用于传输校验。
 
+## 本次升级，导出 TSS 配置前全量校验
+
+已能使用当前「导出 TSS 配置」和「保存配置」的环境，本次只需更新带管理台的 BD 服务。无需执行数据库脚本、替换 Spark 作业或重新导入 Axon 配置。
+
+1. 用 JDK 17 在解压后的源码根目录构建。保留现场使用的 Spark 版本参数、BES 和 JDBC 依赖，在 Maven 命令中跳过前端安装与编译。以下命令适用于工程默认 Spark 版本，现场为 3.4 时追加 `-Pspark-3.4`。
+
+   ```bash
+   mvn -pl compare-service -Dskip.installnodenpm=true -Dskip.npm=true clean package
+   ```
+
+2. 选在没有运行中任务时按现场流程停服，备份现有服务 JAR，使用 `compare-service/target/compare-service-1.0.0-SNAPSHOT.jar` 替换原服务包，保留外部配置并重启。浏览器刷新后，在「核对工作台」点击「导出 TSS 配置」。
+3. 服务会对每条库表配置的两侧业务库执行 EXPLAIN 并读取表结构，确认连接具备相应权限。未通过时下载清单，修正后点「重新校验并导出」。全部通过才会下载 SQL。详细操作见 [处理校验清单](../../README.md#导出-tss-配置前处理校验清单)。
+4. 需要回退时停服、恢复备份的服务 JAR 后重启。导出校验不写入配置，配置人员另行保存的修改会保留。
+
 ## 全量归档外键校验修复
 
 生产任务在 `PREPARE_FULL_STORAGE` 报 `ARCHIVE_FOREIGN_KEY` 时，PostgreSQL/GaussDB 版现在通过元库连接的搜索路径解析差异专表和归档头表，按实际对象验证单列 `RUN_ID` 外键及 `ON DELETE CASCADE`。已有归档结构的环境可以直接升级程序。

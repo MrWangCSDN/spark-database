@@ -285,6 +285,74 @@ const unique = { type: 'UNIQUE_INDEX', name: 'UX_REF', columns: ['REF_NO'] }
 const alternatives = { sourceTable: 'ACCT', targetTable: 'ACCT', fields: parsedFields, keyOptions: [primary, unique] }
 const oneKey = { ...alternatives, keyOptions: [primary], fields: parsedFields.map((f, index) => ({ ...f, indexFlag: index < 2 ? '1' : '0' })) }
 
+test('rebuilds ambiguous or blank stored fields only on preview and preserves the unambiguous settings', async () => {
+  nameModeResponses()
+  const user = userEvent.setup()
+  const previews: ConfigurationDetail[] = []
+  const saves: ConfigurationDetail[] = []
+  const fields = [
+    ...nameModeConfiguration.fields, { ...nameModeConfiguration.fields[0], name: ' id ' },
+    { ...nameModeConfiguration.fields[0], name: null }, { ...nameModeConfiguration.fields[0], name: '  ' }
+  ]
+  server.use(
+    http.get('/api/configurations/8', () => HttpResponse.json({ ...nameModeConfiguration, fields })),
+    http.post('/api/configurations/analyze-sql', async ({ request }) => {
+      previews.push(await request.json() as ConfigurationDetail)
+      return HttpResponse.json(oneKey)
+    }),
+    http.put('/api/configurations/8', async ({ request }) => {
+      const configuration = await request.json() as ConfigurationDetail
+      saves.push(configuration)
+      return HttpResponse.json({ saved: true, configuration, cacheRefreshed: true })
+    })
+  )
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  const rebuild = await screen.findByRole('button', { name: '从 SQL 重新生成字段' })
+  const save = screen.getByRole('button', { name: '保存配置' })
+  await user.click(save)
+  expect(await screen.findByRole('alert')).toHaveTextContent('请先从 SQL 重新生成字段')
+  expect(saves).toHaveLength(0)
+  await user.click(rebuild)
+  expect(await screen.findByText(/已自动勾选主键/)).toBeVisible()
+  expect(previews[0].fields).toEqual([nameModeConfiguration.fields[1]])
+  expect(saves).toHaveLength(0)
+  expect(screen.getByLabelText('字段类型 4')).toHaveValue('2')
+  await user.click(save)
+  await waitFor(() => expect(saves).toHaveLength(1))
+  expect(saves[0].fields).toEqual(oneKey.fields)
+})
+
+test.each([true, false])('requires explicit repair of unreadable mappings, automatic mode %s', async automatic => {
+  nameModeResponses()
+  const user = userEvent.setup()
+  const saves: ConfigurationDetail[] = []
+  server.use(
+    http.get('/api/configurations/8', () => HttpResponse.json({ ...nameModeConfiguration, recordQueryInvalid: true })),
+    http.put('/api/configurations/8', async ({ request }) => {
+      const configuration = await request.json() as ConfigurationDetail
+      saves.push(configuration)
+      return HttpResponse.json({ saved: true, configuration, cacheRefreshed: true })
+    })
+  )
+  renderPage(<ConfigurationEditorPage />, '/configurations/8')
+  expect(await screen.findByText(/原物理表回查映射已损坏/)).toBeVisible()
+  const save = screen.getByRole('button', { name: '保存配置' })
+  await user.click(save)
+  expect(await screen.findByRole('alert')).toHaveTextContent('恢复自动识别')
+  expect(saves).toHaveLength(0)
+  if (automatic) {
+    await user.click(screen.getByRole('checkbox', { name: '确认恢复自动识别' }))
+  } else {
+    await user.type(screen.getAllByLabelText('物理主表')[0], 'acct')
+    await user.type(screen.getAllByLabelText('ID 物理列')[0], 'acct_id')
+  }
+  await user.click(save)
+  await waitFor(() => expect(saves).toHaveLength(1))
+  expect(saves[0]).not.toHaveProperty('recordQueryInvalid')
+  expect(saves[0].tableSql.recordQuery).toEqual(automatic ? {} : { origin: { table:'acct', keys:{ ID:'acct_id' } } })
+  expect(screen.queryByText(/原物理表回查映射已损坏/)).not.toBeInTheDocument()
+})
+
 test('a new suffixed configuration shows the actual SQL source table instead of using its code', async () => {
   const user = userEvent.setup()
   server.use(http.post('/api/configurations/analyze-sql', () => HttpResponse.json(oneKey)))

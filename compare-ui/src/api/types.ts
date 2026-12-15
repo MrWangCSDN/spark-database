@@ -24,7 +24,7 @@ export interface ConfigurationSqlAnalysis {
   fields: FieldRule[]
   keyOptions: KeyOption[]
 }
-export interface ConfigurationDetail { basic: BasicConfiguration; tableSql: TableSqlConfiguration; fields: FieldRule[] }
+export interface ConfigurationDetail { basic: BasicConfiguration; tableSql: TableSqlConfiguration; fields: FieldRule[]; recordQueryInvalid?: boolean }
 export interface ConfigurationSaveResult { configuration: ConfigurationDetail; saved: boolean; cacheRefreshed: boolean; warning?: string | null; storageWarning?: string | null }
 export interface FullStorage { full: boolean; tableName: string | null; ready: boolean; message: string | null }
 export interface ResultCleanupSummary { retentionDays: number; cutoff: string; fullArchiveCutoff?: string | null; deletedResults: number; deletedDetails: number; deletedFieldPatterns: number; deletedFieldCounts: number; deletedLegacyDetails: number; deletedFullArchives?: number; deletedFullRecords?: number }
@@ -34,7 +34,7 @@ export interface DatabaseSummary { databaseId: number; databaseName: string | nu
 export interface DatabaseSaveRequest { databaseId: number; databaseName: string; url: string; user: string; driver: string; encryption: string; newPassword: string | null }
 export interface DatabaseConnectionTestResult { success: boolean; databaseProduct: string; databaseVersion: string; elapsedMs: number }
 export interface TssExportIssue {
-  bcompIndex: number; comparisonCode: string | null; sourceTableName: string | null; configurationName: string
+  bcompIndex: number; bcompIndexText?: string; comparisonCode: string | null; sourceTableName: string | null; configurationName: string
   module: string | null; reviserName: string | null; reviserUsername: string | null; code: string; message: string
 }
 export interface ApiError {

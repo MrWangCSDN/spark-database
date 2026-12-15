@@ -63,15 +63,20 @@ public class ConfigurationRepository {
             BASIC_MAPPER,index);
         if(basics.isEmpty())return null;
         // A missing SQL row is itself an export issue. Allow the editor to repair it via normal validated save.
-        TableSqlConfiguration sql=jdbc.queryForObject("""
+        record SqlRow(TableSqlConfiguration sql, boolean invalidMapping) {}
+        var row=jdbc.queryForObject("""
             SELECT s.ORIG_DATABASE_ID,s.DEST_DATABASE_ID,s.ORIG_SQL,s.DEST_SQL,s.RECORD_QUERY_CONFIG
             FROM TSS_BCOMP_CONF_NEW c LEFT JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=c.BCOMP_INDEX
             WHERE c.BCOMP_INDEX=? AND c.BCOMP_TYPE='2'
-            """,(rs,n)->new TableSqlConfiguration(rs.getLong(1),rs.getLong(2),Objects.toString(rs.getString(3),""),
-                Objects.toString(rs.getString(4),""),readMapping(rs.getString(5))),index);
+            """,(rs,n)->{
+                var mapping=readMapping(rs.getString(5));
+                var sql=new TableSqlConfiguration(rs.getLong(1),rs.getLong(2),Objects.toString(rs.getString(3),""),
+                    Objects.toString(rs.getString(4),""),mapping.value());
+                return new SqlRow(sql,mapping.invalid());
+            },index);
         List<FieldRule> fields=jdbc.query("SELECT FIELD_NAME,FIELD_TYPE,FIELD_MEMO,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_ENUM_FLAG,FIELD_ENUM_INDEX,FIELD_PARTITION_FLAG,FIELD_IGNORE_VALUE,FIELD_IGNORE_FLAG FROM TSS_BCOMP_FIELD_NEW WHERE BCOMP_INDEX=? ORDER BY FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_NAME",
             (rs,n)->new FieldRule(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getLong(5),rs.getString(6),rs.getString(7),(Long)rs.getObject(8),rs.getString(9),rs.getString(10),rs.getString(11)),index);
-        return new ConfigurationDetail(basics.get(0),sql,fields);
+        return new ConfigurationDetail(basics.get(0),row.sql(),fields,row.invalidMapping());
     }
 
     PageResult<BasicConfiguration> list(int page,int size){return list(page,size,null);}
@@ -210,10 +215,24 @@ public class ConfigurationRepository {
             index,sql.origDatabaseId(),sql.destDatabaseId(),sql.origSql(),sql.destSql(),writeMapping(sql.recordQuery()));
     }
 
-    static RecordQueryMapping readMapping(String value) throws java.sql.SQLException {
-        if (value == null) return null;
-        try { return JSON.readValue(value,RecordQueryMapping.class); }
-        catch (JsonProcessingException error) { throw new java.sql.SQLException("物理表回查映射格式错误",error); }
+    record SavedMapping(RecordQueryMapping value, boolean invalid) {}
+
+    static SavedMapping readMapping(String value) {
+        if (value==null) return new SavedMapping(null,false);
+        try {
+            var mapping=JSON.readerFor(RecordQueryMapping.class)
+                .with(com.fasterxml.jackson.databind.DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+                .<RecordQueryMapping>readValue(value);
+            if (mapping!=null && (incomplete(mapping.origin()) || incomplete(mapping.destination())))
+                return new SavedMapping(null,true);
+            return new SavedMapping(mapping,false);
+        } catch (JsonProcessingException error) {
+            return new SavedMapping(null,true);
+        }
+    }
+
+    private static boolean incomplete(RecordQueryMapping.Lookup lookup) {
+        return lookup!=null && (lookup.table()==null || lookup.keys()==null || lookup.keys().values().stream().anyMatch(Objects::isNull));
     }
 
     private static String writeMapping(RecordQueryMapping mapping) {
