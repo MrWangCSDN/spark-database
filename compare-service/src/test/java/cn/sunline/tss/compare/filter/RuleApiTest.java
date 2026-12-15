@@ -150,6 +150,134 @@ class RuleApiTest {
     }
     long count(String table){return jdbc.queryForObject("SELECT COUNT(*) FROM TSS_BCOMP_FILTER_"+table+"_NEW",Long.class);}
 
+    private void renameMemoOnFirstRun() {
+        jdbc.update("UPDATE TSS_BCOMP_FIELD_NEW SET FIELD_NAME='remark' WHERE BCOMP_INDEX=1 AND FIELD_NAME='memo'");
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET QUERY_CONTEXT_JSON=REPLACE(QUERY_CONTEXT_JSON,'memo','remark') WHERE RUN_ID=?",runId);
+        jdbc.update("UPDATE TSS_BCOMP_FD_1 SET FIELDS_JSON=REPLACE(FIELDS_JSON,'memo','remark') WHERE RUN_ID=?",runId);
+    }
+
+    private JsonNode getJson(String url) throws Exception {
+        return json.readTree(mvc.perform(get(url)).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray());
+    }
+
+    @ParameterizedTest @EnumSource(MetadataDbType.class)
+    void renamingOneColumnSkipsOnlyTwoOfTenRulesAndFreezesTheReasons(MetadataDbType dialect) throws Exception {
+        setup(dialect);
+        var ids=new java.util.ArrayList<String>();
+        String condition=create("来源摘要","a.memo IS NOT NULL OR b.memo IS NOT NULL","ROW",List.of());
+        String targets=create("两列一起豁免","1=1","FIELD",List.of("memo","Amount"));
+        ids.add(condition);
+        ids.add(targets);
+        ids.add(create("仅原侧","difference_type=3","ROW",List.of()));
+        for(int i=0;i<7;i++)ids.add(create("零命中"+i,"a.amount>100","ROW",List.of()));
+        renameMemoOnFirstRun();
+        var filters=SavedFilters.forDataSource(jdbc.getDataSource(),MetadataSqlDialect.forType(dialect),
+            Clock.fixed(Instant.parse("2026-12-01T04:00:00Z"),ZoneId.of("Asia/Shanghai")));
+        var current=filters.current(runId,false);
+        assertThat(current.state()).isEqualTo("READY");
+        assertThat(current.summary().remainingOnlyOriginCount()).isZero();
+        assertThat(current.summary().remainingDifferentCount()).isEqualTo(2);
+        assertThat(current.summary().fieldCounts()).containsExactlyInAnyOrderEntriesOf(Map.of("Amount",2L,"remark",1L));
+        assertThat(current.summary().hitRowCount()).isOne();
+        assertThat(current.summary().ruleHits()).hasSize(8).filteredOn(h->h.matchedRows()==0).hasSize(7);
+        assertThat(filters.current(runId,false).summary().filterId()).isEqualTo(current.summary().filterId());
+        var raw=filters.current(runId,true).summary();
+        assertThat(raw.rules()).isEmpty();
+        assertThat(raw.remainingOnlyOriginCount()).isOne();
+        String request=id();
+        var saved=apply(request,ids,201);
+        assertThat(saved.required("rules")).hasSize(10);
+        assertThat(saved.required("ruleHits")).hasSize(8);
+        assertThat(saved.at("/fieldCounts/Amount").asInt()).isEqualTo(2);
+        for(var rule:saved.required("rules")) {
+            String key=rule.path("ruleId").asText();
+            if (key.equals(condition))assertThat(rule.required("invalidReason").asText()).contains("条件","a.memo","b.memo");
+            else if (key.equals(targets))assertThat(rule.required("invalidReason").asText()).contains("豁免","memo").doesNotContain("Amount");
+            else assertThat(rule.has("invalidReason")).isFalse();
+        }
+        var edit=new java.util.HashMap<>(draft("来源摘要","a.remark IS NOT NULL","ROW",List.of(),List.of(1)));
+        edit.put("version",1);
+        mvc.perform(put(RULES+"/"+condition).contentType("application/json").content(json.writeValueAsBytes(edit))).andExpect(status().isOk());
+        mvc.perform(delete(RULES+"/"+targets).param("version","1")).andExpect(status().isNoContent());
+        var repaired=filters.current(runId,false).summary();
+        assertThat(repaired.ruleHits()).hasSize(9);
+        assertThat(repaired.remainingDifferentCount()).isOne();
+        assertThat(apply(request,ids,201)).isEqualTo(saved);
+        assertThat(getJson(RUNS+"/"+saved.required("filterId").asText())).isEqualTo(saved);
+        assertThat(getJson(path(runId)+"/latest")).isEqualTo(saved);
+    }
+
+    @Test void allInvalidStillKeepsRawDifferencesAndEvaluatesOtherBindings() throws Exception {
+        setup(MetadataDbType.GDB);
+        var old=draft("摘要","a.memo IS NOT NULL","FIELD",List.of("memo"),List.of(1,2));
+        String rule=postJson(RULES,old,201).required("ruleId").asText();
+        renameMemoOnFirstRun();
+        assertThat(postJson(RULES+"/validate",old,422).path("code").asText()).isEqualTo("FILTER_EXPRESSION_INVALID");
+        var batch=postJson(RUNS+"/batch",Map.of("requestId",id(),"runIds",List.of(runId,otherId),"ruleIds",List.of(rule)),200);
+        assertThat(batch.path("completedCount").asInt()).isEqualTo(2);
+        assertThat(batch.at("/items/0/message").asText()).contains("1","失效");
+        var summary=getJson(path(runId)+"/latest");
+        assertThat(summary.at("/rules/0/invalidReason").asText()).contains("a.memo","豁免","memo");
+        assertThat(summary.required("ruleHits")).isEmpty();
+        assertThat(summary.required("hitRowCount").asInt()).isZero();
+        assertThat(summary.required("excludedRowCount").asInt()).isZero();
+        assertThat(summary.required("remainingDifferentCount").asInt()).isEqualTo(2);
+        assertThat(summary.at("/fieldCounts/remark").asInt()).isOne();
+        var other=getJson(path(otherId)+"/latest");
+        assertThat(other.at("/ruleHits/0/matchedRows").asInt()).isOne();
+        assertThat(other.at("/rules/0").has("invalidReason")).isFalse();
+        assertThat(getJson(RULES+"/"+rule).required("enabled").asBoolean()).isTrue();
+    }
+
+    @Test void typeMismatchIsReportedEvenOnAnEmptyRun() throws Exception {
+        setup(MetadataDbType.GDB);
+        String rule=create("大额","a.amount>100","ROW",List.of());
+        jdbc.update("DELETE FROM TSS_BCOMP_FD_1");
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET QUERY_CONTEXT_JSON=REPLACE(QUERY_CONTEXT_JSON,'\"2\"','\"1\"') WHERE RUN_ID=?",runId);
+        var summary=apply(id(),List.of(rule),201);
+        assertThat(summary.at("/rules/0/invalidReason").asText()).contains("类型","Amount");
+        assertThat(summary.required("ruleHits")).isEmpty();
+        assertThat(summary.required("remainingDifferentCount").asInt()).isZero();
+    }
+
+    @ParameterizedTest @EnumSource(MetadataDbType.class)
+    void managementInspectsOnlyTheLatestUsableHeaderPerBindingWithoutFiltering(MetadataDbType dialect) throws Exception {
+        setup(dialect);
+        String rule=postJson(RULES,draft("共同规则","b.memo IS NULL","ROW",List.of(),List.of(1,2)),201).path("ruleId").asText();
+        renameMemoOnFirstRun();
+        String checked=RULES+"?checkLatest=true";
+        assertThat(getJson(RULES).at("/items/0").has("latestIssues")).isFalse();
+        var entry=getJson(checked).at("/items/0");
+        assertThat(entry.path("ruleId").asText()).isEqualTo(rule);
+        assertThat(entry.path("latestIssues")).hasSize(1);
+        assertThat(entry.at("/latestIssues/0/configurationId").asInt()).isOne();
+        assertThat(entry.at("/latestIssues/0/runId").asText()).isEqualTo(runId);
+        assertThat(entry.at("/latestIssues/0/reason").asText()).contains("b.memo");
+        assertThat(getJson(checked+"&configurationId=2").at("/items/0/latestIssues")).isEmpty();
+
+        // At the same second the daily pointer wins over the lexicographically larger run ID.
+        archive("zzz",1);
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_RESULT_NEW(BCOMP_INDEX,RESULT_DATE,RUN_ID,TASK_BUSI_DATE,TASK_BATCH,TIME_NODE,
+              ORIGIN_COUNT,DESTINATION_COUNT,MATCHED_COUNT,ONLY_ORIGIN_COUNT,ONLY_DESTINATION_COUNT,DIFFERENT_COUNT,
+              DETAIL_LIMIT,ORIGIN_SAMPLES,DESTINATION_SAMPLES,DIFFERENT_SAMPLES,PUBLISHED_AT)
+            VALUES(1,'19991231',?,'20261130','01','D',3,3,0,1,1,2,-1,1,1,2,'20261130120000')
+            """,runId);
+        assertThat(getJson(checked).at("/items/0/latestIssues/0/runId").asText()).isEqualTo(runId);
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20261201000100' WHERE RUN_ID='zzz'");
+        assertThat(getJson(checked).at("/items/0/latestIssues")).isEmpty();
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET RECORD_STORAGE_VERSION=0 WHERE RUN_ID='zzz'");
+        assertThat(getJson(checked).at("/items/0/latestIssues")).hasSize(1);
+        jdbc.update("UPDATE TSS_BCOMP_FILTER_RULE_NEW SET ENABLED='0'");
+        assertThat(getJson(checked).at("/items/0/latestIssues")).isEmpty();
+        jdbc.update("UPDATE TSS_BCOMP_FILTER_RULE_NEW SET ENABLED='1'");
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20261124235959' WHERE RUN_ID=?",runId);
+        assertThat(getJson(checked).at("/items/0/latestIssues")).isEmpty();
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20261130120000',QUERY_CONTEXT_JSON='{}' WHERE RUN_ID=?",runId);
+        assertThat(getJson(checked).at("/items/0/latestIssues")).isEmpty();
+        assertThat(count("RUN")).isZero();
+    }
+
     @Test void substringRuleFiltersExistingUncroppedArchive() throws Exception {
         setup(MetadataDbType.GAUSSDB);
         var rule = draft("match suffix", "SUBSTRING(a.memo,2001,1)='!'", "ROW", List.of(), List.of(1));

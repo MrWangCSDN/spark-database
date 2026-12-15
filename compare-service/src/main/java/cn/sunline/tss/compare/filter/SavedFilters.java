@@ -157,7 +157,13 @@ public class SavedFilters {
             try {
                 FilterSummary summary=FilterBuildScheduler.await(builds.get(i));
                 if (summary==null) {skipped++; items.add(new BatchItem(archive,"SKIPPED",null,null,"没有适用规则"));}
-                else {completed++; items.add(new BatchItem(archive,"COMPLETE",summary.filterId(),null,null));}
+                else {
+                    completed++;
+                    long invalid=summary.rules().stream().filter(rule->rule.invalidReason()!=null).count();
+                    String message=invalid==0 ? null : invalid==summary.rules().size()
+                        ? "全部 "+invalid+" 条规则失效，已保留原始差异" : "已跳过 "+invalid+" 条失效规则";
+                    items.add(new BatchItem(archive,"COMPLETE",summary.filterId(),null,message));
+                }
             } catch (ApiException e) {
                 if (e.code().equals("FILTER_REQUEST_CONFLICT") || e.status()==HttpStatus.SERVICE_UNAVAILABLE) throw e;
                 failed++;
@@ -287,7 +293,7 @@ public class SavedFilters {
             INSERT INTO TSS_BCOMP_FILTER_RUN_NEW(FILTER_ID,ARCHIVE_RUN_ID,REQUEST_ID,REQUEST_HASH,STATE,CREATED_AT,RULES_JSON,
             ORIGINAL_ONLY_ORIGIN_COUNT,ORIGINAL_ONLY_DESTINATION_COUNT,ORIGINAL_DIFFERENT_COUNT,FIELD_COUNTS_JSON)
             VALUES(?,?,?,?,'BUILDING',?,?,?,?,?,'{}')
-            """,filterId,runId,storedKey,hash,created,store.encode(applicable),0L,0L,0L);
+            """,filterId,runId,storedKey,hash,created,store.encode(pass.frozenRules),0L,0L,0L);
         pass.execute();
         store.jdbc.update("""
             UPDATE TSS_BCOMP_FILTER_RUN_NEW SET STATE='COMPLETE',COMPLETED_AT=?,ORIGINAL_ONLY_ORIGIN_COUNT=?,ORIGINAL_ONLY_DESTINATION_COUNT=?,ORIGINAL_DIFFERENT_COUNT=?,REMAINING_ONLY_ORIGIN_COUNT=?,
@@ -355,7 +361,8 @@ public class SavedFilters {
             counts=store.json.readValue(p.counts(),new TypeReference<>(){});
         } catch (JsonProcessingException e) { throw FilterStore.corrupt("ARCHIVE_ROW_INVALID"); }
         Map<String,Long> hits=p.hits()==0 || frozen.isEmpty() ? Map.of() : hitCounts.get(p.filterId());
-        var ruleHits=frozen.stream().map(r->new FilterSummary.RuleHit(r.ruleId(),r.name(),hits.getOrDefault(r.ruleId(),0L))).toList();
+        var ruleHits=frozen.stream().filter(r->r.invalidReason()==null)
+            .map(r->new FilterSummary.RuleHit(r.ruleId(),r.name(),hits.getOrDefault(r.ruleId(),0L))).toList();
         return new FilterSummary(p.filterId(),p.runId(),"COMPLETE",p.created(),p.completed(),p.originalOrigin(),p.originalDestination(),p.originalDifferent(),
             p.remainingOrigin(),p.remainingDestination(),p.remainingDifferent(),p.originalDuplicate(),p.remainingDuplicate(),p.hits(),p.excluded(),counts,frozen,ruleHits);
     }

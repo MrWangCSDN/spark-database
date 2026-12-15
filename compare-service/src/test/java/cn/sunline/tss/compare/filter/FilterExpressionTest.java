@@ -80,6 +80,13 @@ class FilterExpressionTest {
         assertThat(FilterExpression.compile("a.amount=b.AMOUNT AND a.memo IS NULL",fields).referencedFields()).containsExactly("Amount","memo");
         assertThatThrownBy(()->FilterExpression.compile("a.amount=0",List.of(fields.get(0),fields.get(0)))).isInstanceOf(ApiException.class);
     }
+
+    @Test void missingFieldDiagnosticsUseParsedColumnsAndNeverIncludeLiteralValues() {
+        assertThatThrownBy(()->FilterExpression.compile(
+            "COALESCE(a.\"OldMemo\",b.oldmemo)='a.privateValue' AND origin_exists AND b.amount>0",fields))
+            .isInstanceOf(ApiException.class).hasMessageContaining("a.OldMemo").hasMessageContaining("b.oldmemo")
+            .hasMessageNotContaining("privateValue").hasMessageNotContaining("origin_exists").hasMessageNotContaining("amount");
+    }
     @Test void quotedIdentifiersUseConfiguredNamesIncludingEscapedQuotesAndParentheses(){
         var names=List.of(new FilterExpression.Field("gross amount","2"),new FilterExpression.Field("he\"s('","1"));
         var expression=FilterExpression.compile("a.\"gross amount\">0 AND b.\"he\"\"s('\"='ok'",names);

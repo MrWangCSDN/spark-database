@@ -63,8 +63,11 @@ final class FilterExpression {
             require(parser.getNextToken().kind == 0);
             Compiler compiler = new Compiler(fields);
             Term predicate = compiler.term(ast, 1);
-            compatible(predicate.type, Type.BOOLEAN);
+            compiler.checkMissing();
+            compiler.compatible(predicate.type, Type.BOOLEAN);
             return new FilterExpression(predicate, compiler.references);
+        } catch (ApiException e) {
+            throw e;
         } catch (Exception | StackOverflowError e) {
             throw invalid();
         }
@@ -85,11 +88,6 @@ final class FilterExpression {
     }
 
     private static void require(boolean condition) { if (!condition) throw invalid(); }
-
-    private static Type compatible(Type first, Type second) {
-        require(first == Type.NULL || second == Type.NULL || first == second);
-        return first == Type.NULL ? second : first;
-    }
 
     private static BigDecimal checked(BigDecimal value) {
         if (value.precision() > 4096 || Math.abs((long)value.scale()) > 4096)
@@ -135,12 +133,27 @@ final class FilterExpression {
         final Map<String,Integer> positions = new HashMap<>();
         final List<Field> fields;
         final Set<String> references = new TreeSet<>();
+        private final Set<String> missing = new LinkedHashSet<>();
         private int nodes;
 
         Compiler(List<Field> fields) {
             this.fields = List.copyOf(fields);
             for (int i = 0; i < fields.size(); i++)
                 require(positions.put(fields.get(i).name().toLowerCase(Locale.ROOT), i) == null);
+        }
+
+        private void checkMissing() {
+            if (!missing.isEmpty()) throw ApiException.unprocessable("FILTER_EXPRESSION_INVALID",
+                "条件字段 " + String.join("、", missing) + " 不存在", null);
+        }
+
+        private Type compatible(Type first, Type second) {
+            if (first != Type.NULL && second != Type.NULL && first != second) {
+                checkMissing();
+                String columns = references.isEmpty() ? "" : "，请检查字段 " + String.join("、", references);
+                throw ApiException.unprocessable("FILTER_EXPRESSION_INVALID", "条件中的数据类型不匹配" + columns, null);
+            }
+            return first == Type.NULL ? second : first;
         }
 
         Term term(Expression expr, int depth) {
@@ -204,9 +217,9 @@ final class FilterExpression {
 
         private Term column(Column col) {
             require(col.getArrayConstructor() == null);
-            String name = col.getColumnName().toLowerCase(Locale.ROOT);
+            String name = col.getColumnName();
             if (col.getTable() == null) {
-                return switch (name) {
+                return switch (name.toLowerCase(Locale.ROOT)) {
                     case "true", "false" -> literal(Type.BOOLEAN, Boolean.valueOf(name));
                     case "origin_exists" -> new Term(Type.BOOLEAN, row -> row.origin() != null);
                     case "destination_exists" -> new Term(Type.BOOLEAN, row -> row.destination() != null);
@@ -218,8 +231,12 @@ final class FilterExpression {
             require(side.equals("a") || side.equals("b"));
             if (name.startsWith("\"") && name.endsWith("\""))
                 name = name.substring(1,name.length()-1).replace("\"\"","\"");
-            Integer index = positions.get(name);
-            require(index != null);
+            Integer index = positions.get(name.toLowerCase(Locale.ROOT));
+            if (index == null) {
+                // Keep walking the parsed expression to report both sides. checkMissing rejects it before execution.
+                missing.add(side + "." + name);
+                return literal(Type.NULL, null);
+            }
             Field field = fields.get(index);
             references.add(field.name());
             Type type = "2".equals(field.comparisonType()) ? Type.NUMBER : Type.STRING;

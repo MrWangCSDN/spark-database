@@ -4,9 +4,11 @@ import cn.sunline.tss.compare.ControlPlaneLock;
 import cn.sunline.tss.compare.api.ApiException;
 import cn.sunline.tss.compare.api.PageResult;
 import org.springframework.jdbc.core.ResultSetExtractor;
+import org.springframework.jdbc.core.RowCallbackHandler;
 import org.springframework.stereotype.Service;
 
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.annotation.JsonUnwrapped;
 import com.fasterxml.jackson.core.JsonToken;
 import com.fasterxml.jackson.databind.DeserializationContext;
 import com.fasterxml.jackson.databind.JsonDeserializer;
@@ -30,6 +32,8 @@ class DifferenceRules {
         }
     }
     record Validation(boolean valid,List<String> referencedFields) {}
+    record LatestIssue(long configurationId,String runId,String publishedAt,String reason) {}
+    record ManagedRule(@JsonUnwrapped FilterRule definition,List<LatestIssue> latestIssues) {}
     private record Checked(String name,String condition,String action,List<String> targets,boolean enabled,List<Long> bindings,List<String> references) {}
     private final FilterStore store;
     DifferenceRules(FilterStore store) { this.store = store; }
@@ -78,11 +82,13 @@ class DifferenceRules {
             if (names.put(field.name(),field.name())!=null) throw FilterStore.corrupt(code);
         }
         var result=new TreeSet<String>();
+        var missing=new ArrayList<String>();
         for (String target:targets) {
             String actual=names.get(target);
-            if (actual==null) throw ApiException.unprocessable(code,"规则目标字段与配置或归档不匹配",null);
-            result.add(actual);
+            if (actual==null) missing.add(target);
+            else result.add(actual);
         }
+        if (!missing.isEmpty()) throw ApiException.unprocessable(code,"豁免字段 "+String.join("、",missing)+" 不存在",null);
         return result;
     }
 
@@ -171,5 +177,63 @@ class DifferenceRules {
         var found=new HashMap<String,FilterRule>();
         snapshot(ids).forEach(r->found.put(r.ruleId(),r));
         return new PageResult<>(ids.stream().map(found::get).filter(Objects::nonNull).toList(),page,size,total);
+    }
+
+    /** Management only. Do not trigger a filter run or read detail rows while listing rules. */
+    PageResult<ManagedRule> checkedList(int page,int size,Long configurationId) {
+        return store.reads.execute(tx -> {
+            var result=list(page,size,configurationId);
+            var byConfiguration=new TreeMap<Long,List<FilterRule>>();
+            var issues=new HashMap<String,List<LatestIssue>>();
+            for (var rule:result.items()) {
+                issues.put(rule.ruleId(),new ArrayList<>());
+                if (!rule.enabled()) continue;
+                for (long id:rule.configurationIds()) {
+                    if (configurationId==null || configurationId==id)
+                        byConfiguration.computeIfAbsent(id,ignored->new ArrayList<>()).add(rule);
+                }
+            }
+            var ids=List.copyOf(byConfiguration.keySet());
+            String cutoff=store.cutoff();
+            for (int start=0;start<ids.size();start+=200)
+                checkHeaders(ids.subList(start,Math.min(start+200,ids.size())),cutoff,byConfiguration,issues);
+            var rows=result.items().stream().map(r->new ManagedRule(r,List.copyOf(issues.get(r.ruleId())))).toList();
+            return new PageResult<>(rows,page,size,result.total());
+        });
+    }
+
+    private void checkHeaders(List<Long> ids,String cutoff,Map<Long,List<FilterRule>> bindings,Map<String,List<LatestIssue>> issues) {
+        // GDB also supports older MySQL dialects. Resolve ties without a window function.
+        String sql="""
+            SELECT a.BCOMP_INDEX,a.RUN_ID,a.PUBLISHED_AT,a.QUERY_CONTEXT_JSON
+            FROM TSS_BCOMP_FULL_ARCHIVE_NEW a
+            JOIN (
+                SELECT BCOMP_INDEX,MAX(PUBLISHED_AT) AS LAST_PUBLISHED FROM TSS_BCOMP_FULL_ARCHIVE_NEW
+                WHERE BCOMP_INDEX IN (%s) AND PUBLISHED_AT>=? AND RECORD_STORAGE_VERSION=1 AND DETAILS_EXPIRED='0'
+                GROUP BY BCOMP_INDEX
+            ) recent ON recent.BCOMP_INDEX=a.BCOMP_INDEX AND recent.LAST_PUBLISHED=a.PUBLISHED_AT
+            JOIN TSS_BCOMP_CONF_NEW c ON c.BCOMP_INDEX=a.BCOMP_INDEX AND c.BCOMP_TYPE='2' AND c.BCOMP_SAMPLE_LIMIT=-1
+            LEFT JOIN TSS_BCOMP_RESULT_NEW d ON d.BCOMP_INDEX=a.BCOMP_INDEX AND d.RESULT_DATE=a.RESULT_DATE AND d.RUN_ID=a.RUN_ID
+            WHERE a.RECORD_STORAGE_VERSION=1 AND a.DETAILS_EXPIRED='0'
+            ORDER BY a.BCOMP_INDEX,CASE WHEN d.RUN_ID IS NULL THEN 1 ELSE 0 END,a.RUN_ID DESC
+            """.formatted(String.join(",",Collections.nCopies(ids.size(),"?")));
+        var args=new ArrayList<Object>(ids);
+        args.add(cutoff);
+        var seen=new HashSet<Long>();
+        store.jdbc.query(sql,(RowCallbackHandler)rs->{
+            long id=rs.getLong(1);
+            if (!seen.add(id)) return;
+            List<FilterExpression.Field> fields;
+            try {
+                fields=ArchiveRuleCheck.readFields(store,rs.getString(4));
+            } catch (ApiException error) {
+                if (!"ARCHIVE_CONTEXT_UNAVAILABLE".equals(error.code())) throw error;
+                return; // A damaged archive cannot establish that a rule is invalid.
+            }
+            for (var rule:bindings.get(id)) {
+                String reason=ArchiveRuleCheck.check(rule,fields).rule().invalidReason();
+                if (reason!=null) issues.get(rule.ruleId()).add(new LatestIssue(id,rs.getString(2),rs.getString(3),reason));
+            }
+        },args.toArray());
     }
 }

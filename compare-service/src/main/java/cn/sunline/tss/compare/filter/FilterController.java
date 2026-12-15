@@ -36,8 +36,10 @@ class FilterController {
     @GetMapping("/difference-rules/{ruleId}")
     FilterRule get(@PathVariable String ruleId) { return rules.get(ruleId); }
     @GetMapping("/difference-rules")
-    PageResult<FilterRule> rules(@RequestParam(defaultValue="0") int page,@RequestParam(defaultValue="20") int size,
-                                @RequestParam(required=false) Long configurationId) { return rules.list(page,size,configurationId); }
+    PageResult<?> rules(@RequestParam(defaultValue="0") int page,@RequestParam(defaultValue="20") int size,
+                        @RequestParam(required=false) Long configurationId,@RequestParam(defaultValue="false") boolean checkLatest) {
+        return checkLatest ? rules.checkedList(page,size,configurationId) : rules.list(page,size,configurationId);
+    }
 
     @PostMapping("/full-archives/{runId}/filters")
     @ResponseStatus(HttpStatus.CREATED)

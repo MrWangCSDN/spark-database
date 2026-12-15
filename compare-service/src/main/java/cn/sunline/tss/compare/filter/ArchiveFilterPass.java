@@ -1,7 +1,6 @@
 package cn.sunline.tss.compare.filter;
 
 import cn.sunline.tss.compare.api.ApiException;
-import com.fasterxml.jackson.databind.JsonNode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
@@ -22,8 +21,6 @@ final class ArchiveFilterPass {
     private static final int PAGE = 128;
     private static final int MIN_PARALLEL_ROWS = 16;
     private static final String ROW_ERROR = "ARCHIVE_ROW_INVALID";
-    private static final String CONTEXT_ERROR = "ARCHIVE_CONTEXT_UNAVAILABLE";
-    record Compiled(FilterRule rule, FilterExpression condition, Set<String> targets) {}
     private record Raw(long number,String type,String origin,String destination,String fields) {}
     private record Pattern(String fields,String id) {}
     private record ComputedRow(int type, boolean excluded, Set<String> fields, Pattern pattern,
@@ -38,7 +35,8 @@ final class ArchiveFilterPass {
     private final String archiveId, recordTable, filterId;
     private final List<FilterExpression.Field> fields;
     private final Set<String> knownFields;
-    private final List<Compiled> rules;
+    private final List<ArchiveRuleCheck> rules;
+    final List<FilterRule> frozenRules;
     final Map<String,Long> fieldCounts = new TreeMap<>();
     final long[] original = new long[6], remaining = new long[6];
     long hitRows, excludedRows;
@@ -49,27 +47,12 @@ final class ArchiveFilterPass {
         this.archiveId=archiveId;
         this.recordTable=recordTable;
         this.filterId=filterId;
-        this.fields=readFields(store,context);
+        this.fields=ArchiveRuleCheck.readFields(store,context);
         this.knownFields=new HashSet<>();
         fields.forEach(f->knownFields.add(f.name()));
-        this.rules=snapshots.stream().map(r->new Compiled(r,FilterExpression.compile(r.conditionSql(),fields),
-            DifferenceRules.resolve(r.fields(),fields,"FILTER_EXPRESSION_INVALID"))).toList();
-    }
-
-    private static List<FilterExpression.Field> readFields(FilterStore store,String context) {
-        JsonNode node=store.tree(context,CONTEXT_ERROR), fields=node.path("fields");
-        JsonNode version=node.path("version");
-        if (!version.isIntegralNumber() || !version.canConvertToInt() || version.intValue()!=1 || !fields.isArray() || fields.isEmpty())
-            throw FilterStore.corrupt(CONTEXT_ERROR);
-        var names=new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
-        var result=new ArrayList<FilterExpression.Field>();
-        for (JsonNode field:fields) {
-            JsonNode name=field.path("name"), type=field.path("comparisonType");
-            if (!name.isTextual() || name.textValue().isBlank() || !type.isTextual() || !names.add(name.textValue()))
-                throw FilterStore.corrupt(CONTEXT_ERROR);
-            result.add(new FilterExpression.Field(name.textValue(),type.textValue()));
-        }
-        return List.copyOf(result);
+        var checked=snapshots.stream().map(r->ArchiveRuleCheck.check(r,fields)).toList();
+        this.frozenRules=checked.stream().map(ArchiveRuleCheck::rule).toList();
+        this.rules=checked.stream().filter(c->c.rule().invalidReason()==null).toList();
     }
 
     void execute() {
@@ -232,7 +215,7 @@ final class ArchiveFilterPass {
         var kept=new TreeSet<>(originals);
         boolean rowHit=false;
         var hits=new ArrayList<Object[]>();
-        for (Compiled rule:rules) {
+        for (ArchiveRuleCheck rule:rules) {
             ensureActive();
             boolean whole=rule.rule().action().equals("ROW");
             var affected=new TreeSet<String>();
