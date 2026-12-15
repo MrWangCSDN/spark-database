@@ -18,7 +18,7 @@ import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
 import java.time.LocalDate;
 import java.time.format.DateTimeFormatter;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -94,21 +94,19 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
         };
     }
 
-    /** Only a direct, unrenamed column can still represent an indexed main-table column. */
-    enum Projection { ORIGINAL, RENAMED, COMPUTED }
-
-    Map<String,Projection> projections(List<String> physical, UnaryOperator<String> identifier) {
-        var columns = new LinkedHashMap<String,Projection>();
-        for (String name : physical) add(columns, name, Projection.ORIGINAL);
+    /** Validate each layer's input columns and expose only its output labels to the next layer. */
+    Set<String> projections(List<String> physical, UnaryOperator<String> identifier) {
+        var columns = new LinkedHashSet<String>();
+        for (String name : physical) add(columns, name);
         return project(select, columns, identifier);
     }
 
-    private Map<String,Projection> project(PlainSelect layer, Map<String,Projection> physical,
-                                           UnaryOperator<String> identifier) {
+    private Set<String> project(PlainSelect layer, Set<String> physical,
+                                UnaryOperator<String> identifier) {
         FromItem main = layer.getFromItem();
         var input = main instanceof ParenthesedSelect nested
             ? project((PlainSelect)nested.getSelect(), physical, identifier) : physical;
-        var result = new LinkedHashMap<String,Projection>();
+        var result = new LinkedHashSet<String>();
         var resolver = new ProjectionResolver(layer,input,identifier);
         for (var item : layer.getSelectItems()) {
             var expression = item.getExpression();
@@ -118,20 +116,18 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
                 } else if (layer.getJoins()!=null && !layer.getJoins().isEmpty()) {
                     throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",side+" SQL 多表查询请使用主表别名.* 或逐列指定主表字段");
                 }
-                input.forEach((name,column) -> add(result,name,column));
+                input.forEach(name -> add(result,name));
                 continue;
             }
             String label = item.getAlias()==null ? null : unquote(item.getAlias().getName());
             if (expression instanceof Column column) {
-                String name = unquote(column.getColumnName());
-                var projection = resolver.resolve(column);
-                // A later wrapper cannot turn a renamed or computed result back into a key.
-                if (label!=null && !canonical(label).equals(canonical(name))) projection = Projection.RENAMED;
-                add(result,label==null ? name : label,projection);
+                resolver.resolve(column);
+                add(result,label==null ? unquote(column.getColumnName()) : label);
             } else {
                 if (label==null) throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",
                     side+" SQL 计算列请使用 AS 指定结果别名");
-                add(result,label,resolver.expression(expression));
+                resolver.validateExpression(expression);
+                add(result,label);
             }
         }
         return result;
@@ -139,11 +135,11 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
 
     private final class ProjectionResolver {
         private final PlainSelect layer;
-        private final Map<String,Projection> input;
+        private final Set<String> input;
         private final UnaryOperator<String> identifier;
         private final Map<String,Set<String>> groupedTotals;
 
-        ProjectionResolver(PlainSelect layer, Map<String,Projection> input, UnaryOperator<String> identifier) {
+        ProjectionResolver(PlainSelect layer, Set<String> input, UnaryOperator<String> identifier) {
             this.layer=layer;
             this.input=input;
             this.identifier=identifier;
@@ -174,7 +170,7 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
                 side+" SQL 分组汇总列须与主表字段在同一结果表达式中计算，不能单独输出");
         }
 
-        private Projection resolve(Column column) {
+        private void resolve(Column column) {
             String name = canonical(unquote(column.getColumnName()));
             if (column.getTable()!=null && column.getTable().getName()!=null) {
                 if (!belongs(column.getTable())) {
@@ -192,12 +188,10 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
                     }
                 }
             }
-            var projection=input.get(name);
-            if (projection==null) throw unknown(column.toString());
-            return projection;
+            if (!input.contains(name)) throw unknown(column.toString());
         }
 
-        private Projection expression(Expression expression) {
+        private void validateExpression(Expression expression) {
             var visitor = new ExpressionVisitorAdapter() {
                 boolean mainColumn;
                 boolean groupedTotal;
@@ -228,12 +222,11 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
             };
             expression.accept(visitor);
             if (visitor.groupedTotal && !visitor.mainColumn) throw standaloneTotal();
-            return Projection.COMPUTED;
         }
     }
 
-    private void add(Map<String,Projection> result, String label, Projection projection) {
-        if (result.putIfAbsent(canonical(label),projection)!=null) {
+    private void add(Set<String> result, String label) {
+        if (!result.add(canonical(label))) {
             throw ApiException.badRequest("DUPLICATE_FIELD_NAME",side+" SQL 查询字段重复，请检查字段名或别名 "+label);
         }
     }

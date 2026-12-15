@@ -399,7 +399,7 @@ test('explains the main table requirement and keeps both SQL drafts on a table m
   expect(queries).toHaveTextContent('分组汇总列可与主表字段共同计算')
   expect(queries).toHaveTextContent('old_amt AS balance')
   expect(queries).toHaveTextContent('new_amt AS balance')
-  expect(queries).toHaveTextContent('业务键必须保留原名')
+  expect(queries).toHaveTextContent('MAX(id) AS id')
   await user.click(screen.getByRole('button', { name: '保存配置' }))
   expect(await screen.findByRole('alert')).toHaveTextContent(message)
   expect(screen.getByLabelText('核心旧库 SQL')).toHaveValue(original)

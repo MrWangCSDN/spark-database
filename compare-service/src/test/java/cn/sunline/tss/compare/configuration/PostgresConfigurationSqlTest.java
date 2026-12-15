@@ -50,7 +50,7 @@ class PostgresConfigurationSqlTest {
         }
     }
 
-    @Test void comparesOrdinaryAliasesButRequiresTheOriginalPrimaryKeyColumn() throws Exception {
+    @Test void matchesComputedAndOrdinaryAliasesByTheirFinalNames() throws Exception {
         Database db=database();
         var repository=org.mockito.Mockito.mock(ConfigurationRepository.class);
         org.mockito.Mockito.when(repository.database(1L)).thenReturn(db);
@@ -60,7 +60,7 @@ class PostgresConfigurationSqlTest {
              var stmt=connection.createStatement()) {
             stmt.execute("create table "+name+"(a int primary key,old_amt numeric,new_amt numeric)");
             try {
-                String source="select a,old_amt as balance from "+name;
+                String source="select max(a) as a,sum(old_amt) as balance from "+name;
                 String target="select new_amt as \"Balance\",a from "+name;
                 var sql=new TableSqlConfiguration(1,1,source,target);
                 var analysis=analyzer.inspect(new ConfigurationCommand(null,sql,List.of())).analysis();
@@ -72,7 +72,7 @@ class PostgresConfigurationSqlTest {
                 String renamed="select a as a1,old_amt as balance from "+name;
                 var invalid=new TableSqlConfiguration(1,1,renamed,renamed);
                 assertThatThrownBy(() -> analyzer.inspect(new ConfigurationCommand(null,invalid,List.of())))
-                    .isInstanceOf(ApiException.class).hasMessageContaining("保留原名").hasMessageContaining("主键缺少 a");
+                    .isInstanceOf(ApiException.class).hasMessageContaining("结果列名").hasMessageContaining("主键缺少 a");
             } finally {
                 stmt.execute("drop table "+name);
             }

@@ -36,7 +36,7 @@ public record ConfigurationSqlAnalysis(String sourceTable, String targetTable, L
             fields.forEach(field -> missing.remove(canonical(field.name())));
             String hint = missing.isEmpty() ? "" : "查询结果缺少 "+String.join("、",missing)+"。";
             throw ApiException.badRequest("INVALID_BUSINESS_KEY",
-                hint+"业务键必须完整匹配一组主键或唯一索引，键列须在两侧保留原名。请重新解析 SQL 并选择");
+                hint+"业务键必须按两侧最终结果列名完整匹配一组主键或唯一索引。请重新解析 SQL 并选择");
         }
         return withKeys(fields, keys);
     }

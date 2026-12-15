@@ -22,7 +22,7 @@ final class ConfigurationSqlInspector {
 
     record Column(String label, int position) {}
     record Side(String resolvedTable, boolean caseSensitive, Map<String,Column> columns,
-                Map<String,ConfigurationQuery.Projection> projections, List<KeyOption> keys) {
+                List<KeyOption> keys) {
         boolean sameMainTable(Side other) {
             return resolvedTable.equals(other.resolvedTable)
                 || (!caseSensitive && !other.caseSensitive && resolvedTable.equalsIgnoreCase(other.resolvedTable));
@@ -51,7 +51,7 @@ final class ConfigurationSqlInspector {
                 var identifier = ConfigurationQuery.identifiers(metadata);
                 var projections = query.projections(main.values().stream().map(Column::label).toList(),identifier);
                 var output = columns(connection,query.statement(),query);
-                if (!projections.keySet().equals(output.keySet())) {
+                if (!projections.equals(output.keySet())) {
                     throw ApiException.badRequest("INVALID_CONFIGURATION_SQL",query.side()+" SQL 返回字段与解析结果不一致，请明确指定查询字段");
                 }
                 List<KeyOption> keys = readKeys ? ConfigurationTableKeys.read(connection,query,product,mysql,identifier) : List.of();
@@ -59,7 +59,7 @@ final class ConfigurationSqlInspector {
                 String resolved = identifier.apply(query.table().getName());
                 boolean exact = metadata.supportsMixedCaseIdentifiers()
                     || !resolved.equals(identifier.apply(query.mainTableName()));
-                return new Side(resolved, exact, output, projections, keys);
+                return new Side(resolved, exact, output, keys);
             } finally {
                 connection.rollback();
             }

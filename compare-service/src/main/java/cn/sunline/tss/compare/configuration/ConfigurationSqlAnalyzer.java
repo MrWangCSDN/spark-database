@@ -2,7 +2,6 @@ package cn.sunline.tss.compare.configuration;
 
 import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.api.ApiException;
-import cn.sunline.tss.compare.configuration.ConfigurationQuery.Projection;
 import cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.KeyOption;
 import cn.sunline.tss.compare.configuration.ConfigurationSqlInspector.Column;
 import cn.sunline.tss.compare.configuration.ConfigurationSqlInspector.Side;
@@ -61,7 +60,8 @@ final class ConfigurationSqlAnalyzer {
             fields.add(field);
             labels.put(name,field.name());
         }
-        var options = candidates(sourceTable,source,destination,labels);
+        // Both result sets already have the same canonical labels, including any AS aliases.
+        var options = candidates(sourceTable,source.keys(),labels);
         var result = options.size()==1 ? ConfigurationSqlAnalysis.withKeys(fields,options.get(0).columnSet()) : List.copyOf(fields);
         var analysis = new ConfigurationSqlAnalysis(sourceTable,targetTable,result,options);
         var stored = new TableSqlConfiguration(sql.origDatabaseId(),sql.destDatabaseId(),sourceQuery.stored(),
@@ -106,17 +106,15 @@ final class ConfigurationSqlAnalyzer {
             "0",previous.enumFlag(),previous.enumIndex(),"0",previous.ignoreValue(),previous.ignoreFlag());
     }
 
-    private static List<KeyOption> candidates(String table, Side source, Side target, Map<String,String> labels) {
+    private static List<KeyOption> candidates(String table, List<KeyOption> indexes, Map<String,String> labels) {
         var result = new ArrayList<KeyOption>();
         var hints = new ArrayList<String>();
         var seen = new HashSet<Set<String>>();
-        for (var key : source.keys()) {
+        for (var key : indexes) {
             var columns = key.columnSet();
             // Many drivers also report the primary key's backing index as a unique index.
             if (columns.size()!=key.columns().size() || !seen.add(columns)) continue;
-            var missing = key.columns().stream().filter(name ->
-                source.projections().get(canonical(name))!=Projection.ORIGINAL ||
-                target.projections().get(canonical(name))!=Projection.ORIGINAL).toList();
+            var missing = key.columns().stream().filter(name -> !labels.containsKey(canonical(name))).toList();
             if (missing.isEmpty()) {
                 result.add(new KeyOption(key.type(),key.name(),key.columns().stream()
                     .map(name -> labels.get(canonical(name))).toList()));
@@ -128,7 +126,7 @@ final class ConfigurationSqlAnalyzer {
         if (result.isEmpty()) {
             String hint = hints.isEmpty() ? "" : "。"+String.join("，",hints);
             throw ApiException.badRequest("SQL_KEY_NOT_COVERED",
-                "查询字段中没有覆盖主键或者唯一索引所有字段，请在两侧直接查询主表 "+table+" 的任一组完整键列并保留原名"+hint);
+                "查询字段中没有覆盖主键或者唯一索引所有字段，请检查两侧最终结果列名或 AS 别名是否覆盖主表 "+table+" 的一组完整键列"+hint);
         }
         return List.copyOf(result);
     }

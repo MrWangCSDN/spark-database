@@ -156,7 +156,8 @@ class ConfigurationSqlApiTest {
 
     @Test void incompleteCompositeAndOrdinaryIndexesCannotBeUsedEvenThroughDirectSave() throws Exception {
         for (String sql : List.of("select amount from acct","select id, amount from acct",
-                "select tenant, amount as id from acct","select tenant,id+1 as id from acct")) {
+                "select tenant, max(amount) as amount from acct group by tenant",
+                "select max(id) as id, amount from acct group by amount")) {
             var error = request("create",400,body(sql,sql,field("AMOUNT",true)));
             assertThat(error.path("code").asText()).as(sql).isEqualTo("SQL_KEY_NOT_COVERED");
             assertThat(error.path("message").asText()).contains("查询字段中没有覆盖主键或者唯一索引所有字段");
@@ -254,7 +255,7 @@ class ConfigurationSqlApiTest {
         ) g on g.id=a.id
         where not exists (select 1 from detail x where x.id=a.id and x.extra='skip')""";
 
-    @Test void groupedAdjustmentWorksInAxonWrapperOnEitherSideAndIsNeverAKey() throws Exception {
+    @Test void groupedAdjustmentWorksInAxonWrapperAndCanSupplyAKeyLabel() throws Exception {
         String sql="select a.tenant, a.id, (a.amount + coalesce(g.delta,0)) as amount "+GROUPED;
         String shell="(select result_q.tenant, result_q.id, result_q.amount from ("+sql+") result_q) orig";
         var preview=request("preview",200,body(SELECT,sql));
@@ -264,9 +265,10 @@ class ConfigurationSqlApiTest {
         assertThat(saved.at("/fields/2/name").asText()).isEqualTo("AMOUNT");
         assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("0");
         assertThat(exportedConfiguration().path("origSql").asText()).isEqualTo(shell);
-        String fake="select a.tenant, a.id + g.delta as id, a.amount "+GROUPED;
-        assertThat(request("edit",400,body(fake,SELECT)).path("code").asText()).isEqualTo("SQL_KEY_NOT_COVERED");
-        assertThat(exportedConfiguration().path("origSql").asText()).isEqualTo(shell);
+        String computed="select a.tenant, a.id + g.delta as id, a.amount "+GROUPED;
+        var updated=request("edit",200,body(computed,SELECT)).path("configuration");
+        assertThat(updated.at("/fields/1/indexFlag").asText()).isEqualTo("1");
+        assertThat(exportedConfiguration().at("/fields/1/key").asBoolean()).isTrue();
     }
 
     @Test void groupedCountStillChecksEveryNestedClauseAndRequiresReadOnlySql() throws Exception {
@@ -432,20 +434,60 @@ class ConfigurationSqlApiTest {
     @Test void renamedKeyMembersDoNotCoverTheOriginalKeyEvenWhenBothSidesAgree() throws Exception {
         for (String sql : List.of("select tenant,id as id1 from acct",
                 "select ref_no as reference_no,amount from acct",
-                "select tenant,id as id1,amount as id from acct",
-                "select q.tenant,q.id1 as id from (select tenant,id as id1 from acct) q")) {
+                "select q.tenant,q.id as id1 from (select tenant,max(id) as id from acct group by tenant) q")) {
             for (String action : List.of("preview","create")) {
                 var error=request(action,400,body(sql,sql));
                 assertThat(error.path("code").asText()).as(sql).isEqualTo("SQL_KEY_NOT_COVERED");
-                assertThat(error.path("message").asText()).contains("保留原名",
+                assertThat(error.path("message").asText()).contains("结果列名",
                     sql.contains("ref_no") ? "唯一索引 UX_REF 缺少 REF_NO" : "主键缺少 ID");
             }
         }
-        String fake="select tenant,amount as id,amount from acct";
-        for (String command : List.of(body(SELECT,fake),body(fake,SELECT))) {
-            assertThat(request("create",400,command).path("code").asText()).isEqualTo("SQL_KEY_NOT_COVERED");
-        }
         assertThat(reloads).hasValue(0);
+    }
+
+    @Test void aggregateKeyLabelsSurviveAxonProjectionSaveAndBackfillExport() throws Exception {
+        String grouped="select a.tenant, max(a.id) as last_id, sum(a.amount) as amount from acct a "
+            +"where exists (select 1 from acct x where x.tenant=a.tenant and x.id=a.id) group by a.tenant";
+        String source="(select result_q.tenant, result_q.last_id as id, result_q.amount from ("+grouped+") result_q) orig";
+        String other="select amount,coalesce(id,0) as \"Id\",tenant from acct";
+        var command=body(source,other);
+        var preview=request("preview",200,command);
+        assertThat(preview.at("/keyOptions/0/columns").toString()).isEqualTo("[\"TENANT\",\"ID\"]");
+        var saved=request("create",201,command).path("configuration");
+        assertThat(saved.at("/fields/1/indexFlag").asText()).isEqualTo("1");
+        var row=exportedConfiguration();
+        assertThat(row.path("origSql").asText()).isEqualTo(source);
+        assertThat(row.at("/fields/0/key").asBoolean()).isTrue();
+        assertThat(row.at("/fields/0/newIndex").asInt()).isEqualTo(3);
+        assertThat(row.at("/fields/1/key").asBoolean()).isTrue();
+        assertThat(row.at("/fields/2/key").asBoolean()).isFalse();
+    }
+
+    @Test void mainColumnOrExpressionMaySupplyAKeyLabelOnEitherSide() throws Exception {
+        for (String expression : List.of("amount", "id+1", "1")) {
+            String sql="select tenant,"+expression+" as id,amount from acct";
+            for (String command : List.of(body(SELECT,sql),body(sql,SELECT))) {
+                var preview=request("preview",200,command);
+                assertThat(preview.at("/fields/1/indexFlag").asText()).as(expression).isEqualTo("1");
+            }
+        }
+        String repeated="select tenant,id as id1,amount as id from acct";
+        var saved=request("create",201,body(repeated,repeated)).path("configuration");
+        assertThat(saved.at("/fields/1/indexFlag").asText()).isEqualTo("0");
+        assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("1");
+    }
+
+    @Test void calculatedPrimaryAndUniqueKeysStillRequireAnExplicitCompleteChoice() throws Exception {
+        String sql="select tenant,max(id) as id,max(ref_no) as ref_no from acct group by tenant";
+        var response=request("create",400,body(sql,sql));
+        assertThat(response.path("code").asText()).isEqualTo("BUSINESS_KEY_SELECTION_REQUIRED");
+        assertThat(response.at("/analysis/keyOptions/0/type").asText()).isEqualTo("PRIMARY_KEY");
+        assertThat(response.at("/analysis/keyOptions/1/type").asText()).isEqualTo("UNIQUE_INDEX");
+        assertThat(request("create",400,body(sql,sql,field("id",true))).path("code").asText())
+            .isEqualTo("INVALID_BUSINESS_KEY");
+        var saved=request("create",201,body(sql,sql,field("ref_no",true))).path("configuration");
+        assertThat(saved.at("/fields/1/indexFlag").asText()).isEqualTo("0");
+        assertThat(saved.at("/fields/2/indexFlag").asText()).isEqualTo("1");
     }
 
     @Test void aRenamedPrimaryKeyIsOrdinaryAndOnlyTheIntactUniqueIndexIsSelectable() throws Exception {
@@ -459,7 +501,7 @@ class ConfigurationSqlApiTest {
         for (String key : List.of("id","id1")) {
             var error=request("create",400,body(sql,sql,field("tenant",true),field(key,true)));
             assertThat(error.path("code").asText()).isEqualTo("INVALID_BUSINESS_KEY");
-            assertThat(error.path("message").asText()).contains("保留原名");
+            assertThat(error.path("message").asText()).contains("结果列名");
             if (key.equals("id")) assertThat(error.path("message").asText()).containsIgnoringCase("缺少 id");
         }
         var saved=request("create",201,body(sql,sql)).path("configuration");
