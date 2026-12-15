@@ -39,7 +39,7 @@ function RulesList({ configurationId }: { configurationId?: number }) {
   return <div className="page rules-list">
     <div className="page-heading">
       <div><h1>差异规则</h1><p>使用 SQL 布尔条件豁免指定字段或排除整行。规则可绑定多个全量存档配置。</p>
-        {!!list.data?.items.some(rule => rule.latestIssues?.length) && <p>按各配置最近一次可用的全量比对结果检查。悬停或点击「规则失效」查看受影响的配置和字段。</p>}
+        {list.isSuccess && list.data.items.some(rule => rule.latestIssues?.length) && <p>按各配置最近一次可用的全量比对结果检查。悬停或点击「规则失效」查看受影响的配置和字段。</p>}
         {configurationId !== undefined && <p>配置 #{configurationId} <Link className="row-link" to="/difference-rules">查看全部规则</Link></p>}</div>
       {canCreate && <Link className="button primary" to="/difference-rules/new">新建规则</Link>}
     </div>
@@ -50,7 +50,7 @@ function RulesList({ configurationId }: { configurationId?: number }) {
     {!!list.data?.items.length && <div className="table-wrap"><table>
       <thead><tr><th scope="col">规则</th><th scope="col">处理动作</th><th scope="col">绑定配置</th><th scope="col">状态</th><th scope="col">更新时间</th><th scope="col"><span className="sr-only">操作</span></th></tr></thead>
       <tbody>{list.data.items.map(rule => <tr key={rule.ruleId}>
-        <td><div className="rule-name"><strong>{rule.name}</strong><LatestRuleWarnings rule={rule} /></div>
+        <td><div className="rule-name"><strong>{rule.name}</strong>{list.isSuccess && <LatestRuleWarnings rule={rule} />}</div>
           <small className="rules-sql-preview mono" title={rule.conditionSql}>{rule.conditionSql}</small></td>
         <td>{rule.action === 'FIELD' ? <>豁免字段<small className="break-value">{rule.fields.join('、')}</small></> : '排除整行'}</td>
         <td title={rule.configurationIds.map(id => `#${id}`).join('、')}><span className="rule-mobile-label">绑定配置 </span>{rule.configurationIds.length} 项</td>

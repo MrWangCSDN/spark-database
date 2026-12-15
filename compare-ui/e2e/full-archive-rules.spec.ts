@@ -794,3 +794,56 @@ test('invalid rules in daily details retain all raw counts when none can run', a
   await page.getByLabel('差异口径').selectOption('original')
   await expect(page.getByText(/规则失效/)).toHaveCount(0)
 })
+
+test('an open invalid rule explanation survives polling only for the same archive version', async ({ page }) => {
+  await page.clock.install()
+  let changed = false, pause = false
+  let finish!: () => void
+  const pending = new Promise<void>(resolve => { finish = resolve })
+  const old = { ...current, summary: { ...current.summary, rules: [skipped], ruleHits: [] } }
+  await page.route(url => url.pathname === '/api/full-archives', async route => {
+    if (pause) await pending
+    return route.fulfill({ json: pagination([{ ...archive, current: changed ? original : old }]) })
+  })
+  await page.goto('/full-archives')
+  const badge = page.getByRole('button', { name: '规则失效 1 条' })
+  await badge.click()
+  const dialog = page.getByRole('dialog', { name: '规则失效原因' })
+  await expect(dialog).toContainText(missingAmount)
+  pause = true
+  try {
+    await page.clock.fastForward(16000)
+    await expect(page.getByText(/正在读取差异/)).toBeAttached()
+    await expect(dialog).toBeVisible()
+  } finally {
+    pause = false
+    finish()
+  }
+  await expect(page.getByText(/正在读取差异/)).toHaveCount(0)
+  await expect(dialog).toBeVisible()
+  await expect(dialog.getByRole('button', { name: '关闭' })).toBeFocused()
+  changed = true
+  await page.clock.fastForward(16000)
+  await expect(dialog).toHaveCount(0)
+  await expect(badge).toHaveCount(0)
+})
+
+test('failed management refresh hides stale invalid rule diagnoses until a successful retry', async ({ page }) => {
+  let failed = false
+  const latestIssues = [{ configurationId: 34, runId, publishedAt: archive.publishedAt, reason: missingAmount }]
+  await page.route(url => url.pathname === '/api/difference-rules', route => failed
+    ? route.fulfill({ status: 500, json: { code: 'UNAVAILABLE', message: '读取异常' } })
+    : route.fulfill({ json: pagination([{ ...fieldRule, latestIssues }]) }))
+  await page.route('**/api/configurations?*', route => route.fulfill({ json: pagination([config.basic]) }))
+  await page.goto('/difference-rules')
+  const badge = page.getByRole('button', { name: '规则失效' })
+  await expect(badge).toBeVisible()
+  failed = true
+  await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange', { bubbles: true })))
+  await expect(page.getByText('差异规则读取失败')).toBeVisible()
+  await expect(badge).toHaveCount(0)
+  await expect(page.getByText(/按各配置最近一次/)).toHaveCount(0)
+  failed = false
+  await page.getByRole('button', { name: '重试' }).click()
+  await expect(badge).toBeVisible()
+})

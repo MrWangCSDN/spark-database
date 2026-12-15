@@ -278,6 +278,24 @@ class RuleApiTest {
         assertThat(count("RUN")).isZero();
     }
 
+    @ParameterizedTest @org.junit.jupiter.params.provider.ValueSource(strings={"9",""})
+    void corruptComparisonTypesNeverSkipRulesOrPublishVersions(String broken) throws Exception {
+        setup(MetadataDbType.GDB);
+        String rule=create("金额规则","a.amount>0","ROW",List.of());
+        jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET QUERY_CONTEXT_JSON=REPLACE(QUERY_CONTEXT_JSON,'\"2\"',?) WHERE RUN_ID=?",
+            "\""+broken+"\"",runId);
+        var managed=getJson(RULES+"?checkLatest=true").at("/items/0/latestIssues");
+        assertThat(managed).isEmpty();
+        assertThat(apply(id(),List.of(rule),422).path("code").asText()).isEqualTo("ARCHIVE_CONTEXT_UNAVAILABLE");
+        var filters=SavedFilters.forDataSource(jdbc.getDataSource(),MetadataSqlDialect.forType(MetadataDbType.GDB),
+            Clock.fixed(Instant.parse("2026-12-01T04:00:00Z"),ZoneId.of("Asia/Shanghai")));
+        var current=filters.current(runId,false);
+        assertThat(current.errorCode()).isEqualTo("ARCHIVE_CONTEXT_UNAVAILABLE");
+        assertThat(current.summary()).isNull();
+        assertThat(count("RUN")).isZero();
+        assertThat(count("HIT")).isZero();
+    }
+
     @Test void substringRuleFiltersExistingUncroppedArchive() throws Exception {
         setup(MetadataDbType.GAUSSDB);
         var rule = draft("match suffix", "SUBSTRING(a.memo,2001,1)='!'", "ROW", List.of(), List.of(1));

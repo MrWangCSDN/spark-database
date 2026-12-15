@@ -9,6 +9,7 @@ import java.util.*;
 record ArchiveRuleCheck(FilterRule rule, FilterExpression condition, Set<String> targets) {
     private static final String CONTEXT_ERROR = "ARCHIVE_CONTEXT_UNAVAILABLE";
     private static final String INCOMPATIBLE = "FILTER_EXPRESSION_INVALID";
+    private static final Set<String> FIELD_TYPES = Set.of("1","2","3","4");
 
     static ArchiveRuleCheck check(FilterRule rule, List<FilterExpression.Field> fields) {
         var reasons = new ArrayList<String>();
@@ -39,7 +40,8 @@ record ArchiveRuleCheck(FilterRule rule, FilterExpression condition, Set<String>
         var result=new ArrayList<FilterExpression.Field>();
         for (JsonNode field:fields) {
             JsonNode name=field.path("name"), type=field.path("comparisonType");
-            if (!name.isTextual() || name.textValue().isBlank() || !type.isTextual() || !names.add(name.textValue()))
+            if (!name.isTextual() || name.textValue().isBlank() || !type.isTextual() ||
+                !FIELD_TYPES.contains(type.textValue()) || !names.add(name.textValue()))
                 throw FilterStore.corrupt(CONTEXT_ERROR);
             result.add(new FilterExpression.Field(name.textValue(),type.textValue()));
         }

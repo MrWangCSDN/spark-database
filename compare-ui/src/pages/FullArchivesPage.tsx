@@ -51,8 +51,8 @@ export function FullArchivesPage() {
     </tr></thead><tbody>{list.data.items.map(item => {
       const label = item.configurationDisplayName || item.configurationName
       const names = databaseLabels(item)
-      const current = list.isFetching || list.isError ? undefined : currentDifferenceSummary(item.current, item.runId)
-      const differenceCount = current && current.remainingOnlyOriginCount + current.remainingOnlyDestinationCount + current.remainingDifferentCount + (current.remainingDuplicateCount ?? 0)
+      const current = list.isError ? undefined : currentDifferenceSummary(item.current, item.runId)
+      const differenceCount = list.isFetching ? undefined : current && current.remainingOnlyOriginCount + current.remainingOnlyDestinationCount + current.remainingDifferentCount + (current.remainingDuplicateCount ?? 0)
       const selectedRun = Object.hasOwn(selected, item.runId)
       return <tr key={item.runId}>
         <td><input className="table-checkbox" type="checkbox" checked={selectedRun} disabled={!item.current?.ignoreSqlAllowed && !selectedRun}
