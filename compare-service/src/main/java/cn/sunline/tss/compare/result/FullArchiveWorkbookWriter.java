@@ -28,12 +28,27 @@ final class FullArchiveWorkbookWriter {
             // The export includes an entry for every frozen rule, including those that matched zero records.
             boolean zeroRules=data.dedicated() && data.filter()!=null && data.hits().isEmpty();
             String basis=data.filter()==null?"历史原始统计":"所选规则剩余差异";
+            long skipped=data.hits().stream().filter(rule->rule.invalidReason()!=null).count();
+            if (skipped>0) {
+                row(summary,"失效规则数",skipped);
+                basis=skipped==data.hits().size()?"全部规则失效，已保留原始差异":basis+"（已跳过 "+skipped+" 条失效规则）";
+            }
             row(summary,"统计口径",zeroRules?"专表原始差异（零规则）":basis);
             if(data.filter()!=null)row(summary,"规则修订",data.filter().path("revision").asText(data.versionLabel()));
             var fields=book.createSheet("字段统计");row(fields,"字段",data.filter()==null || zeroRules?"原始差异数量":"剩余差异数量");new TreeMap<>(data.fields()).forEach((f,c)->row(fields,f,c));
-            var rules=book.createSheet("规则命中");row(rules,"规则名称","条件","动作","规则版本","命中记录");
-            for(var hit:data.hits())row(rules,hit.get("name"),hit.get("conditionSql"),hit.get("action"),hit.get("version"),hit.get("count"));
+            var rules=book.createSheet("规则命中");row(rules,"规则名称","条件","动作","规则版本","命中记录","执行状态","失效原因");
+            var wrapped=book.createCellStyle();
+            wrapped.setWrapText(true);
+            for(var hit:data.hits()) {
+                boolean invalid=hit.invalidReason()!=null;
+                row(rules,hit.name(),hit.conditionSql(),hit.action(),hit.version(),invalid?"—":hit.count(),
+                    invalid?"规则失效":hit.count()==0?"未命中":"已命中");
+                if (invalid) RuleReasonCells.write(rules.getRow(rules.getLastRowNum()),6,hit.invalidReason(),wrapped);
+            }
             for(var sheet:book){sheet.createFreezePane(0,1);for(int i=0;i<sheet.getRow(0).getLastCellNum();i++)sheet.setColumnWidth(i,i==1?14000:6500);}
+            int last=rules.getRow(0).getLastCellNum()-1;
+            for (int i=6;i<=last;i++)rules.setColumnWidth(i,70*256);
+            rules.setAutoFilter(new org.apache.poi.ss.util.CellRangeAddress(0,rules.getLastRowNum(),0,last));
             book.write(out);return out.toByteArray();
         }catch(IOException error){throw new IllegalStateException("生成全量差异过滤统计失败",error);}
     }

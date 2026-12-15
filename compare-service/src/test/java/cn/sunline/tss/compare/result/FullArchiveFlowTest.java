@@ -72,6 +72,7 @@ class FullArchiveFlowTest {
             checkArchiveWorkbook(mvc,"filterId",current.at("/summary/filterId").asText(),"所选规则剩余差异");
             String selected=current.at("/summary/filterId").asText();
             verifyDaily(mvc,jdbc,selected,current.path("revision").asText());
+            verifyInvalidRuleReports(mvc,jdbc,json);
             mvc.perform(get("/api/results/1/19991231/differences").param("version","flow").param("type","4")
                 .param("filterId",zero).param("page","1").param("size","1").param("afterDiffNo","1"))
                 .andExpect(status().isOk()).andExpect(jsonPath("$.total").value(2)).andExpect(jsonPath("$.items[0].sampleNo").value(2));
@@ -118,6 +119,60 @@ class FullArchiveFlowTest {
             jdbc.update("UPDATE TSS_BCOMP_FULL_ARCHIVE_NEW SET PUBLISHED_AT='20000101000000'");
             mvc.perform(get("/api/full-archives/flow")).andExpect(status().isGone());
             mvc.perform(get("/api/difference-filter-runs/"+filter)).andExpect(status().isGone());
+        }
+    }
+
+    private static void verifyInvalidRuleReports(MockMvc mvc,JdbcTemplate jdbc,ObjectMapper json) throws Exception {
+        jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE) VALUES(1,'old_note','1')");
+        var ids=new ArrayList<String>();
+        for (String name:List.of("旧摘要","未达阈值")) {
+            var draft=Map.of("name",name,"conditionSql",name.equals("旧摘要")?"a.old_note IS NOT NULL":"a.amount>100",
+                "action","ROW","fields",List.of(),"enabled",true,"configurationIds",List.of(1));
+            ids.add(json.readTree(mvc.perform(post("/api/difference-rules").contentType("application/json")
+                .content(json.writeValueAsBytes(draft))).andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray()).path("ruleId").asText());
+        }
+        jdbc.update("DELETE FROM TSS_BCOMP_FIELD_NEW WHERE FIELD_NAME='old_note'");
+        var current=json.readTree(mvc.perform(get("/api/full-archives/flow/current")).andExpect(status().isOk())
+            .andExpect(jsonPath("$.summary.remainingDifferentCount").value(1)).andReturn().getResponse().getContentAsByteArray()).path("summary");
+        String filter=current.required("filterId").asText();
+        String reason=current.findValue("invalidReason").asText();
+        assertThat(reason).contains("a.old_note");
+        for(String mode:List.of("original","current")) {
+            var bytes=mvc.perform(get("/api/results/export").param("date","19991231").param("mode",mode))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+            try(var book=new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bytes))) {
+                var warnings=book.getSheet("失效规则");
+                if (mode.equals("original")) {
+                    assertThat(warnings).isNull();
+                    assertThat(book.getSheet("表明细").getRow(1).getCell(7).getNumericCellValue()).isEqualTo(2);
+                } else {
+                    assertThat(warnings).isNotNull();
+                    assertThat(warnings.getPhysicalNumberOfRows()).isEqualTo(2);
+                    var row=warnings.getRow(1);
+                    assertThat(row.getCell(0).toString()).isEqualTo("1");
+                    assertThat(row.getCell(1).toString()).isEqualTo("same source");
+                    assertThat(row.getCell(3).toString()).isEqualTo("flow");
+                    assertThat(row.getCell(4).toString()).isEqualTo(filter);
+                    assertThat(row.getCell(5).toString()).isEqualTo("旧摘要");
+                    assertThat(row.getCell(7).toString()).isEqualTo(reason);
+                    assertThat(book.getSheet("统计口径").getRow(1).getCell(2).toString()).contains("跳过","1");
+                    assertThat(book.getSheet("表明细").getRow(1).getCell(7).getNumericCellValue()).isEqualTo(1);
+                }
+            }
+        }
+        for (String id:ids)mvc.perform(delete("/api/difference-rules/"+id).param("version","1")).andExpect(status().isNoContent());
+        var bytes=mvc.perform(get("/api/full-archives/flow/filter-export").param("filterId",filter))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        try(var book=new org.apache.poi.xssf.usermodel.XSSFWorkbook(new java.io.ByteArrayInputStream(bytes))) {
+            var rows=new HashMap<String,org.apache.poi.ss.usermodel.Row>();
+            for(var row:book.getSheet("规则命中"))rows.put(row.getCell(0).toString(),row);
+            assertThat(rows.get("旧摘要").getCell(4).toString()).isEqualTo("—");
+            assertThat(rows.get("旧摘要").getCell(5).toString()).isEqualTo("规则失效");
+            assertThat(rows.get("旧摘要").getCell(6).toString()).isEqualTo(reason);
+            assertThat(rows.get("未达阈值").getCell(4).getNumericCellValue()).isZero();
+            assertThat(rows.get("未达阈值").getCell(5).toString()).isEqualTo("未命中");
+            assertThat(rows.get("tolerance").getCell(4).getNumericCellValue()).isEqualTo(2);
+            assertThat(rows.get("tolerance").getCell(5).toString()).isEqualTo("已命中");
         }
     }
 

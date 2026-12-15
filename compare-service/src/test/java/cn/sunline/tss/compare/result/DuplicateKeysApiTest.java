@@ -135,6 +135,9 @@ class DuplicateKeysApiTest {
                 .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray()).path("ruleId").asText();
             var field=Map.of("name","field","conditionSql","difference_type=5","action","FIELD","fields",List.of("v"),"enabled",true,"configurationIds",List.of(1));
             mvc.perform(post("/api/difference-rules").contentType("application/json").content(json.writeValueAsBytes(field))).andExpect(status().isCreated());
+            jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE) VALUES(1,'v_old','1')");
+            var outdated=Map.of("name","旧字段","conditionSql","1=1","action","FIELD","fields",List.of("v_old"),"enabled",true,"configurationIds",List.of(1));
+            mvc.perform(post("/api/difference-rules").contentType("application/json").content(json.writeValueAsBytes(outdated))).andExpect(status().isCreated());
             var current=json.readTree(mvc.perform(get(ARCHIVE+"/current")).andExpect(jsonPath("$.summary.originalDuplicateCount").value(5))
                 .andExpect(jsonPath("$.summary.remainingDuplicateCount").value(4)).andExpect(jsonPath("$.summary.excludedRowCount").value(1))
                 .andExpect(jsonPath("$.summary.fieldCounts").isEmpty()).andReturn().getResponse().getContentAsByteArray());
@@ -155,11 +158,19 @@ class DuplicateKeysApiTest {
                 assertThat(summary.getCell(8).getNumericCellValue()).isEqualTo(2);
             }
             mvc.perform(delete("/api/difference-rules/"+rule).param("version","1")).andExpect(status().isNoContent());
+            var withRows=mvc.perform(get("/api/results/export").param("date",DATE).param("includeDuplicateSamples","true"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+            try(var book=new XSSFWorkbook(new ByteArrayInputStream(withRows))) {
+                assertThat(book.getSheet("比对键重复")).isNotNull();
+                assertThat(book.getSheet("失效规则")).isNotNull();
+                assertThat(book.getSheet("失效规则").getRow(1).getCell(7).toString()).contains("v_old");
+            }
             mvc.perform(get(DAILY+"/duplicate-keys").param("version",RUN).param("filterId",filter)).andExpect(jsonPath("$.items[0].keyRef").value(2));
             var export=mvc.perform(get(ARCHIVE+"/filter-export").param("filterId",filter).param("includeDuplicateSamples","true")).andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
             try(var book=new XSSFWorkbook(new ByteArrayInputStream(export))) {
                 assertThat(book.getSheet("比对键重复").getPhysicalNumberOfRows()).isEqualTo(6);
                 assertThat(book.getSheet("字段统计").getPhysicalNumberOfRows()).isEqualTo(1);
+                assertThat(book.getSheet("规则命中").getRow(0).getLastCellNum()).isGreaterThanOrEqualTo((short)7);
             }
             // The default export uses the frozen filter statistics even when a member payload cannot be read.
             jdbc.update("UPDATE TSS_BCOMP_FD_1 SET DETAIL_JSON='invalid JSON' WHERE DIFF_NO=2");

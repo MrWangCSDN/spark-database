@@ -37,13 +37,13 @@
 
 ### Task 2: 导出失效原因
 
-**Files** `compare-service/src/main/java/cn/sunline/tss/compare/result/` 下 FullArchiveRepository、FullArchiveWorkbookWriter、DailyResultExportData、DailyResultExportProjection、DailyResultWorkbookWriter。测试在 `compare-service/src/test/java/cn/sunline/tss/compare/result/FullArchiveFlowTest.java`。
+**Files** `compare-service/src/main/java/cn/sunline/tss/compare/result/` 下 FullArchiveRepository、FullArchiveWorkbookWriter、DailyResultExportData、DailyResultExportProjection、DailyResultWorkbookWriter、RuleReasonCells。测试在 `compare-service/src/test/java/cn/sunline/tss/compare/result/FullArchiveFlowTest.java`、同目录 DuplicateKeysApiTest 和 DailyResultWorkbookWriterTest。
 
 **Interfaces** 使用 Task 1 的 rules[].invalidReason。过滤统计“规则命中”在前五列后追加状态和原因。每日工作簿存在失效项才加“失效规则”。
 
-- [ ] 用 POI 读取两种导出，断言规则失效与未命中分别显示，原始版本无警告、历史版本保留原因。运行下方命令确认旧导出缺列。
-- [ ] 将冻结信息传给写表逻辑，核对含重复键的导出、版本和已过滤数量。
-- [ ] 运行 `mvn -o -B -ntp -Plocal-servlet-tests -Dgauss-jdbc.version=6.0.0 -Dskip.installnodenpm=true -Dskip.npm=true -pl compare-service -Dtest=FullArchiveFlowTest,DailyResult*Test,FullArchive*Test test`，要求通过，提交导出与测试。
+- [x] 用 POI 读取两种导出，断言规则失效与未命中分别显示，原始版本无警告、历史版本保留原因。运行下方命令确认旧导出缺列。
+- [x] 将冻结信息传给写表逻辑，核对含重复键的导出、版本和已过滤数量。
+- [x] 运行 `mvn -o -B -ntp -Plocal-servlet-tests -Dgauss-jdbc.version=6.0.0 -Dskip.installnodenpm=true -Dskip.npm=true -pl compare-service -Dtest=FullArchiveFlowTest,DailyResult*Test,FullArchive*Test,DuplicateKeysApiTest test`，要求通过，提交导出与测试。
 
 ### Task 3: 逐条查看并修复
 

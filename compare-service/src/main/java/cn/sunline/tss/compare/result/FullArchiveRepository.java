@@ -335,13 +335,14 @@ public class FullArchiveRepository {
         if(array==null||array.get(pos).isNull())return null;
         if(!array.get(pos).isTextual())throw corrupt();return array.get(pos).textValue();
     }
-    record ExportSnapshot(DailyResultSummary summary,String filterId,JsonNode filter,Map<String,Long> fields,List<Map<String,Object>> hits,boolean dedicated) {
+    record RuleRow(String name,String conditionSql,String action,long version,long count,String invalidReason) {}
+    record ExportSnapshot(DailyResultSummary summary,String filterId,JsonNode filter,Map<String,Long> fields,List<RuleRow> hits,boolean dedicated) {
         String versionLabel() {return filterId==null?"raw":filterId;}
     }
     ExportSnapshot export(String runId,String filterId) {
         return transaction.execute(status->{
             var archive=find(runId);requireFilter(runId,filterId);
-            var counts=new TreeMap<String,Long>();var hits=new ArrayList<Map<String,Object>>();JsonNode filter=null;
+            var counts=new TreeMap<String,Long>();var hits=new ArrayList<RuleRow>();JsonNode filter=null;
             if(filterId==null){
                 jdbc.query("SELECT FIELDS_JSON FROM "+archive.recordTable()+" WHERE RUN_ID=? AND LINE_RESULT='4'",(RowCallbackHandler)rs->fields(rs.getString(1)).forEach(f->counts.merge(f,1L,Math::addExact)),runId);
             } else {
@@ -353,7 +354,9 @@ public class FullArchiveRepository {
                 fieldCounts.fields().forEachRemaining(e->{if(!e.getValue().canConvertToLong())throw corrupt();counts.put(e.getKey(),e.getValue().longValue());});
                 var rules=read(jdbc.queryForObject("SELECT RULES_JSON FROM TSS_BCOMP_FILTER_RUN_NEW WHERE FILTER_ID=?",String.class,filterId));
                 var byRule=new HashMap<String,Long>();jdbc.query("SELECT RULE_ID,COUNT(*) FROM TSS_BCOMP_FILTER_HIT_NEW WHERE FILTER_ID=? GROUP BY RULE_ID",(RowCallbackHandler)rs->byRule.put(rs.getString(1),rs.getLong(2)),filterId);
-                for(var rule:rules)hits.add(Map.of("name",rule.path("name").asText(),"conditionSql",rule.path("conditionSql").asText(),"action",rule.path("action").asText(),"version",rule.path("version").asLong(),"count",byRule.getOrDefault(rule.path("ruleId").asText(),0L)));
+                for(var rule:rules)hits.add(new RuleRow(rule.path("name").asText(),rule.path("conditionSql").asText(),
+                    rule.path("action").asText(),rule.path("version").asLong(),byRule.getOrDefault(rule.path("ruleId").asText(),0L),
+                    rule.path("invalidReason").asText(null)));
                 filter=node;
             }
             return new ExportSnapshot(archive.summary(),filterId,filter,Map.copyOf(counts),List.copyOf(hits),archive.storageVersion()==1);

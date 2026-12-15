@@ -36,9 +36,20 @@ final class DailyResultExportProjection {
                 for(var item:snapshot.results()) {
                     var header=item.summary();
                     var view=header.current();
-                    versions.add(new DailyResultExportData.Version(header.bcompIndex(),header.runId(),
-                        view==null?"历史原始统计":(original?"专表原始差异":"专表当前剩余差异"),
-                        view==null?null:view.revision(),view==null?null:view.summary().filterId()));
+                    String mode=view==null?"历史原始统计":(original?"专表原始差异":"专表当前剩余差异");
+                    var invalid=new ArrayList<DailyResultExportData.InvalidRule>();
+                    if (view!=null && !original) {
+                        var rules=view.requireSummary().rules();
+                        for (var rule:rules) {
+                            if (rule.invalidReason()!=null)
+                                invalid.add(new DailyResultExportData.InvalidRule(rule.name(),rule.version(),rule.invalidReason()));
+                        }
+                        if (!invalid.isEmpty()) mode=invalid.size()==rules.size()
+                            ? "全部规则失效，已保留原始差异" : mode+"（已跳过 "+invalid.size()+" 条失效规则）";
+                    }
+                    versions.add(new DailyResultExportData.Version(header.bcompIndex(),header.runId(),mode,
+                        view==null?null:view.revision(),view==null?null:view.summary().filterId(),
+                        header.configurationName(),header.configurationDisplayName(),invalid));
                 }
             }
             return new DailyResultExportData(sections,versions);

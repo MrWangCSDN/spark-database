@@ -31,16 +31,47 @@ public class DailyResultWorkbookWriter {
                 for(var version:data.versions()) {
                     row=sheet.createRow(sheet.getLastRowNum()+1);
                     text(row,0,Long.toString(version.configuration()),styles.text);
-                    text(row,1,version.run(),styles.text);text(row,2,version.mode(),styles.text);
+                    text(row,1,version.run(),styles.text);text(row,2,version.mode(),styles.scope);
                     text(row,3,version.revision(),styles.text);text(row,4,version.filterId(),styles.text);
                 }
                 for(int i=0;i<5;i++)sheet.setColumnWidth(i,(i==3?67:i==1||i==4?40:24)*256);
+                if (data.versions().stream().anyMatch(v->!v.invalidRules().isEmpty())) {
+                    sheet.setColumnWidth(2,46*256);
+                    writeInvalidRules(workbook,data,styles);
+                }
             }
             workbook.write(output);
             return output.toByteArray();
         } catch(IOException error) {
             throw new IllegalStateException("生成每日核对结果工作簿失败",error);
         }
+    }
+
+    private static void writeInvalidRules(XSSFWorkbook book,DailyResultExportData data,Styles styles) {
+        var sheet=book.createSheet("失效规则");
+        var header=sheet.createRow(0);
+        String[] names={"配置编号","表","配置名称","运行版本","过滤版本","规则名称","规则版本","失效原因"};
+        int[] widths={16,30,32,40,40,30,14,70};
+        for (int i=0;i<names.length;i++) {
+            text(header,i,names[i],styles.header);
+            sheet.setColumnWidth(i,widths[i]*256);
+        }
+        int index=0;
+        for (var version:data.versions()) {
+            for (var rule:version.invalidRules()) {
+                var row=sheet.createRow(++index);
+                text(row,0,Long.toString(version.configuration()),styles.text);
+                text(row,1,version.tableName(),styles.text);
+                text(row,2,version.configurationName(),styles.text);
+                text(row,3,version.run(),styles.text);
+                text(row,4,version.filterId(),styles.text);
+                text(row,5,rule.name(),styles.scope);
+                text(row,6,Long.toString(rule.version()),styles.text);
+                RuleReasonCells.write(row,7,rule.reason(),styles.scope);
+            }
+        }
+        sheet.createFreezePane(1,1);
+        table(sheet,0,index,header.getLastCellNum()-1,"InvalidRules");
     }
 
     private static void writeSummary(XSSFWorkbook workbook,DailyResultExportData data,Styles styles) {

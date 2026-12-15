@@ -3,7 +3,11 @@ package cn.sunline.tss.compare.result;
 import java.util.List;
 
 public record DailyResultExportData(List<DatabaseSection> sections,List<Version> versions) {
-    public record Version(long configuration,String run,String mode,String revision,String filterId) {}
+    public record InvalidRule(String name,long version,String reason) {}
+    public record Version(long configuration,String run,String mode,String revision,String filterId,
+                          String tableName,String configurationName,List<InvalidRule> invalidRules) {
+        public Version { invalidRules=List.copyOf(invalidRules); }
+    }
     public DailyResultExportData(List<DatabaseSection> sections) {this(sections,List.of());}
     public DailyResultExportData { sections=List.copyOf(sections);versions=List.copyOf(versions); }
 

@@ -9,6 +9,20 @@ import java.util.*;
 import static org.assertj.core.api.Assertions.*;
 
 class DailyResultWorkbookWriterTest {
+    @Test void aWideRuleKeepsItsWholeExplanationInOneRowAcrossExcelColumns() throws Exception {
+        String reason="列".repeat(32766)+"𠮷、last_column 不存在";
+        var rule=new DailyResultExportData.InvalidRule("多列豁免",1,reason);
+        var version=new DailyResultExportData.Version(1,"run","当前","rev","filter","账户表","核对",List.of(rule));
+        var data=new DailyResultExportData(List.of(section(1L,"旧库","新库","账户表",1)),List.of(version));
+        var bytes=new DailyResultWorkbookWriter().write(data);
+        try(var book=new XSSFWorkbook(new ByteArrayInputStream(bytes))) {
+            var sheet=book.getSheet("失效规则");
+            assertThat(sheet.getPhysicalNumberOfRows()).isEqualTo(2);
+            assertThat(sheet.getRow(0).getCell(8).toString()).contains("失效原因","续");
+            assertThat(sheet.getRow(1).getCell(7).toString()+sheet.getRow(1).getCell(8).toString()).isEqualTo(reason);
+        }
+    }
+
     @Test void keepsLongSqlScopesExportableWithAnExplicitCellTruncationMarker() throws Exception {
         String scope="x".repeat(40000);
         var pair=new DailyResultExportData.DatabasePair(1L,"旧库",2L,"新库");
