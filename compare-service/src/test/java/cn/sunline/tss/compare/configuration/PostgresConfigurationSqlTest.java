@@ -50,6 +50,49 @@ class PostgresConfigurationSqlTest {
         }
     }
 
+    @Test void supportsTwoNotExistsDateLookupsInDirectAndAxonWrappedQueries() throws Exception {
+        Database db=database();
+        var repository=org.mockito.Mockito.mock(ConfigurationRepository.class);
+        org.mockito.Mockito.when(repository.database(1L)).thenReturn(db);
+        var analyzer=new ConfigurationSqlAnalyzer(repository);
+        String suffix=UUID.randomUUID().toString().replace("-","");
+        String loans="qa_loans_"+suffix;
+        String calendar="qa_calendar_"+suffix;
+        try (var connection=DriverManager.getConnection(db.url(),db.user(),db.password());
+             var stmt=connection.createStatement()) {
+            try {
+                stmt.execute("create table "+loans+"(bill int,tenant int,due_date date,status int,primary key(tenant,bill))");
+                stmt.execute("create table "+calendar+"(txn_dt date)");
+                stmt.execute("insert into "+calendar+" values (date '2026-12-15')");
+                stmt.execute("insert into "+loans+" select n,1,date '2026-12-15'-n,1 from generate_series(89,92) n");
+                String query="""
+                    select bill,tenant,status from %1$s a
+                    where not exists (select 1 from %1$s d where d.bill=a.bill
+                        and d.due_date=(select txn_dt- interval '90 days' from %2$s c))
+                      and not exists (select 1 from %1$s d where d.bill=a.bill
+                        and d.due_date=(select c.txn_dt - interval '91 days' from %2$s c where c.txn_dt is not null))
+                    """.formatted(loans,calendar);
+                String wrapper="(select result_q.\"bill\",result_q.\"tenant\",result_q.\"status\" from (\n"
+                        +query+"\n) result_q) dest";
+                var sql=new TableSqlConfiguration(1,1,query,wrapper);
+                var checked=analyzer.inspect(new ConfigurationCommand(null,sql,List.of()));
+                assertThat(checked.analysis().keyOptions()).singleElement().satisfies(key ->
+                        assertThat(key.columns()).containsExactly("tenant","bill"));
+                assertThat(checked.analysis().fields()).extracting(FieldRule::name).containsExactly("bill","tenant","status");
+                assertThat(checked.analysis().fields()).extracting(FieldRule::indexFlag).containsExactly("1","1","0");
+                for (String side:List.of(checked.sql().origSql(),checked.sql().destSql())) {
+                    try (var rows=stmt.executeQuery("select bill from "+side+" order by bill")) {
+                        var bills=new java.util.ArrayList<Integer>();
+                        while (rows.next()) bills.add(rows.getInt(1));
+                        assertThat(bills).containsExactly(89,92);
+                    }
+                }
+            } finally {
+                stmt.execute("drop table if exists "+loans+","+calendar);
+            }
+        }
+    }
+
     @Test void matchesComputedAndOrdinaryAliasesByTheirFinalNames() throws Exception {
         Database db=database();
         var repository=org.mockito.Mockito.mock(ConfigurationRepository.class);
