@@ -323,7 +323,7 @@ test('batch reuses a lost-response request ID after reopening and reports partia
     if (bodies.length === 1) return route.abort('failed')
     return route.fulfill({ json: {
       completedCount: 1, skippedCount: 1, failedCount: 1,
-      items: [{ runId, status: 'COMPLETE', filterId }, { runId: earlierRunId, status: 'SKIPPED', message: '没有适用规则' },
+      items: [{ runId, status: 'COMPLETE', filterId, message: '全部 1 条规则失效，已保留原始差异' }, { runId: earlierRunId, status: 'SKIPPED', message: '没有适用规则' },
         { runId: expiredRunId, status: 'FAILED', errorCode: 'ARCHIVE_EXPIRED', message: '归档已超过 7 天保留期限' }]
     } })
   })
@@ -350,6 +350,7 @@ test('batch reuses a lost-response request ID after reopening and reports partia
   const outcome = page.getByRole('region', { name: '批量应用结果' })
   await expect(outcome.getByText('成功 1 项 · 跳过 1 项 · 失败 1 项')).toBeVisible()
   await expect(outcome.getByText('没有适用规则')).toBeVisible()
+  await expect(outcome.getByText('全部 1 条规则失效，已保留原始差异')).toBeVisible()
   await expect(outcome.getByText('归档已超过 7 天保留期限')).toBeVisible()
   await expect(outcome.getByRole('link', { name: '查看版本' })).toHaveAttribute('href', `/full-archives/${runId}?filterId=${filterId}`)
   expect(bodies).toEqual([
@@ -706,4 +707,90 @@ test('copy opens the new editor with both preparation warnings and a working cac
   await expect(page.getByText('缓存已刷新')).toBeVisible()
   await expect(page.getByText(storageWarning, { exact: true })).toBeVisible()
   expect(retries).toBe(1)
+})
+
+const missingAmount = '本轮结果中条件字段 a.old_amount、b.old_amount 不存在。豁免字段 old_amount 不存在'
+const skipped = { ...fieldRule, name: '旧金额容差', conditionSql: 'ABS(a.old_amount-b.old_amount)<=0.1',
+  fields: ['old_amount'], invalidReason: missingAmount }
+
+test('invalid rules show each reason on hover and click while zero hits and raw rows remain distinct', async ({ page }, testInfo) => {
+  await mockArchive(page)
+  const active = { ...current, summary: { ...current.summary,
+    rules: [skipped, rowRule, { ...fieldRule, ruleId: 'valid', name: '余额忽略' }],
+    ruleHits: [{ ...summary.ruleHits[1], matchedRows: 0 }, { ...summary.ruleHits[0], ruleId: 'valid' }] } }
+  await page.route('**' + archivePath, route => route.fulfill({ json: { ...archive, current: active } }))
+  await page.route(url => url.pathname === '/api/full-archives', route => route.fulfill({ json: pagination([{ ...archive, current: active }]) }))
+  await page.goto('/full-archives')
+  await expect(page.getByRole('button', { name: '规则失效 1 条' })).toBeVisible()
+  await page.getByRole('link', { name: '查看存档' }).click()
+  const stats = page.getByRole('region', { name: '过滤统计' })
+  await expect(stats.getByText(/其余 2 条/)).toBeVisible()
+  const row = stats.getByRole('row').filter({ hasText: '旧金额容差' })
+  await expect(row.getByRole('cell', { name: '—', exact: true })).toBeVisible()
+  await expect(stats.getByRole('row').filter({ hasText: '测试记录' })).toContainText('未命中')
+  await expect(stats.getByRole('row').filter({ hasText: '余额忽略' })).toContainText('已命中')
+  const badge = row.getByRole('button', { name: '规则失效', exact: true })
+  await badge.hover()
+  const tip = page.getByRole('tooltip')
+  await expect(tip).toContainText(missingAmount)
+  await expect(tip).toBeInViewport({ ratio: 1 })
+  await page.screenshot({ path: testInfo.outputPath('invalid-rule-hover.png'), animations: 'disabled' })
+  await badge.click()
+  const dialog = page.getByRole('dialog', { name: '规则失效原因' })
+  await expect(dialog).toContainText(missingAmount)
+  await expect(dialog.getByRole('link', { name: '编辑当前规则' })).toHaveAttribute('href', '/difference-rules/' + fieldRuleId)
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await page.getByLabel('查看版本').selectOption('original')
+  await expect(page.getByRole('region', { name: '原始差异统计' })).toBeVisible()
+  await expect(page.getByText(/规则失效/)).toHaveCount(0)
+})
+
+test('invalid rules in the management list identify the affected binding on focus and narrow screens', async ({ page }, testInfo) => {
+  await page.route('**/api/difference-rules?*', route => {
+    const check = new URL(route.request().url()).searchParams.get('checkLatest') === 'true'
+    const latestIssues = [{ configurationId: 34, runId, publishedAt: archive.publishedAt, reason: missingAmount },
+      { configurationId: 36, runId: earlierRunId, publishedAt: archive.publishedAt, reason: '豁免字段 ' + 'old_field'.repeat(35) + ' 不存在' }]
+    return route.fulfill({ json: pagination([{ ...fieldRule, configurationIds: [34, 35, 36], latestIssues: check ? latestIssues : [] }, rowRule]) })
+  })
+  await page.route('**/api/configurations?*', route => route.fulfill({ json: pagination([config.basic]) }))
+  await page.setViewportSize({ width: 390, height: 690 })
+  await page.goto('/difference-rules')
+  const badge = page.getByRole('button', { name: /规则失效/ })
+  await expect(badge).toHaveCount(1)
+  await expect(badge).toBeInViewport({ ratio: 1 })
+  await expect(page.getByText('金额容差', { exact: true })).toBeInViewport({ ratio: 1 })
+  await badge.scrollIntoViewIfNeeded()
+  await badge.focus()
+  await expect(page.getByRole('tooltip')).toContainText('配置 #34')
+  await page.keyboard.press('Enter')
+  const dialog = page.getByRole('dialog', { name: '规则失效原因' })
+  await expect(dialog).toContainText('配置 #34')
+  await expect(dialog).toContainText('配置 #36')
+  await expect(dialog).not.toContainText('配置 #35')
+  await expect(dialog.getByRole('link', { name: '查看存档' }).first()).toHaveAttribute('href', '/full-archives/' + runId)
+  expect(await dialog.evaluate(element => element.scrollWidth <= element.clientWidth + 1)).toBe(true)
+  await page.screenshot({ path: testInfo.outputPath('invalid-rule-narrow.png'), animations: 'disabled' })
+  await dialog.getByRole('button', { name: '关闭' }).click()
+  await expect(dialog).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('invalid-rule-list-narrow.png'), animations: 'disabled' })
+})
+
+test('invalid rules in daily details retain all raw counts when none can run', async ({ page }) => {
+  await mockArchive(page)
+  const active = { ...current, summary: { ...original.summary, filterId: currentFilterId, rules: [skipped] } }
+  await page.route('**/api/results/**', route => {
+    const url = new URL(route.request().url())
+    if (url.pathname.endsWith('/query-context')) return route.fulfill({ json: { available: true, keys: [] } })
+    if (url.pathname.endsWith('/differences')) return route.fulfill({ json: { ...pagination([]), summary: archive } })
+    return route.fulfill({ json: { ...archive, current: active } })
+  })
+  await page.goto('/results/34/20261130')
+  await expect(page.getByText(/全部规则失效，已保留原始差异/)).toBeVisible()
+  await expect(page.getByRole('tab', { name: '仅 SIT 存在 2' })).toBeVisible()
+  await page.getByRole('button', { name: '规则失效 1 条' }).click()
+  await expect(page.getByRole('dialog')).toContainText(missingAmount)
+  await page.keyboard.press('Escape')
+  await page.getByLabel('差异口径').selectOption('original')
+  await expect(page.getByText(/规则失效/)).toHaveCount(0)
 })

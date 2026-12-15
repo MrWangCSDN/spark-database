@@ -140,7 +140,9 @@ export interface DifferenceRule extends DifferenceRuleCommand {
   version: number
   createdAt: string
   updatedAt: string
+  latestIssues?: Array<{ configurationId: number; runId: string; publishedAt: string; reason: string }>
 }
+export type FrozenRule = DifferenceRule & { invalidReason?: string }
 export interface FilterSummary {
   filterId: string
   archiveRunId: string
@@ -158,7 +160,7 @@ export interface FilterSummary {
   hitRowCount: number
   excludedRowCount: number
   fieldCounts: Record<string, number>
-  rules: DifferenceRule[]
+  rules: FrozenRule[]
   ruleHits: Array<{ ruleId: string; name: string; matchedRows: number }>
 }
 export interface CurrentDifferenceView {

@@ -7,6 +7,7 @@ import { databaseLabels, domainLabel } from '../database/labels'
 import { Pagination } from '../components/Pagination'
 import { ContentState } from '../components/ContentState'
 import { PageHeader } from '../components/PageHeader'
+import { RuleWarnings } from '../components/RuleWarnings'
 import { currentDifferenceMessage, currentDifferenceSummary, useDailyCurrentDifferences } from './currentDifferences'
 
 const groupKey = (c: TaskDatabaseContext) => JSON.stringify([c.originDatabaseId, c.originDatabaseName, c.destinationDatabaseId, c.destinationDatabaseName])
@@ -26,7 +27,8 @@ function DailyResultRow({ item, date }: { item: DailyResult; date: string }) {
     : [item.onlyOriginCount, item.onlyDestinationCount, item.differentCount, (item.duplicateOriginCount ?? 0) + (item.duplicateDestinationCount ?? 0)]
   const loading = deferred && stats.isFetching && !current
   const error = deferred && stats.isError ? stats.error.message : undefined
-  return <tr><td>{domainLabel(item.configurationModule)}</td><td>{item.configurationName}</td>
+  return <tr><td>{domainLabel(item.configurationModule)}</td><td>{item.configurationName}
+    {current && <RuleWarnings filter={current} />}</td>
     <td>{reviserLabel(item.reviserName, item.reviserUsername)}</td><td>{item.sourceTableName || '—'}</td><td>{item.configurationDisplayName || '—'}</td>
     <td className="multiline">{item.configurationScope || '—'}</td><td>{item.originCount.toLocaleString()}</td><td>{item.destinationCount.toLocaleString()}</td>
     {counts.map((count, index) => <td key={index}>{count?.toLocaleString() ?? '—'}</td>)}

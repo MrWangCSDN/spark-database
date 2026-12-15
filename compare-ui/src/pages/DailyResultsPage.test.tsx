@@ -12,6 +12,28 @@ const emptyResults = {
   connections: []
 }
 
+it('shows only invalid rules for the displayed daily run and retains the remaining counts', async () => {
+  const group = { originDatabaseId: 1, originDatabaseName: 'SIT', destinationDatabaseId: 2, destinationDatabaseName: 'UAT', objectCount: 1 }
+  const summary = { filterId: 'with-skips', archiveRunId: 'latest', remainingOnlyOriginCount: 2, remainingOnlyDestinationCount: 3,
+    remainingDifferentCount: 4, rules: [
+      { ruleId: 'obsolete', name: '历史余额', invalidReason: '条件字段 a.old_balance 不存在' },
+      { ruleId: 'still-valid', name: '币种筛选' }
+    ], ruleHits: [{ ruleId: 'still-valid', matchedRows: 0 }] }
+  const row = { ...group, bcompIndex: 34, configurationName: '余额', runId: 'latest', detailLimit: -1, originCount: 100, destinationCount: 110,
+    current: { state: 'READY', runId: 'latest', summary } }
+  server.use(http.get('/api/results', () => HttpResponse.json({ results: { ...emptyResults.results, items: [row], total: 1 }, connections: [group] })))
+  renderPage(<DailyResultsPage />, '/results?date=20261215')
+  const button = await screen.findByRole('button', { name: '规则失效 1 条' })
+  expect(screen.getByText('4')).toBeVisible()
+  await userEvent.hover(button)
+  const tip = screen.getByRole('tooltip')
+  expect(tip).toHaveTextContent('历史余额')
+  expect(tip).toHaveTextContent('a.old_balance')
+  expect(tip).not.toHaveTextContent('币种筛选')
+  await userEvent.unhover(button)
+  expect(screen.queryByRole('tooltip')).not.toBeInTheDocument()
+})
+
 it('loads current differences per run while ordinary rows, ready counts and detail links stay visible', async () => {
   const group = { originDatabaseId: 1, originDatabaseName: 'sit', destinationDatabaseId: 2, destinationDatabaseName: 'uat', objectCount: 4 }
   const rows = ['slow', 'fast', 'ordinary', 'queued'].map((runId, index) => ({

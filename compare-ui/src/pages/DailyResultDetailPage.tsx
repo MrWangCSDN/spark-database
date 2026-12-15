@@ -7,6 +7,7 @@ import { databaseLabels } from '../database/labels'
 import { Pagination } from '../components/Pagination'
 import { ContentState } from '../components/ContentState'
 import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
+import { RuleWarnings } from '../components/RuleWarnings'
 import { formatTime } from './TasksPage'
 import { DuplicateKeyDetails } from './DuplicateKeyDetails'
 import { useSamplePagination } from './useSamplePagination'
@@ -221,6 +222,7 @@ export function DailyResultDetailPage() {
     </select></label>{historicalOriginal && <span>历史原始统计</span>}
       {!originalMode && canShowDifferences && view?.message && <span>{view.message}</span>}
     </div>}
+    {!originalMode && selectedFilter && <RuleWarnings filter={selectedFilter} detailed />}
     {archiveUnavailable && <ContentState state="empty" title={archiveExpired ? '全量归档已过期' : '全量归档已清理或不存在'}
       description={viewError?.message || (headerExpired || headerMissing ? headerView?.message : view?.message) || (archiveExpired ? '明细已按保留期限清理，全量汇总仍保留。' : '该次归档明细无法读取，仍可查看核对时汇总。')} />}
     {archiveUnavailable && originalMode && <section className="facts" aria-label="历史原始差异汇总">

@@ -6,6 +6,7 @@ import type { DailyResult, FilterBatchResult, PageResult } from '../api/types'
 import { ContentState } from '../components/ContentState'
 import { FilterBar } from '../components/FilterBar'
 import { Pagination } from '../components/Pagination'
+import { RuleWarnings } from '../components/RuleWarnings'
 import { databaseLabels } from '../database/labels'
 import { ApplyDifferenceRulesDialog } from './ApplyDifferenceRulesDialog'
 import { formatTime } from './TasksPage'
@@ -67,7 +68,8 @@ export function FullArchivesPage() {
         <td><strong>{label}</strong><small>#{item.bcompIndex} · {item.sourceTableName || item.configurationName}</small></td>
         <td>{item.resultDate}<small>批次 {item.taskBatch} · {item.timeNode}</small><small className="mono" title={item.runId}>运行 {item.runId.slice(-8)}</small></td>
         <td>{names.origin} → {names.destination}</td>
-        <td>{differenceCount === undefined ? (list.isFetching ? '正在读取差异' : currentDifferenceMessage(item)) : `${differenceCount.toLocaleString()} 行`}</td>
+        <td>{differenceCount === undefined ? (list.isFetching ? '正在读取差异' : currentDifferenceMessage(item)) : `${differenceCount.toLocaleString()} 行`}
+          {current && <RuleWarnings filter={current} />}</td>
         <td className="mono">{formatTime(item.publishedAt)}</td>
         <td><Link className="row-link" to={`/full-archives/${encodeURIComponent(item.runId)}`}>查看存档</Link></td>
       </tr>
@@ -78,7 +80,8 @@ export function FullArchivesPage() {
       <div className="table-wrap"><table><thead><tr><th scope="col">运行</th><th scope="col">状态</th><th scope="col">结果</th></tr></thead><tbody>
         {outcome.result.items.map(item => <tr key={item.runId}><td>{outcome.names[item.runId] ?? item.runId}</td><td>{batchStatus[item.status]}</td>
           <td>{item.filterId
-            ? <Link className="row-link" to={query(`/full-archives/${encodeURIComponent(item.runId)}`, { filterId: item.filterId })}>查看版本</Link>
+            ? <><Link className="row-link" to={query(`/full-archives/${encodeURIComponent(item.runId)}`, { filterId: item.filterId })}>查看版本</Link>
+              {item.message && <small>{item.message}</small>}</>
             : item.message || item.errorCode || '—'}</td></tr>)}
       </tbody></table></div>
     </section>}

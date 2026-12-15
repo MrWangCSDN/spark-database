@@ -7,6 +7,7 @@ import { ContentState } from '../components/ContentState'
 import { FullStorageStatus } from '../components/FullStorageStatus'
 import { Pagination } from '../components/Pagination'
 import { SqlReadOnlyView } from '../components/SqlReadOnlyView'
+import { RuleStatus, RuleWarnings } from '../components/RuleWarnings'
 import { databaseLabels, type DatabaseLabels } from '../database/labels'
 import { ApplyDifferenceRulesDialog } from './ApplyDifferenceRulesDialog'
 import { DuplicateKeyDetails } from './DuplicateKeyDetails'
@@ -169,7 +170,7 @@ function FullArchiveRun({ runId }: { runId: string }) {
           action={projection?.state !== 'UNSUPPORTED' && <button className="button ghost small" onClick={refreshProjection}>重试</button>} />}
     </section>
     {hasProjection && !version.isError && <div hidden={readingProjection}>
-      {filter && <FilterStatistics key={`statistics-${filter.filterId}`} filter={filter} item={item} names={names} isOriginal={mode === 'original'} />}
+      {filter && <FilterStatistics key={`statistics-${filter.filterId}`} filter={filter} item={item} names={names} isOriginal={mode === 'original'} historical={historical} />}
       <ArchiveDifferences key={filter?.filterId ?? 'original'} base={base} item={item} names={names} filter={filter}
         isOriginal={mode === 'original' || !filter} refreshing={readingProjection} refreshArchive={refreshProjection} />
     </div>}
@@ -182,13 +183,14 @@ function FullArchiveRun({ runId }: { runId: string }) {
   </div>
 }
 
-function FilterStatistics({ item, names, filter, isOriginal }: { item: DailyResult; names: DatabaseLabels; filter: FilterSummary; isOriginal: boolean }) {
+function FilterStatistics({ item, names, filter, isOriginal, historical }: { item: DailyResult; names: DatabaseLabels; filter: FilterSummary; isOriginal: boolean; historical: boolean }) {
   const hits = new Map(filter.ruleHits.map(hit => [hit.ruleId, hit.matchedRows]))
   return <section className="archive-filter-stats section-block" aria-label={isOriginal ? '原始差异统计' : '过滤统计'}>
     <div className="section-heading">
       <div><h2>{isOriginal ? '原始差异统计' : '过滤统计'}</h2><p>版本 {filter.filterId} · 完成于 {formatTime(filter.completedAt)}</p></div>
-      {!!filter.rules.length && <div className="archive-stat-totals"><span>命中 <strong>{count(filter.hitRowCount)}</strong> 行（去重）</span><span>整行移除 <strong>{count(filter.excludedRowCount)}</strong> 行</span></div>}
+      {!!filter.ruleHits.length && <div className="archive-stat-totals"><span>命中 <strong>{count(filter.hitRowCount)}</strong> 行（去重）</span><span>整行移除 <strong>{count(filter.excludedRowCount)}</strong> 行</span></div>}
     </div>
+    {!isOriginal && <RuleWarnings filter={filter} detailed historical={historical} />}
     <div className="archive-stat-grid">
       <div className="table-wrap"><table>
         <thead><tr><th scope="col">差异分类</th><th scope="col">原始</th>{!isOriginal && <><th scope="col">剩余</th><th scope="col">已排除</th></>}</tr></thead>
@@ -199,11 +201,13 @@ function FilterStatistics({ item, names, filter, isOriginal }: { item: DailyResu
       {!!filter.rules.length && <div>
         <p className="archive-hits-note">每条规则独立统计，命中行可重叠。</p>
         <div className="table-wrap archive-hits"><table>
-          <thead><tr><th scope="col">本版本规则</th><th scope="col">命中行</th></tr></thead>
+          <thead><tr><th scope="col">本版本规则</th><th scope="col">执行状态</th><th scope="col">命中行</th></tr></thead>
           <tbody>{filter.rules.map(rule => <tr key={rule.ruleId}>
             <td><details><summary>{rule.name}<small>{rule.action === 'ROW' ? '排除整行' : `豁免 ${rule.fields.join('、')}`}</small></summary>
               <pre className="mono break-value">{rule.conditionSql}</pre><small>规则版本 {rule.version}</small>
-            </details></td><td>{count(hits.get(rule.ruleId) ?? 0)}</td>
+            </details></td>
+            <td><RuleStatus rule={rule} count={hits.get(rule.ruleId) ?? 0} historical={historical} /></td>
+            <td>{rule.invalidReason ? '—' : count(hits.get(rule.ruleId) ?? 0)}</td>
           </tr>)}</tbody>
         </table></div>
       </div>}
