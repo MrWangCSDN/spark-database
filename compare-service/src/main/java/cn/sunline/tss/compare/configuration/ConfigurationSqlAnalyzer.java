@@ -12,6 +12,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongFunction;
 import java.util.stream.Collectors;
 
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
@@ -26,6 +27,13 @@ final class ConfigurationSqlAnalyzer {
     record Checked(ConfigurationSqlAnalysis analysis, TableSqlConfiguration sql, Database origin, Database target) {}
 
     Checked inspect(ConfigurationCommand command) {
+        try (var inspector=new ConfigurationSqlInspector()) {
+            return inspect(command,repository::database,inspector);
+        }
+    }
+
+    static Checked inspect(ConfigurationCommand command, LongFunction<Database> databases,
+                           ConfigurationSqlInspector inspector) {
         if (command==null || command.tableSql()==null)
             throw ApiException.badRequest("INVALID_CONFIGURATION","请填写两侧数据库和 SQL");
         var sql = command.tableSql();
@@ -38,10 +46,10 @@ final class ConfigurationSqlAnalyzer {
         String sourceTable = sourceQuery.mainTableName();
         String targetTable = targetQuery.mainTableName();
         if (!sourceTable.equalsIgnoreCase(targetTable)) throw differentTables(sourceTable,targetTable);
-        var origin = repository.database(sql.origDatabaseId());
-        var target = repository.database(sql.destDatabaseId());
-        var source = ConfigurationSqlInspector.inspect(origin,sourceQuery,true);
-        var destination = ConfigurationSqlInspector.inspect(target,targetQuery,false);
+        var origin = databases.apply(sql.origDatabaseId());
+        var target = databases.apply(sql.destDatabaseId());
+        var source = inspector.check(origin,sourceQuery,true);
+        var destination = inspector.check(target,targetQuery,false);
         if (!source.sameMainTable(destination)) throw differentTables(source.resolvedTable(),destination.resolvedTable());
         if (!source.columns().keySet().equals(destination.columns().keySet())) {
             throw ApiException.badRequest("SQL_FIELDS_MISMATCH","源 SQL 和目标 SQL 查询字段不一致，请核对结果列名或 AS 别名。源端独有 "

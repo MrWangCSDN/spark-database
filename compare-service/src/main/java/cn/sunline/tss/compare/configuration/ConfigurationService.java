@@ -14,14 +14,10 @@ import java.io.InputStreamReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
-import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
-import java.util.Set;
 
 @Service
 public class ConfigurationService {
-    private static final Set<String> TYPES=Set.of("1","2","3","4");
     private final ConfigurationRepository repository;
     private final CacheReloader cache;
     private final ConfigurationSqlAnalyzer sqlAnalyzer;
@@ -68,12 +64,12 @@ public class ConfigurationService {
 
     private ConfigurationSaveResult save(Long index, ConfigurationCommand command) {
         validateBasic(command);
-        if (command.fields()!=null) validateFieldInputs(command.fields());
+        if (command.fields()!=null) ConfigurationRules.validateFieldInputs(command.fields(),fieldMatchByName);
         var current=index==null ? null : checkEditable(index,command);
 
         // Do not block task creation or other configuration changes during business database I/O.
         var checked=sqlAnalyzer.inspect(command);
-        var basic=sourceIdentity(command.basic(),current,checked.analysis().sourceTable());
+        var basic=ConfigurationRules.sourceIdentity(command.basic(),current,checked.analysis().sourceTable());
         var selected=checked.analysis().selectedFields(command.fields()==null ? List.of() : command.fields());
         var prepared=new ConfigurationCommand(basic,checked.sql(),selected);
         return cn.sunline.tss.compare.ControlPlaneLock.call(() -> {
@@ -91,27 +87,6 @@ public class ConfigurationService {
         if(repository.find(command.basic().bcompIndex())!=null)throw ApiException.conflict("CONFIGURATION_ID_CONFLICT","核对配置编号已存在");
         repository.insert(command,copySource);return finish(command.basic().bcompIndex());
     }
-    private static BasicConfiguration sourceIdentity(BasicConfiguration basic,ConfigurationDetail current,String source) {
-        String declared=current==null ? null : current.basic().sourceTableName();
-        if (blank(declared)) declared=basic.sourceTableName();
-        if (blank(declared)) return basic.withSourceTable(source);
-        String name=ConfigurationQuery.unquote(declared.substring(declared.lastIndexOf('.')+1).trim());
-        if (!source.equalsIgnoreCase(name)) {
-            // Older imports used the configuration code as a fallback, even for a suffixed code.
-            if (current!=null && declared.equals(current.basic().name())) {
-                String original=current.tableSql().origSql();
-                if (!blank(original)) {
-                    var previous=ConfigurationQuery.parse(original,true);
-                    if (source.equalsIgnoreCase(previous.mainTableName()))
-                        return basic.withSourceTable(declared);
-                }
-            }
-            throw ApiException.badRequest("SQL_SOURCE_TABLE_MISMATCH",
-                "源 SQL 主表 "+source+" 与登记的真实表 "+declared+" 不一致，请检查 FROM 首表和配置标识");
-        }
-        return basic.withSourceTable(declared);
-    }
-
     private ConfigurationDetail checkEditable(long index,ConfigurationCommand command) {
         var current=find(index);
         if(repository.inUse(index))throw ApiException.conflict("CONFIGURATION_IN_USE","核对配置正被等待或运行任务引用");
@@ -179,42 +154,15 @@ public class ConfigurationService {
         return new ConfigurationSaveResult(config,true,refreshed,warning,storageWarning);
     }
     private void validateBasic(ConfigurationCommand command){
-        if(command==null||command.basic()==null||command.tableSql()==null)throw ApiException.badRequest("INVALID_CONFIGURATION","核对配置不完整");
-        BasicConfiguration b=command.basic();TableSqlConfiguration s=command.tableSql();
-        MaxPartitionNum.effective(b.maxPartitionNum());
-        // Legacy Axon imports omit the date mode; keep the same optional rule as task/batch validation.
-        if(b.bcompIndex()<=0||blank(b.name())||blank(b.state())||(!blank(b.dateMode())&&!("1".equals(b.dateMode())||"2".equals(b.dateMode())))||blank(s.origSql())||blank(s.destSql())||!repository.databasesExist(s.origDatabaseId(),s.destDatabaseId()))throw ApiException.badRequest("INVALID_CONFIGURATION","核对基本信息、SQL或数据库引用不完整");
-        if(b.name().length()>100 || (b.sourceTableName()!=null && b.sourceTableName().length()>256) || (b.configurationName()!=null && b.configurationName().length()>200))throw ApiException.badRequest("INVALID_CONFIGURATION","配置标识、真实表名或配置名称超过允许长度");
+        ConfigurationRules.validateBasic(command);
+        var sql=command.tableSql();
+        if(!repository.databasesExist(sql.origDatabaseId(),sql.destDatabaseId()))
+            throw ApiException.badRequest("INVALID_CONFIGURATION","核对基本信息、SQL或数据库引用不完整");
     }
 
     private void validate(ConfigurationCommand command){
         validateBasic(command);
-        if(command.fields()==null||command.fields().isEmpty())throw ApiException.badRequest("INVALID_CONFIGURATION","核对配置不完整");
-        var s=command.tableSql();
-        validateFieldInputs(command.fields());
-        if(command.fields().stream().noneMatch(f -> "1".equals(f.indexFlag())))throw ApiException.badRequest("BUSINESS_KEY_REQUIRED","至少配置一个业务键字段");
-        if (s.recordQuery() != null) {
-            Set<String> keyNames = new HashSet<>();
-            for (FieldRule field : command.fields()) {
-                if ("1".equals(field.indexFlag()) && !keyNames.add(field.name()))
-                    throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","配置物理回查时业务键字段名必须唯一");
-            }
-            if (!s.recordQuery().validFor(keyNames))
-                throw ApiException.badRequest("INVALID_RECORD_QUERY_MAPPING","物理表回查映射必须使用合法标识符，并覆盖全部业务键字段");
-        }
-    }
-    private void validateFieldInputs(List<FieldRule> fields) {
-        Set<Long> oldIndexes=new HashSet<>(),newIndexes=new HashSet<>();
-        Set<String> names=new HashSet<>();
-        for(FieldRule f:fields){
-            if(f==null||blank(f.name())||f.type()==null||!TYPES.contains(f.type()))throw ApiException.badRequest("INVALID_FIELD","字段名称或类型不合法");
-            if(fieldMatchByName) {
-                if(!names.add(f.name().trim().toLowerCase(Locale.ROOT)))throw ApiException.badRequest("DUPLICATE_FIELD_NAME","字段英文名必须唯一（不区分大小写）");
-            } else {
-                if(f.oldIndex()<=0||f.newIndex()<=0)throw ApiException.badRequest("INVALID_FIELD","两侧字段位置必须为正整数");
-                if(!oldIndexes.add(f.oldIndex())||!newIndexes.add(f.newIndex()))throw ApiException.badRequest("DUPLICATE_FIELD_POSITION","两侧字段位置必须各自唯一");
-            }
-        }
+        ConfigurationRules.validateFields(command,fieldMatchByName);
     }
 
     private static boolean blank(String value){return value==null||value.isBlank();}

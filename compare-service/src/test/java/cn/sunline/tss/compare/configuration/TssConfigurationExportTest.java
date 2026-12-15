@@ -13,7 +13,12 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.nio.charset.StandardCharsets;
+import java.sql.Connection;
+import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.Base64;
+import java.util.List;
+import java.util.Properties;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -24,11 +29,59 @@ class TssConfigurationExportTest {
     private final ObjectMapper json = new ObjectMapper();
     private JdbcTemplate jdbc;
     private MockMvc mvc;
+    private JdbcTemplate origin;
+    private JdbcTemplate target;
+    private static final String SQL = "select id,note from acct";
+
+    private JdbcTemplate business(long id) {
+        var db = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_DATABASE_CONFIG_NEW
+                (DATABASE_ID,DATABASE_NAME,DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION)
+            VALUES(?, 'test', ?, 'sa', '', 'org.h2.Driver', '0')
+            """,id,db.getUrl());
+        var connection = new JdbcTemplate(db);
+        connection.execute("create table acct(id int primary key, note varchar(128) not null,tag varchar(20))");
+        connection.execute("create table bill_2(id int primary key)");
+        return connection;
+    }
+
+    private void save(long index, String orig, String dest) {
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE,BCOMP_NAME,BCOMP_STATE,SOURCE_TABLE_NAME,
+                CONFIGURATION_NAME,BCOMP_MODULE,REVISER_NAME,REVISER_USERNAME)
+            VALUES(?,'2',?,'1','acct',?,'dept','李明','li')
+            """,index,"acct_"+index,"账户 "+index);
+        jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL) VALUES(?,1,2,?,?)",
+            index,orig,dest);
+        jdbc.update("""
+            INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG)
+            VALUES(?,'id','1',1,1,'1'),(?,'note','1',2,2,'0')
+            """,index,index);
+    }
+
+    private JsonNode failed(int total, String... codes) throws Exception {
+        var response = mvc.perform(get("/api/configurations/export-tss"))
+            .andExpect(status().isUnprocessableEntity()).andExpect(header().doesNotExist("Content-Disposition"))
+            .andExpect(header().string("Cache-Control","no-store"))
+            .andExpect(jsonPath("$.total").value(total)).andExpect(jsonPath("$.traceId").isNotEmpty())
+            .andReturn().getResponse();
+        var body = json.readTree(response.getContentAsByteArray());
+        assertThat(body.path("issues")).hasSize(codes.length);
+        for (int i=0; i<codes.length; i++) {
+            assertThat(body.at("/issues/"+i+"/code").asText()).as(body.toString()).isEqualTo(codes[i]);
+        }
+        assertThat(body.toString()).doesNotContain("jdbc:", "org.h2", "AS bd_tss_config", "ORIG_SQL", "origSql",
+            "databasePassword", "SELECT * FROM", "supersecret");
+        return body;
+    }
 
     @BeforeEach void setup() {
         var source = new DriverManagerDataSource("jdbc:h2:mem:" + UUID.randomUUID() + ";DB_CLOSE_DELAY=-1", "sa", "");
         new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
         jdbc = new JdbcTemplate(source);
+        origin = business(1);
+        target = business(2);
         var exporter = new TssConfigurationExporter(source, 30, 357);
         mvc = MockMvcBuilders.standaloneSetup(new TssConfigurationExportController(exporter))
             .setControllerAdvice(new ApiExceptionHandler()).build();
@@ -38,10 +91,14 @@ class TssConfigurationExportTest {
         jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE,BCOMP_NAME,SOURCE_TABLE_NAME,CONFIGURATION_NAME,BCOMP_SAMPLE_LIMIT) "
             + "VALUES(200,'2','acct_1','acct','中文配置',-1),(77,'2','acct',NULL,NULL,NULL),"
             + "(155,'2','bill_2',NULL,NULL,NULL),(9,'1','other-type',NULL,NULL,NULL)");
-        String orig = "(SELECT ID, '甲''乙' AS NOTE\nFROM acct WHERE tag = 'a\\b') orig";
-        String dest = "(SELECT ID, NOTE FROM ccbs_base.acct) dest";
+        jdbc.update("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_STATE='1'");
+        target.execute("create schema ccbs_base");
+        target.execute("create table ccbs_base.acct(id int primary key, note varchar(128))");
+        String orig = "(SELECT ID, '甲''乙' AS NOTE\nFROM acct WHERE tag = 'a-b') orig";
+        String dest = "(SELECT NOTE, ID FROM ccbs_base.acct) dest";
         jdbc.update("INSERT INTO TSS_BCOMP_TABLE_SQL_NEW(BCOMP_INDEX,ORIG_SQL,DEST_SQL) VALUES(77,?,?),(155,?,?),(200,?,?)",
-            orig, dest, orig, dest, orig, dest);
+            "select id from acct", "select id from acct", "bill_2", "bill_2", orig, dest);
+        jdbc.update("UPDATE TSS_BCOMP_TABLE_SQL_NEW SET ORIG_DATABASE_ID=1, DEST_DATABASE_ID=2");
         jdbc.update("INSERT INTO TSS_BCOMP_FIELD_NEW(BCOMP_INDEX,FIELD_NAME,FIELD_TYPE,FIELD_MEMO,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG) "
             + "VALUES(77,'ID','1','主键',NULL,NULL,'1'),(155,'ID','1','主键',1,1,'1'),"
             + "(200,'NOTE','2','备注',2,1,'0'),(200,'ID','1','主键',1,2,'1')");
@@ -76,6 +133,165 @@ class TssConfigurationExportTest {
         jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE,BCOMP_NAME) VALUES(155,'2','acct')");
         mvc.perform(get("/api/configurations/export-tss")).andExpect(status().isUnprocessableEntity())
             .andExpect(jsonPath("$.code").value("INCOMPLETE_TSS_CONFIGURATION"));
+    }
+
+    @Test void returnsAllOffendingConfigurationsInOrderAndOnlyDownloadsAfterCorrections() throws Exception {
+        save(40, SQL, "select id,note from acct where missing_in_target=1");
+        save(10, "delete from acct", SQL);
+        save(30, SQL, "select id,tag from acct");
+        save(20, SQL, SQL);
+        save(50, SQL, "select id,note from other");
+        jdbc.update("INSERT INTO TSS_BCOMP_CONF_NEW(BCOMP_INDEX,BCOMP_TYPE,BCOMP_NAME) VALUES(70,'2','no_sql'),(80,'1','ignored')");
+        var report = failed(6, "INVALID_CONFIGURATION_SQL","SQL_FIELDS_MISMATCH","SQL_FIELD_NOT_FOUND",
+            "SQL_MAIN_TABLE_MISMATCH","INCOMPLETE_TSS_CONFIGURATION");
+        assertThat(report.path("code").asText()).isEqualTo("TSS_CONFIGURATION_VALIDATION_FAILED");
+        var issue = report.at("/issues/2");
+        assertThat(issue.path("bcompIndex").asLong()).isEqualTo(40);
+        assertThat(issue.path("comparisonCode").asText()).isEqualTo("acct_40");
+        assertThat(issue.path("sourceTableName").asText()).isEqualTo("acct");
+        assertThat(issue.path("configurationName").asText()).isEqualTo("账户 40");
+        assertThat(issue.path("module").asText()).isEqualTo("dept");
+        assertThat(issue.path("reviserName").asText()).isEqualTo("李明");
+        assertThat(issue.path("reviserUsername").asText()).isEqualTo("li");
+        assertThat(issue.path("message").asText()).contains("目标 SQL EXPLAIN", "MISSING_IN_TARGET");
+        assertThat(jdbc.queryForObject("select orig_sql from TSS_BCOMP_TABLE_SQL_NEW where bcomp_index=10",String.class))
+            .isEqualTo("delete from acct");
+        jdbc.update("delete from TSS_BCOMP_CONF_NEW where bcomp_index=70");
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set orig_sql=?,dest_sql=?",SQL,SQL);
+        assertThat(download().lines()).hasSize(6);
+    }
+
+    @Test void refusesUncoveredKeysWrongSelectionsAndStaleFieldRulesWithoutAutoRepair() throws Exception {
+        origin.execute("create index ix_note on acct(note)");
+        save(1,"select note from acct","select note from acct");
+        for (int i=2;i<=7;i++) save(i,SQL,SQL);
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_index_flag=case field_name when 'id' then '0' else '1' end where bcomp_index=2");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_index_flag='0' where bcomp_index=3");
+        jdbc.update("delete from TSS_BCOMP_FIELD_NEW where bcomp_index=4 and field_name='note'");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_name='stale' where bcomp_index=5 and field_name='note'");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_type='9' where bcomp_index=6 and field_name='note'");
+        jdbc.update("update TSS_BCOMP_CONF_NEW set source_table_name='unexpected' where bcomp_index=7");
+        var report=failed(7,"SQL_KEY_NOT_COVERED","INVALID_BUSINESS_KEY","BUSINESS_KEY_REQUIRED",
+            "SQL_FIELD_RULES_MISMATCH","SQL_FIELD_RULES_MISMATCH","INVALID_FIELD","SQL_SOURCE_TABLE_MISMATCH");
+        assertThat(report.at("/issues/3/message").asText()).containsIgnoringCase("note");
+        assertThat(report.at("/issues/4/message").asText()).containsIgnoringCase("stale");
+        assertThat(jdbc.queryForObject("select count(*) from TSS_BCOMP_FIELD_NEW where bcomp_index=3 and field_index_flag='1'",Integer.class)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from TSS_BCOMP_FIELD_NEW where bcomp_index=4",Integer.class)).isOne();
+    }
+
+    @Test void checksStoredUniqueKeyAndAliasesAgainstLiveIndexesAndBothDatabases() throws Exception {
+        origin.execute("create unique index ux_note on acct(note)");
+        save(7,"select id,tag as note from acct","select note, id from acct");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_index_flag=case field_name when 'id' then '0' else '1' end");
+        assertThat(download()).contains("BD TSS BACKFILL V1");
+        origin.execute("drop index ux_note");
+        failed(1,"INVALID_BUSINESS_KEY");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_index_flag=case field_name when 'id' then '1' else '0' end");
+        origin.execute("alter table acct drop column tag");
+        assertThat(failed(1,"SQL_FIELD_NOT_FOUND").at("/issues/0/message").asText()).contains("源 SQL EXPLAIN");
+    }
+
+    @Test void rejectsIncompleteCompositeKeyAndBadPhysicalMappings() throws Exception {
+        origin.execute("alter table acct drop primary key");
+        origin.execute("alter table acct add primary key(id,note)");
+        for(int i=1;i<=3;i++) save(i,SQL,SQL);
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set field_index_flag='1' where bcomp_index>1");
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set RECORD_QUERY_CONFIG=? where bcomp_index=2",
+            "{\"origin\":{\"table\":\"acct\",\"keys\":{\"id\":\"id\"}}}");
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set RECORD_QUERY_CONFIG='malformed' where bcomp_index=3");
+        failed(3,"INVALID_BUSINESS_KEY","INVALID_RECORD_QUERY_MAPPING","INVALID_RECORD_QUERY_MAPPING");
+    }
+
+    @Test void unavailableOrMissingConnectionIsReportedForEveryAffectedConfiguration() throws Exception {
+        for(int i=1;i<=3;i++) save(i,SQL,SQL);
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set dest_database_id=99 where bcomp_index=2");
+        jdbc.update("update TSS_BCOMP_DATABASE_CONFIG_NEW set database_driver='invalid.class', database_password='supersecret' where database_id=2");
+        var result=failed(3,"SQL_DATABASE_UNAVAILABLE","INVALID_CONFIGURATION","SQL_DATABASE_UNAVAILABLE");
+        assertThat(result.at("/issues/0/message").asText()).contains("目标");
+        assertThat(result.toString()).doesNotContain("invalid.class");
+    }
+
+    @Test void namesOnlyTheMissingPiecesAndDoesNotExposeAPartialFile() throws Exception {
+        save(10,SQL," ");
+        save(11,"",SQL);
+        save(12,SQL,SQL);
+        jdbc.update("delete from TSS_BCOMP_FIELD_NEW where bcomp_index=12");
+        var report=failed(3,"INCOMPLETE_TSS_CONFIGURATION","INCOMPLETE_TSS_CONFIGURATION","INCOMPLETE_TSS_CONFIGURATION");
+        assertThat(report.at("/issues/0/message").asText()).contains("目标 SQL").doesNotContain("源 SQL","字段规则");
+        assertThat(report.at("/issues/1/message").asText()).contains("源 SQL").doesNotContain("目标 SQL","字段规则");
+        assertThat(report.at("/issues/2/message").asText()).contains("字段规则").doesNotContain("SQL");
+    }
+
+    @Test void enforcesActualPositionsOnlyInPositionalMode() throws Exception {
+        save(1, SQL, "select note,id from acct");
+        save(2, SQL, SQL);
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set FIELD_NEW_INDEX=null where BCOMP_INDEX=2");
+        assertThat(download().lines()).hasSize(3);
+        mvc = MockMvcBuilders.standaloneSetup(new TssConfigurationExportController(
+            new TssConfigurationExporter(jdbc.getDataSource(),30,357,false)))
+            .setControllerAdvice(new ApiExceptionHandler()).build();
+        failed(2,"SQL_FIELD_RULES_MISMATCH","INVALID_FIELD");
+        jdbc.update("update TSS_BCOMP_FIELD_NEW set FIELD_NEW_INDEX=case BCOMP_INDEX when 1 then 3-FIELD_OLD_INDEX else FIELD_OLD_INDEX end");
+        assertThat(download().lines()).hasSize(3);
+    }
+
+    @Test void validatesAnExplicitDefaultTableAndKeepsHistoricalSuffixes() throws Exception {
+        save(1, SQL, SQL);
+        save(2, SQL, SQL);
+        jdbc.update("update TSS_BCOMP_CONF_NEW set SOURCE_TABLE_NAME=BCOMP_NAME where BCOMP_INDEX=1");
+        jdbc.update("update TSS_BCOMP_CONF_NEW set SOURCE_TABLE_NAME='different', BCOMP_NAME='different' where BCOMP_INDEX=2");
+        assertThat(failed(2,"SQL_SOURCE_TABLE_MISMATCH").at("/issues/0/bcompIndex").asLong()).isEqualTo(2);
+    }
+
+    @Test void opensAnIncompleteRowForRepairAndExportsItOnceSaved() throws Exception {
+        save(8, SQL, SQL);
+        jdbc.update("delete from TSS_BCOMP_TABLE_SQL_NEW where bcomp_index=8");
+        failed(1,"INCOMPLETE_TSS_CONFIGURATION");
+        var service=new ConfigurationService(new ConfigurationRepository(jdbc.getDataSource(),30),()->{},1024,true);
+        var current=service.find(8);
+        assertThat(current.tableSql().origSql()).isEmpty();
+        assertThat(current.tableSql().destSql()).isEmpty();
+        var result=service.update(8,new ConfigurationCommand(current.basic(),new TableSqlConfiguration(1,2,SQL,SQL),current.fields()));
+        assertThat(result.saved()).isTrue();
+        assertThat(download().lines()).hasSize(2);
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set orig_sql=null where bcomp_index=8");
+        assertThat(service.find(8).tableSql().origSql()).isEmpty();
+    }
+
+    @Test void emptySetStillReturnsNotFound() throws Exception {
+        mvc.perform(get("/api/configurations/export-tss")).andExpect(status().isNotFound())
+            .andExpect(jsonPath("$.code").value("NO_TSS_CONFIGURATIONS"))
+            .andExpect(header().doesNotExist("Content-Disposition"));
+    }
+
+    @Test void usesOnlyRequestScopedBusinessConnectionsOutsideMetadataTransactionAndRechecksChanges() throws Exception {
+        for(int i=1;i<=12;i++) save(i,SQL,SQL);
+        jdbc.update("update TSS_BCOMP_DATABASE_CONFIG_NEW set database_driver=?", TrackingDriver.class.getName());
+        TrackingDriver.opened.clear();
+        try {
+            assertThat(download().lines()).hasSize(13);
+            assertThat(TrackingDriver.opened).hasSize(2);
+            for(var c:TrackingDriver.opened) assertThat(c.isClosed()).isTrue();
+            TrackingDriver.onConnect=() -> jdbc.update("update TSS_BCOMP_CONF_NEW set configuration_name='已修改' where bcomp_index=2");
+            mvc.perform(get("/api/configurations/export-tss")).andExpect(status().isConflict())
+                .andExpect(header().doesNotExist("Content-Disposition"));
+            for(var c:TrackingDriver.opened) assertThat(c.isClosed()).isTrue();
+        } finally {
+            TrackingDriver.onConnect=null;
+            TrackingDriver.opened.clear();
+        }
+    }
+
+    public static class TrackingDriver extends org.h2.Driver {
+        static final List<Connection> opened = new ArrayList<>();
+        static Runnable onConnect;
+        @Override public Connection connect(String url, Properties info) throws SQLException {
+            assertThat(org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()).isFalse();
+            if (onConnect!=null) onConnect.run();
+            var connection=super.connect(url,info);
+            opened.add(connection);
+            return connection;
+        }
     }
 
     private String download() throws Exception {

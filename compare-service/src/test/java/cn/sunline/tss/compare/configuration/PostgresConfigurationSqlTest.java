@@ -4,6 +4,10 @@ import cn.sunline.tss.compare.Database;
 import cn.sunline.tss.compare.api.ApiException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
+import org.springframework.core.io.ClassPathResource;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.jdbc.datasource.DriverManagerDataSource;
+import org.springframework.jdbc.datasource.init.ResourceDatabasePopulator;
 
 import java.sql.DriverManager;
 import java.util.List;
@@ -80,6 +84,7 @@ class PostgresConfigurationSqlTest {
                         assertThat(key.columns()).containsExactly("tenant","bill"));
                 assertThat(checked.analysis().fields()).extracting(FieldRule::name).containsExactly("bill","tenant","status");
                 assertThat(checked.analysis().fields()).extracting(FieldRule::indexFlag).containsExactly("1","1","0");
+                verifyExportAfterFailedExplain(db,loans,checked);
                 for (String side:List.of(checked.sql().origSql(),checked.sql().destSql())) {
                     try (var rows=stmt.executeQuery("select bill from "+side+" order by bill")) {
                         var bills=new java.util.ArrayList<Integer>();
@@ -91,6 +96,35 @@ class PostgresConfigurationSqlTest {
                 stmt.execute("drop table if exists "+loans+","+calendar);
             }
         }
+    }
+
+    private static void verifyExportAfterFailedExplain(Database db, String table, ConfigurationSqlAnalyzer.Checked checked) {
+        var source=new DriverManagerDataSource("jdbc:h2:mem:"+UUID.randomUUID()+";DB_CLOSE_DELAY=-1","sa","");
+        new ResourceDatabasePopulator(new ClassPathResource("legacy-schema.sql")).execute(source);
+        var jdbc=new JdbcTemplate(source);
+        jdbc.update("""
+            insert into TSS_BCOMP_DATABASE_CONFIG_NEW(DATABASE_ID,DATABASE_URL,DATABASE_USER,
+                DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION) values(1,?,?,?,?,'0')
+            """,db.url(),db.user(),db.password(),db.driver());
+        var repository=new ConfigurationRepository(source,30);
+        for (int i=1; i<=3; i++) {
+            var basic=new BasicConfiguration(i,table+"_"+i,"loan",null,null,null,"1",1,null,64,table,"日期排除",null);
+            repository.insert(new ConfigurationCommand(basic,checked.sql(),checked.analysis().fields()),null);
+        }
+        var exporter=new TssConfigurationExporter(source,30,100);
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set DEST_SQL=? where BCOMP_INDEX=1",
+            checked.sql().destSql().replace("d.due_date","d.missing_date"));
+        // PostgreSQL aborts the current transaction after EXPLAIN fails. The next check must still work.
+        assertThatThrownBy(exporter::export).isInstanceOfSatisfying(TssExportValidation.Failed.class, failure -> {
+            assertThat(failure.total).isEqualTo(3);
+            assertThat(failure.issues).singleElement().satisfies(row -> {
+                assertThat(row.bcompIndex()).isOne();
+                assertThat(row.code()).isEqualTo("SQL_FIELD_NOT_FOUND");
+                assertThat(row.message()).contains("目标 SQL EXPLAIN").doesNotContain(db.url());
+            });
+        });
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set DEST_SQL=? where BCOMP_INDEX=1",checked.sql().destSql());
+        assertThat(new String(exporter.export(),java.nio.charset.StandardCharsets.UTF_8).lines()).hasSize(4);
     }
 
     @Test void matchesComputedAndOrdinaryAliasesByTheirFinalNames() throws Exception {

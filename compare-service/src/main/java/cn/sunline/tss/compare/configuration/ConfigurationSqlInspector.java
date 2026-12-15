@@ -9,15 +9,19 @@ import cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.KeyOption;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.sql.SQLFeatureNotSupportedException;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
 
-/** One short-lived connection per side. Never execute the submitted SELECT as a data query. */
-final class ConfigurationSqlInspector {
+/** One validation request. Reuse only its two most recent connections and roll back after each query. */
+final class ConfigurationSqlInspector implements AutoCloseable {
+    private final Map<Database,Connection> connections = new LinkedHashMap<>(2,0.75f,true);
+    private final Set<Database> unreachable = new HashSet<>();
     static final int TIMEOUT_SECONDS = 10;
 
     record Column(String label, int position) {}
@@ -30,8 +34,16 @@ final class ConfigurationSqlInspector {
     }
 
     static Side inspect(Database database, ConfigurationQuery query, boolean readKeys) {
+        try (var inspector=new ConfigurationSqlInspector()) {
+            return inspector.check(database,query,readKeys);
+        }
+    }
+
+    Side check(Database database, ConfigurationQuery query, boolean readKeys) {
         JdbcCurrentSchemaPolicy.requireValid(database.url(),database.driver());
-        try (var connection = BusinessJdbc.open(database)) {
+        if (unreachable.contains(database)) throw unavailable(query);
+        try {
+            var connection = connection(database);
             var metadata = connection.getMetaData();
             String product = metadata.getDatabaseProductName().toLowerCase(Locale.ROOT);
             boolean oracle = product.contains("oracle");
@@ -66,8 +78,39 @@ final class ConfigurationSqlInspector {
         } catch (ApiException error) {
             throw error;
         } catch (Exception | LinkageError failure) {
-            throw ApiException.badRequest("SQL_DATABASE_UNAVAILABLE",query.side()+"库连接或主表元数据读取失败，请检查连接、权限和超时设置");
+            release(database);
+            throw unavailable(query);
         }
+    }
+
+    private Connection connection(Database database) throws Exception {
+        var existing=connections.get(database);
+        if (existing!=null) return existing;
+        if (connections.size()>=2) release(connections.keySet().iterator().next());
+        try {
+            var opened=BusinessJdbc.open(database);
+            connections.put(database,opened);
+            return opened;
+        } catch (Exception | LinkageError error) {
+            // A common unavailable endpoint must not cost one connection timeout per table.
+            unreachable.add(database);
+            throw error;
+        }
+    }
+
+    private static ApiException unavailable(ConfigurationQuery query) {
+        return ApiException.badRequest("SQL_DATABASE_UNAVAILABLE",query.side()+"库连接或主表元数据读取失败，请检查连接、权限和超时设置");
+    }
+
+    private void release(Database database) {
+        Connection connection=connections.remove(database);
+        if (connection!=null) {
+            try { connection.close(); } catch (SQLException ignored) { /* Never expose driver diagnostics. */ }
+        }
+    }
+
+    @Override public void close() {
+        List.copyOf(connections.keySet()).forEach(this::release);
     }
 
     private static void explain(Connection connection, ConfigurationQuery query, boolean oracle) {

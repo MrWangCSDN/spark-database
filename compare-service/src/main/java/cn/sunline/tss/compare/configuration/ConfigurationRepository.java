@@ -62,8 +62,13 @@ public class ConfigurationRepository {
         List<BasicConfiguration> basics=jdbc.query("SELECT "+BASIC_COLUMNS+" FROM TSS_BCOMP_CONF_NEW WHERE BCOMP_INDEX=? AND BCOMP_TYPE='2'",
             BASIC_MAPPER,index);
         if(basics.isEmpty())return null;
-        TableSqlConfiguration sql=jdbc.queryForObject("SELECT ORIG_DATABASE_ID,DEST_DATABASE_ID,ORIG_SQL,DEST_SQL,RECORD_QUERY_CONFIG FROM TSS_BCOMP_TABLE_SQL_NEW WHERE BCOMP_INDEX=?",
-            (rs,n)->new TableSqlConfiguration(rs.getLong(1),rs.getLong(2),rs.getString(3),rs.getString(4),readMapping(rs.getString(5))),index);
+        // A missing SQL row is itself an export issue. Allow the editor to repair it via normal validated save.
+        TableSqlConfiguration sql=jdbc.queryForObject("""
+            SELECT s.ORIG_DATABASE_ID,s.DEST_DATABASE_ID,s.ORIG_SQL,s.DEST_SQL,s.RECORD_QUERY_CONFIG
+            FROM TSS_BCOMP_CONF_NEW c LEFT JOIN TSS_BCOMP_TABLE_SQL_NEW s ON s.BCOMP_INDEX=c.BCOMP_INDEX
+            WHERE c.BCOMP_INDEX=? AND c.BCOMP_TYPE='2'
+            """,(rs,n)->new TableSqlConfiguration(rs.getLong(1),rs.getLong(2),Objects.toString(rs.getString(3),""),
+                Objects.toString(rs.getString(4),""),readMapping(rs.getString(5))),index);
         List<FieldRule> fields=jdbc.query("SELECT FIELD_NAME,FIELD_TYPE,FIELD_MEMO,FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_INDEX_FLAG,FIELD_ENUM_FLAG,FIELD_ENUM_INDEX,FIELD_PARTITION_FLAG,FIELD_IGNORE_VALUE,FIELD_IGNORE_FLAG FROM TSS_BCOMP_FIELD_NEW WHERE BCOMP_INDEX=? ORDER BY FIELD_OLD_INDEX,FIELD_NEW_INDEX,FIELD_NAME",
             (rs,n)->new FieldRule(rs.getString(1),rs.getString(2),rs.getString(3),rs.getLong(4),rs.getLong(5),rs.getString(6),rs.getString(7),(Long)rs.getObject(8),rs.getString(9),rs.getString(10),rs.getString(11)),index);
         return new ConfigurationDetail(basics.get(0),sql,fields);
@@ -93,10 +98,15 @@ public class ConfigurationRepository {
         var rows=jdbc.query("""
             SELECT DATABASE_URL,DATABASE_USER,DATABASE_PASSWORD,DATABASE_DRIVER,DATABASE_ENCRYPTION,DATABASE_GENERATERKEY
             FROM TSS_BCOMP_DATABASE_CONFIG_NEW WHERE DATABASE_ID=?
-            """, (rs,n) -> new Database(rs.getString(1),rs.getString(2),rs.getString(3),
-                rs.getString(4),rs.getString(5),rs.getString(6)),id);
+            """, (rs,n) -> readDatabase(rs),id);
         if(rows.isEmpty()) throw cn.sunline.tss.compare.api.ApiException.badRequest("INVALID_CONFIGURATION","数据库连接不存在");
         return rows.get(0);
+    }
+
+    static Database readDatabase(java.sql.ResultSet rs) throws java.sql.SQLException {
+        return new Database(rs.getString("DATABASE_URL"),rs.getString("DATABASE_USER"),
+            rs.getString("DATABASE_PASSWORD"),rs.getString("DATABASE_DRIVER"),
+            rs.getString("DATABASE_ENCRYPTION"),rs.getString("DATABASE_GENERATERKEY"));
     }
 
     void updateSampleLimit(long index,Integer limit) {
@@ -200,7 +210,7 @@ public class ConfigurationRepository {
             index,sql.origDatabaseId(),sql.destDatabaseId(),sql.origSql(),sql.destSql(),writeMapping(sql.recordQuery()));
     }
 
-    private static RecordQueryMapping readMapping(String value) throws java.sql.SQLException {
+    static RecordQueryMapping readMapping(String value) throws java.sql.SQLException {
         if (value == null) return null;
         try { return JSON.readValue(value,RecordQueryMapping.class); }
         catch (JsonProcessingException error) { throw new java.sql.SQLException("物理表回查映射格式错误",error); }
