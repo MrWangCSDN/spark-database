@@ -566,4 +566,29 @@ class ConfigurationSqlApiTest {
         }
         assertThat(reloads).hasValue(0);
     }
+
+    @Test void groupedInKeepsTheMainKeyAndSqlAcrossPreviewSaveEditAndExport() throws Exception {
+        String sql="""
+            select a.tenant,a.id,a.amount from acct a
+            where not exists (select 1 from detail c where c.id=a.id and c.id in (
+                select b.id from detail b, acct d where b.id=d.id group by b.id having count(*) = 1
+            ))""";
+        String target="(select result_q.tenant,result_q.id,result_q.amount from ("+sql+") result_q) dest";
+        var preview=request("preview",200,body(sql,target));
+        assertThat(preview.at("/keyOptions/0/columns").toString()).isEqualTo("[\"TENANT\",\"ID\"]");
+        var saved=request("create",201,body(sql,target)).path("configuration");
+        assertThat(saved.path("fields")).hasSize(3);
+        assertThat(saved.at("/tableSql/destSql").asText()).isEqualTo(target);
+        String edited=sql.replace("count(*) = 1","count(1) >= 2");
+        request("edit",200,body(edited,target));
+        var exported=exportedConfiguration();
+        assertThat(exported.path("origSql").asText()).isEqualTo("("+edited+") orig");
+        assertThat(exported.path("destSql").asText()).isEqualTo(target);
+        assertThat(exported.path("fields")).hasSize(3);
+        assertThat(exported.at("/fields/1/key").asBoolean()).isTrue();
+        var invalid=body(edited,target.replace("count(*) = 1","count(b.id) = 1"));
+        for (String mode : List.of("preview","edit"))
+            assertThat(request(mode,400,invalid).path("message").asText()).contains("目标 SQL","COUNT");
+        assertThat(exportedConfiguration()).isEqualTo(exported);
+    }
 }

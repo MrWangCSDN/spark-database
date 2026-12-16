@@ -378,6 +378,22 @@ class TssConfigurationExportTest {
         }
     }
 
+    @Test void checksGroupedMembershipOnBothSidesOfImportedConfiguration376() throws Exception {
+        String sql="select a.id,a.note from acct a where not exists (select 1 from acct c where c.id=a.id "
+            +"and c.id in (select b.id from bill_2 b, acct d where b.id=d.id group by b.id having count(*)=1))";
+        String targetSql="(select result_q.id,result_q.note from ("+sql+") result_q) dest";
+        save(376,sql,targetSql);
+        mvc.perform(get("/api/configurations/export-tss")).andExpect(status().isOk());
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set DEST_SQL=? where BCOMP_INDEX=376",
+            targetSql.replace("count(*)=1","count(b.id)=1"));
+        var issue=failed(1,"INVALID_CONFIGURATION_SQL").at("/issues/0");
+        assertThat(issue.path("bcompIndex").asLong()).isEqualTo(376);
+        assertThat(issue.path("message").asText()).contains("目标 SQL","COUNT").doesNotContain("SELECT","bill_2");
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set DEST_SQL=? where BCOMP_INDEX=376",targetSql);
+        target.execute("drop table bill_2");
+        assertThat(failed(1,"SQL_EXPLAIN_FAILED").at("/issues/0/message").asText()).contains("目标 SQL EXPLAIN");
+    }
+
     private String download() throws Exception {
         return mvc.perform(get("/api/configurations/export-tss")).andExpect(status().isOk())
             .andExpect(header().string("Content-Disposition","attachment; filename=\"bd-tss-config.sql\""))

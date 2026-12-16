@@ -231,4 +231,43 @@ class PostgresConfigurationSqlTest {
             }
         }
     }
+
+    @Test void groupedMembershipExcludesExactlyOneMatchingTransactionOnBothSides() throws Exception {
+        Database db=database();
+        var repository=org.mockito.Mockito.mock(ConfigurationRepository.class);
+        org.mockito.Mockito.when(repository.database(1L)).thenReturn(db);
+        var analyzer=new ConfigurationSqlAnalyzer(repository);
+        String suffix=UUID.randomUUID().toString().replace("-","");
+        String loans="qa_bill_"+suffix, txn="qa_txn_"+suffix, cal="qa_cal_"+suffix;
+        try (var connection=DriverManager.getConnection(db.url(),db.user(),db.password());
+             var stmt=connection.createStatement()) {
+            try {
+                stmt.execute("create table "+loans+"(id int primary key, status int)");
+                stmt.execute("create table "+txn+"(id int, day_id int)");
+                stmt.execute("create table "+cal+"(day_id int)");
+                stmt.execute("insert into "+loans+" values (1,0),(2,0),(3,0),(4,0)");
+                stmt.execute("insert into "+txn+" values (2,7),(3,7),(3,7),(4,8),(null,7)");
+                stmt.execute("insert into "+cal+" values (7)");
+                String query="""
+                    select a.id,a.status from %1$s a where not exists (
+                      select 1 from %1$s c where c.id=a.id and c.id in (
+                        select b.id from %2$s b, %3$s d where b.day_id=d.day_id
+                        group by b.id having count(*)=1))
+                    """.formatted(loans,txn,cal);
+                String target="(select result_q.id,result_q.status from ("+query.replace("count(*)","count(1)")+") result_q) dest";
+                var checked=analyzer.inspect(new ConfigurationCommand(null,new TableSqlConfiguration(1,1,query,target),List.of()));
+                assertThat(checked.analysis().fields()).extracting(FieldRule::name).containsExactly("id","status");
+                assertThat(checked.analysis().keyOptions().get(0).columns()).containsExactly("id");
+                for (String side : List.of(checked.sql().origSql(),checked.sql().destSql())) {
+                    try (var rows=stmt.executeQuery("select id from "+side+" order by id")) {
+                        var ids=new java.util.ArrayList<Integer>();
+                        while (rows.next()) ids.add(rows.getInt(1));
+                        assertThat(ids).containsExactly(1,3,4);
+                    }
+                }
+            } finally {
+                stmt.execute("drop table if exists "+loans+","+txn+","+cal);
+            }
+        }
+    }
 }

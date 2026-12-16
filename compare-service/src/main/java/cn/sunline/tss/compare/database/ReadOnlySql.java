@@ -32,10 +32,18 @@ public final class ReadOnlySql {
     private ReadOnlySql() {}
 
     public static PlainSelect parse(String sql) {
+        return parse(sql, false);
+    }
+
+    public static PlainSelect parseConfiguration(String sql) {
+        return parse(sql, true);
+    }
+
+    private static PlainSelect parse(String sql, boolean configuration) {
         try {
-            // JSQLParser 4.9 needs its bounded fallback for COUNT(*) in a joined SELECT.
-            // The token checks and read-only AST checks apply to both parsing paths.
-            boolean groupedCount = verifyTokens(sql);
+            // JSQLParser 4.9 needs its bounded fallback for COUNT(*) in nested SELECTs.
+            // ConfigurationQuery checks the actual membership predicate after parsing.
+            boolean groupedCount = verifyTokens(sql, configuration);
             var statement = CCJSqlParserUtil.parse(sql, parser -> parser.withTimeOut(2_000)
                 .withAllowComplexParsing(groupedCount));
             if (!(statement instanceof PlainSelect select) || select.getFromItem() == null) throw unsafe();
@@ -46,9 +54,11 @@ public final class ReadOnlySql {
         }
     }
 
-    private static boolean verifyTokens(String sql) {
+    private static boolean verifyTokens(String sql, boolean configuration) {
         boolean joinedQuery = false;
         boolean countStar = false;
+        boolean exists = false;
+        boolean membership = false;
         if (sql.length() > 65_536) throw unsafe();
         int parentheses = 0;
         for (int i=0;i<sql.length();) {
@@ -75,6 +85,8 @@ public final class ReadOnlySql {
                 if (at(sql,next,'(')) {
                     if (!SAFE_BEFORE_PARENTHESIS.contains(token) || followsDot(sql,i)) throw unsafe();
                     if ("JOIN".equals(token)) joinedQuery = true;
+                    if ("EXISTS".equals(token)) exists = true;
+                    if ("IN".equals(token)) membership = true;
                     if ("COUNT".equals(token) && at(sql,skipSpace(sql,next+1),'*')) countStar = true;
                 }
                 i=end;
@@ -83,7 +95,7 @@ public final class ReadOnlySql {
             }
         }
         if (parentheses!=0) throw unsafe();
-        return joinedQuery && countStar;
+        return countStar && (joinedQuery || configuration && exists && membership);
     }
 
     private static int quotedEnd(String sql, int start, char quote) {

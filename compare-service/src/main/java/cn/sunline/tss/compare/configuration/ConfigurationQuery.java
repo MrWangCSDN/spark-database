@@ -46,7 +46,7 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
 
         String statement = "SELECT * FROM " + input.replace("${HDRQ}", LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE));
         try {
-            var root = ReadOnlySql.parse(statement);
+            var root = ReadOnlySql.parseConfiguration(statement);
             // The stored value must be one FROM item. In particular a trailing WHERE breaks Spark predicates.
             if (root.getJoins()!=null || root.getWhere()!=null || root.getOrderByElements()!=null
                     || root.getLimit()!=null || root.getOffset()!=null || root.getFetch()!=null
@@ -60,6 +60,7 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
             }
             if (!(current.getFromItem() instanceof Table table) || table.getNameParts().size()>2
                     || table.getAlias()!=null && table.getAlias().getAliasColumns()!=null) throw invalid(side);
+            GroupedIn.validate(root,current,side);
             return new ConfigurationQuery(side, input, statement, root, table);
         } catch (IllegalArgumentException | UnsupportedOperationException e) {
             throw invalid(side);
