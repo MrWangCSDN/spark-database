@@ -5,10 +5,13 @@ import net.sf.jsqlparser.expression.AnalyticExpression;
 import net.sf.jsqlparser.expression.BinaryExpression;
 import net.sf.jsqlparser.expression.Expression;
 import net.sf.jsqlparser.expression.Function;
+import net.sf.jsqlparser.expression.IntervalExpression;
 import net.sf.jsqlparser.expression.LongValue;
 import net.sf.jsqlparser.expression.NotExpression;
 import net.sf.jsqlparser.expression.Parenthesis;
 import net.sf.jsqlparser.expression.SignedExpression;
+import net.sf.jsqlparser.expression.operators.arithmetic.Addition;
+import net.sf.jsqlparser.expression.operators.arithmetic.Subtraction;
 import net.sf.jsqlparser.expression.operators.conditional.AndExpression;
 import net.sf.jsqlparser.expression.operators.conditional.OrExpression;
 import net.sf.jsqlparser.expression.operators.relational.ComparisonOperator;
@@ -39,6 +42,7 @@ final class GroupedIn extends TablesNamesFinder {
     private final Set<Expression> allowed = Collections.newSetFromMap(new IdentityHashMap<>());
     private final String side;
     private boolean inFilter;
+    private boolean inValues;
 
     private GroupedIn(String side) { this.side=side; }
 
@@ -48,6 +52,7 @@ final class GroupedIn extends TablesNamesFinder {
         leaves(main.getWhere(), outer -> {
             if (outer instanceof ExistsExpression exists && exists.getRightExpression() instanceof ParenthesedSelect sub
                     && sub.getWithItemsList()==null && sub.getSelect() instanceof PlainSelect filter) {
+                check.allowed.add(sub);
                 leaves(filter.getWhere(), leaf -> {
                     if (leaf instanceof InExpression in && in.getRightExpression() instanceof Select)
                         check.allowMembership(filter,in);
@@ -56,6 +61,16 @@ final class GroupedIn extends TablesNamesFinder {
                 });
             }
         });
+        if (!check.filters.isEmpty()) {
+            // Permit only the known wrappers, filter clauses and existing right-hand joins.
+            var layer=root;
+            while (layer.getFromItem() instanceof ParenthesedSelect wrapper) {
+                check.allowed.add(wrapper);
+                layer=(PlainSelect)wrapper.getSelect();
+            }
+            if (main.getJoins()!=null) for (var join : main.getJoins())
+                if (join.getRightItem() instanceof ParenthesedSelect right) check.allowed.add(right);
+        }
         check.getTables((Statement)root);
     }
 
@@ -85,11 +100,15 @@ final class GroupedIn extends TablesNamesFinder {
     @Override public void visit(InExpression in) {
         if (in.getRightExpression() instanceof Select && !allowed.contains(in))
             throw invalid("仅支持 EXISTS / NOT EXISTS 的 WHERE 中使用单列分组 IN 子查询");
+        boolean previous=inValues;
+        inValues=previous || !(in.getRightExpression() instanceof Select);
         super.visit(in);
+        inValues=previous;
     }
 
     @Override public void visit(ParenthesedSelect sub) {
-        if (inFilter && !allowed.contains(sub)) throw invalid("分组 IN 所在的 EXISTS 中不能再嵌套其他查询");
+        if (inValues || !filters.isEmpty() && !allowed.contains(sub))
+            throw invalid("分组 IN 和常量列表中不能再嵌套其他查询");
         super.visit(sub);
     }
 
@@ -111,14 +130,26 @@ final class GroupedIn extends TablesNamesFinder {
         var value=left instanceof Column ? right : right instanceof Column ? left : null;
         if (value instanceof ParenthesedSelect sub && sub.getWithItemsList()==null
                 && sub.getSelect() instanceof PlainSelect q && simple(q) && q.getJoins()==null
-                && q.getSelectItems().size()==1 && q.getGroupBy()==null && q.getHaving()==null)
-            allowed.add(sub);
+                && q.getSelectItems().size()==1 && q.getGroupBy()==null && q.getHaving()==null) {
+            var result=unwrap(q.getSelectItem(0).getExpression());
+            if ((result instanceof Addition || result instanceof Subtraction) && result instanceof BinaryExpression date
+                    && date.getRightExpression() instanceof IntervalExpression interval
+                    && interval.getParameter()!=null && interval.getParameter().startsWith("'"))
+                result=unwrap(date.getLeftExpression());
+            if (result instanceof Column column && (owner(column)==null || owner(column).equals(alias(q.getFromItem()))))
+                allowed.add(sub);
+        }
     }
 
     private void allowMembership(PlainSelect filter, InExpression in) {
-        if (in.isNot() || in.isGlobal() || !(in.getLeftExpression() instanceof Column)
-                || !(in.getRightExpression() instanceof ParenthesedSelect sub) || sub.getWithItemsList()!=null
-                || !(sub.getSelect() instanceof PlainSelect query))
+        Expression inner=in.getRightExpression();
+        while (inner instanceof ParenthesedSelect sub && sub.getWithItemsList()==null
+                && sub.getOrderByElements()==null && sub.getLimit()==null && sub.getOffset()==null && sub.getFetch()==null) {
+            allowed.add(sub);
+            inner=sub.getSelect();
+        }
+        if (in.isNot() || in.isGlobal() || !(unwrap(in.getLeftExpression()) instanceof Column)
+                || !(inner instanceof PlainSelect query))
             throw invalid("仅支持 EXISTS / NOT EXISTS 的 WHERE 中使用单列分组 IN 子查询");
         var projection=filter.getSelectItems().get(0);
         if (!simple(filter) || filter.getGroupBy()!=null || filter.getHaving()!=null
@@ -128,16 +159,16 @@ final class GroupedIn extends TablesNamesFinder {
         checkGrouping(query);
         filters.add(filter);
         allowed.add(in);
-        allowed.add(sub);
     }
 
     private void checkGrouping(PlainSelect query) {
         var group=query.getGroupBy();
         if (!simple(query) || query.getSelectItems().size()!=1
-                || !(query.getSelectItem(0).getExpression() instanceof Column selected)
+                || !(unwrap(query.getSelectItem(0).getExpression()) instanceof Column selected)
                 || group==null || group.isMysqlWithRollup() || group.getGroupingSets()!=null && !group.getGroupingSets().isEmpty()
                 || group.getGroupByExpressionList()==null || group.getGroupByExpressionList().size()!=1
-                || !(group.getGroupByExpressionList().get(0) instanceof Column grouped)
+                || !(group.getGroupByExpressionList().get(0) instanceof Expression key)
+                || !(unwrap(key) instanceof Column grouped)
                 || !sameColumn(query,selected,grouped))
             throw invalid("IN 子查询须从基础表选一列，并按该列 GROUP BY");
         var having=unwrap(query.getHaving());

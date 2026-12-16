@@ -61,6 +61,7 @@ class GroupedInTest {
         "select id from txn", "select id from txn group by id", "select b.id,b.kind from txn b group by b.id,b.kind having count(1)=1",
         "select b.id from txn b group by b.kind having count(1)=1","select b.id from txn b group by b.id,b.kind having count(1)=1",
         "select c.id from txn b group by c.id having count(1)=1","select b.id from txn b,txn e group by e.id having count(1)=1",
+        "select b.id from txn b(id,val) group by b.id having count(1)=1",
         "select b.id from other.txn b group by b.id having count(1)=1",
         "select b.id from txn b group by b.id having count(b.id)=1", "select id from txn group by id having count(distinct 1)=1",
         "select id from txn group by id having sum(1)=1", "select id from txn group by id having count(1)=1.5",
@@ -83,6 +84,19 @@ class GroupedInTest {
             .isInstanceOf(ApiException.class).hasMessageContaining("目标 SQL");
     }
 
+    @Test void allowsRedundantParenthesesWithoutAuthorizingAnotherSelect() {
+        String sql=EXISTS+"c.id in ((select (b.id) from txn b group by (b.id) having count(*)=1))"
+            +" and c.dt=(select biz - interval '90 days' from cal where id=c.id))";
+        assertThat(ConfigurationQuery.parse(sql,true).stored()).contains(sql);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings={"1","x+1","wrong.id"})
+    void scalarSiblingsStillNeedALocalDateColumn(String value) {
+        String sql=EXISTS+IN+" and c.dt=(select "+value+" from cal))";
+        assertThatThrownBy(() -> ConfigurationQuery.parse(sql,true)).isInstanceOf(ApiException.class);
+    }
+
     @Test void onlyGrantsTheInnerWherePredicateAndKeepsConstantLists() {
         for (String sql : List.of(EXISTS+"c.id not in ("+INNER+"))",
                 "select c.id from detail c where "+IN,
@@ -91,6 +105,7 @@ class GroupedInTest {
                 EXISTS+"exists (select 1 from txn d where "+IN+"))",
                 EXISTS+IN+" and exists (select 1 from extra))",EXISTS+IN+" and count(1)=1)",
                 EXISTS+IN+" and c.id=coalesce((select id from extra),1))",
+                EXISTS+IN+") and a.v=(select id from x)",EXISTS+"c.id in (1,(select id from x)))",
                 EXISTS+IN+") and a.id in ("+INNER+")",EXISTS+IN+"); select * from txn")) {
             assertThatThrownBy(() -> ConfigurationQuery.parse(sql,true)).as(sql).isInstanceOf(ApiException.class);
         }

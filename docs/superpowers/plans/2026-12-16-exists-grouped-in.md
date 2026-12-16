@@ -39,9 +39,9 @@
 
 **Interfaces** 同一 SQL 经 parseSql(String) 和 prepare 校验。保留所有辅助基础表可见性检查，新增内层表不作为登记表或键。
 
-- [ ] 增加并列筛选、错误计数、查询位置、不可见表、脚本和回补测试，先确认原分析器拒绝有效语句。
-- [ ] 按节点授权单列分组 IN 和 HAVING 中的唯一计数，保留其他聚合和嵌套限制。
-- [ ] 在后端执行 `mvn -o -B -ntp -Dtest=ReplayDatabaseComparisonCustomSqlAnalyzerTest,ReplayDatabaseComparisonConfigScriptGeneratorTest,ReplayDatabaseComparisonServiceTest,BdTssBackfillScriptTest test`，全部通过，提交后端改动。
+- [x] 增加并列筛选、错误计数、查询位置、不可见表、脚本和回补测试，先确认原分析器拒绝有效语句。
+- [x] 按节点授权单列分组 IN 和 HAVING 中的唯一计数，保留其他聚合和嵌套限制。
+- [x] 在后端执行 `mvn -o -B -ntp -Dtest=ReplayDatabaseComparisonCustomSqlAnalyzerTest,ReplayDatabaseComparisonConfigScriptGeneratorTest,ReplayDatabaseComparisonServiceTest,BdTssBackfillScriptTest test`，全部通过，提交后端改动。
 
 ### Task 3: 登记帮助及演示
 
