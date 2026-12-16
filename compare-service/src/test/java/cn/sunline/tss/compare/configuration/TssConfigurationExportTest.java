@@ -390,6 +390,10 @@ class TssConfigurationExportTest {
         assertThat(issue.path("bcompIndex").asLong()).isEqualTo(376);
         assertThat(issue.path("message").asText()).contains("目标 SQL","COUNT").doesNotContain("SELECT","bill_2");
         jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set DEST_SQL=? where BCOMP_INDEX=376",targetSql);
+        String hidden=sql.replace("b.id=d.id", "b.id=d.id and (select id from acct) is not null");
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set ORIG_SQL=? where BCOMP_INDEX=376",hidden);
+        assertThat(failed(1,"INVALID_CONFIGURATION_SQL").at("/issues/0/message").asText()).contains("源 SQL");
+        jdbc.update("update TSS_BCOMP_TABLE_SQL_NEW set ORIG_SQL=? where BCOMP_INDEX=376",sql);
         target.execute("drop table bill_2");
         assertThat(failed(1,"SQL_EXPLAIN_FAILED").at("/issues/0/message").asText()).contains("目标 SQL EXPLAIN");
     }

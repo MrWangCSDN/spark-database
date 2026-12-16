@@ -32,33 +32,38 @@ public final class ReadOnlySql {
     private ReadOnlySql() {}
 
     public static PlainSelect parse(String sql) {
-        return parse(sql, false);
+        return parse(sql, false).select();
     }
 
-    public static PlainSelect parseConfiguration(String sql) {
+    public record ParsedSelect(PlainSelect select, int selectCount, boolean inSubquery) {}
+    private record Tokens(boolean complex, int selectCount, boolean inSubquery) {}
+
+    public static ParsedSelect parseConfiguration(String sql) {
         return parse(sql, true);
     }
 
-    private static PlainSelect parse(String sql, boolean configuration) {
+    private static ParsedSelect parse(String sql, boolean configuration) {
         try {
             // JSQLParser 4.9 needs its bounded fallback for COUNT(*) in nested SELECTs.
             // ConfigurationQuery checks the actual membership predicate after parsing.
-            boolean groupedCount = verifyTokens(sql, configuration);
+            var tokens = verifyTokens(sql, configuration);
             var statement = CCJSqlParserUtil.parse(sql, parser -> parser.withTimeOut(2_000)
-                .withAllowComplexParsing(groupedCount));
+                .withAllowComplexParsing(tokens.complex()));
             if (!(statement instanceof PlainSelect select) || select.getFromItem() == null) throw unsafe();
             new ReadOnlySelect().getTables(statement);
-            return select;
+            return new ParsedSelect(select,tokens.selectCount(),tokens.inSubquery());
         } catch (JSQLParserException | IllegalArgumentException error) {
             throw unsafe();
         }
     }
 
-    private static boolean verifyTokens(String sql, boolean configuration) {
+    private static Tokens verifyTokens(String sql, boolean configuration) {
         boolean joinedQuery = false;
         boolean countStar = false;
         boolean exists = false;
-        boolean membership = false;
+        int selectCount = 0;
+        int inDepth = -1;
+        boolean inSubquery = false;
         if (sql.length() > 65_536) throw unsafe();
         int parentheses = 0;
         for (int i=0;i<sql.length();) {
@@ -74,19 +79,26 @@ public final class ReadOnlySql {
             if ((c=='-' && at(sql,i+1,'-')) || (c=='/' && at(sql,i+1,'*'))
                 || (c==':' && at(sql,i+1,'='))) throw unsafe();
             if (c=='(' && ++parentheses>48) throw unsafe();
-            if (c==')' && --parentheses<0) throw unsafe();
+            if (c==')') {
+                if (parentheses==inDepth) inDepth=-1;
+                if (--parentheses<0) throw unsafe();
+            }
             if (Character.isLetter(c) || c=='_') {
                 int end = i+1;
                 while (end<sql.length() && (Character.isLetterOrDigit(sql.charAt(end)) || sql.charAt(end)=='_' || sql.charAt(end)=='$'))
                     end++;
                 String token = sql.substring(i,end).toUpperCase(Locale.ROOT);
                 if (FORBIDDEN.contains(token)) throw unsafe();
+                if ("SELECT".equals(token)) {
+                    selectCount++;
+                    if (inDepth>=0) inSubquery=true;
+                }
                 int next = skipSpace(sql,end);
                 if (at(sql,next,'(')) {
                     if (!SAFE_BEFORE_PARENTHESIS.contains(token) || followsDot(sql,i)) throw unsafe();
                     if ("JOIN".equals(token)) joinedQuery = true;
                     if ("EXISTS".equals(token)) exists = true;
-                    if ("IN".equals(token)) membership = true;
+                    if ("IN".equals(token) && inDepth<0) inDepth=parentheses+1;
                     if ("COUNT".equals(token) && at(sql,skipSpace(sql,next+1),'*')) countStar = true;
                 }
                 i=end;
@@ -95,7 +107,7 @@ public final class ReadOnlySql {
             }
         }
         if (parentheses!=0) throw unsafe();
-        return countStar && (joinedQuery || configuration && exists && membership);
+        return new Tokens(countStar && (joinedQuery || configuration && exists && inSubquery),selectCount,inSubquery);
     }
 
     private static int quotedEnd(String sql, int start, char quote) {

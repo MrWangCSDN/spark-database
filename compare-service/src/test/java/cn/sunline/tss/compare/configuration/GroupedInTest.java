@@ -58,6 +58,15 @@ class GroupedInTest {
 
     @ParameterizedTest
     @ValueSource(strings={
+        "select b.id from txn b where (select id from extra) is not null group by b.id having count(*)=1",
+        "select b.id from txn b where (b.id in (select id from extra)) is true group by b.id having count(*)=1",
+        "select b.id from txn b where b.dt=current_date group by b.id having count(*)=1",
+        "select b.id from txn b where b.dt=current_timestamp group by b.id having count(*)=1",
+        "select b.id from txn b where b.id=:id group by b.id having count(*)=1",
+        "select b.id from txn b where greatest(b.id,1)>0 group by b.id having count(*)=1",
+        "select b.id from txn b where b.dt=to_timestamp('20260101','YYYYMMDD') group by b.id having count(*)=1",
+        "select b.id from txn b where b.id=cast(1 as custom_type) group by b.id having count(*)=1",
+        "select b.id from \"Txn\" b group by b.id having count(1)=1",
         "select id from txn", "select id from txn group by id", "select b.id,b.kind from txn b group by b.id,b.kind having count(1)=1",
         "select b.id from txn b group by b.kind having count(1)=1","select b.id from txn b group by b.id,b.kind having count(1)=1",
         "select c.id from txn b group by c.id having count(1)=1","select b.id from txn b,txn e group by e.id having count(1)=1",
@@ -84,6 +93,14 @@ class GroupedInTest {
             .isInstanceOf(ApiException.class).hasMessageContaining("目标 SQL");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings={"count((1))","COUNT(01)","count(*)"})
+    void groupedFilterAllowsBracketsOnPhysicalJoinsAndLiteralOne(String count) {
+        String sql=EXISTS+"c.id in (select b.id from txn b left join (cal d join stats e on e.name=d.name) "
+            +"on b.id=d.id where b.note is not null and d.flag is true and b.s='select' group by b.id having "+count+"=1))";
+        assertThat(ConfigurationQuery.parse(sql,true).stored()).contains(sql);
+    }
+
     @Test void allowsRedundantParenthesesWithoutAuthorizingAnotherSelect() {
         String sql=EXISTS+"c.id in ((select (b.id) from txn b group by (b.id) having count(*)=1))"
             +" and c.dt=(select biz - interval '90 days' from cal where id=c.id))";
@@ -97,12 +114,28 @@ class GroupedInTest {
         assertThatThrownBy(() -> ConfigurationQuery.parse(sql,true)).isInstanceOf(ApiException.class);
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {
+        "exists (select 1 from dates d where d.dt=to_timestamp('20261217','YYYYMMDD'))",
+        "exists (select 1 from dates d(id,dt) where d.id=a.id)",
+        "exists (select 1 from dates d where d.id = current_user)",
+        "exists (select 1 from dates d where d.id = session_user)",
+        "exists (select 1 from dates d where d.id = current_schema)"
+    })
+    void siblingFiltersFollowTheSameRulesAsTheGroupedFilter(String sibling) {
+        String sql=EXISTS+IN+") and "+sibling;
+        assertThatThrownBy(() -> ConfigurationQuery.parse(sql,true)).isInstanceOf(ApiException.class);
+    }
+
     @Test void onlyGrantsTheInnerWherePredicateAndKeepsConstantLists() {
         for (String sql : List.of(EXISTS+"c.id not in ("+INNER+"))",
                 "select c.id from detail c where "+IN,
                 EXISTS+"case when "+IN+" then true else false end)",
                 "select a.id from acct a where exists (select 1 from detail c join other x on "+IN+")",
                 EXISTS+"exists (select 1 from txn d where "+IN+"))",
+                EXISTS+IN+") and exists (select count(1) from extra)",
+                EXISTS+IN+") and exists (select 1 from extra group by id having count(1)=1)",
+                EXISTS+"not ("+IN+"))",EXISTS+"not "+IN+")",
                 EXISTS+IN+" and exists (select 1 from extra))",EXISTS+IN+" and count(1)=1)",
                 EXISTS+IN+" and c.id=coalesce((select id from extra),1))",
                 EXISTS+IN+") and a.v=(select id from x)",EXISTS+"c.id in (1,(select id from x)))",

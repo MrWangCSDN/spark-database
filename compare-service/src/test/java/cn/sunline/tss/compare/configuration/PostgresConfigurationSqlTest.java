@@ -258,6 +258,22 @@ class PostgresConfigurationSqlTest {
                 var checked=analyzer.inspect(new ConfigurationCommand(null,new TableSqlConfiguration(1,1,query,target),List.of()));
                 assertThat(checked.analysis().fields()).extracting(FieldRule::name).containsExactly("id","status");
                 assertThat(checked.analysis().keyOptions().get(0).columns()).containsExactly("id");
+                String unqualified=query.replace("select b.id from","select id from").replace("group by b.id","group by id");
+                var unqualifiedSql=new TableSqlConfiguration(1,1,unqualified,unqualified);
+                assertThat(analyzer.inspect(new ConfigurationCommand(null,unqualifiedSql,List.of())).analysis().fields())
+                    .extracting(FieldRule::name).containsExactly("id","status");
+                // With no id on the calendar PostgreSQL silently counts the outer id once per calendar row.
+                String borrowed="select a.id,a.status from "+loans+" a where exists (select 1 from "+loans
+                    +" c where c.id=a.id and c.id in (select id from "+cal+" group by id having count(*)=1))";
+                try (var rows=stmt.executeQuery("select count(*) from ("+borrowed+") q")) {
+                    assertThat(rows.next()).isTrue();
+                    assertThat(rows.getInt(1)).isEqualTo(4);
+                }
+                for (boolean source : List.of(true,false)) {
+                    var mismatch=new TableSqlConfiguration(1,1,source ? borrowed : query,source ? query : borrowed);
+                    assertThatThrownBy(() -> analyzer.inspect(new ConfigurationCommand(null,mismatch,List.of())))
+                        .isInstanceOf(ApiException.class).hasMessageContaining(source ? "源 SQL" : "目标 SQL","IN 子查询","id");
+                }
                 for (String side : List.of(checked.sql().origSql(),checked.sql().destSql())) {
                     try (var rows=stmt.executeQuery("select id from "+side+" order by id")) {
                         var ids=new java.util.ArrayList<Integer>();

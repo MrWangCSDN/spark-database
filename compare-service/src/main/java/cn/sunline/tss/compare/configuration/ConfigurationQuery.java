@@ -29,7 +29,8 @@ import java.util.regex.Pattern;
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
 
 /** Parse Spark's dbtable form, retaining the user's SQL (including the date placeholder) for export. */
-record ConfigurationQuery(String side, String stored, String statement, PlainSelect select, Table table) {
+record ConfigurationQuery(String side, String stored, String statement, PlainSelect select, Table table,
+                          List<GroupedIn.LocalColumn> localColumns) {
     private static final Pattern SELECT = Pattern.compile("(?is)^select\\b.*");
     private static final String IDENTIFIER = "(?:[\\p{L}_][\\p{L}\\p{N}_$]*|\"[^\"]+\"|`[^`]+`)";
     private static final Pattern TABLE = Pattern.compile(IDENTIFIER + "(?:\\." + IDENTIFIER + ")?");
@@ -46,7 +47,8 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
 
         String statement = "SELECT * FROM " + input.replace("${HDRQ}", LocalDate.now().format(DateTimeFormatter.BASIC_ISO_DATE));
         try {
-            var root = ReadOnlySql.parseConfiguration(statement);
+            var parsed = ReadOnlySql.parseConfiguration(statement);
+            var root = parsed.select();
             // The stored value must be one FROM item. In particular a trailing WHERE breaks Spark predicates.
             if (root.getJoins()!=null || root.getWhere()!=null || root.getOrderByElements()!=null
                     || root.getLimit()!=null || root.getOffset()!=null || root.getFetch()!=null
@@ -60,8 +62,8 @@ record ConfigurationQuery(String side, String stored, String statement, PlainSel
             }
             if (!(current.getFromItem() instanceof Table table) || table.getNameParts().size()>2
                     || table.getAlias()!=null && table.getAlias().getAliasColumns()!=null) throw invalid(side);
-            GroupedIn.validate(root,current,side);
-            return new ConfigurationQuery(side, input, statement, root, table);
+            var locals = GroupedIn.validate(parsed,current,side);
+            return new ConfigurationQuery(side, input, statement, root, table, locals);
         } catch (IllegalArgumentException | UnsupportedOperationException e) {
             throw invalid(side);
         }

@@ -15,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
 import static cn.sunline.tss.compare.configuration.ConfigurationSqlAnalysis.canonical;
@@ -69,6 +70,7 @@ final class ConfigurationSqlInspector implements AutoCloseable {
                 explain(connection, query, oracle);
                 var main = columns(connection, "SELECT * FROM "+query.table().getFullyQualifiedName(), query);
                 var identifier = ConfigurationQuery.identifiers(metadata);
+                checkLocalColumns(connection, query, identifier, mysql, main);
                 var projections = query.projections(main.values().stream().map(Column::label).toList(),identifier);
                 var output = columns(connection,query.statement(),query);
                 if (!projections.equals(output.keySet())) {
@@ -88,6 +90,30 @@ final class ConfigurationSqlInspector implements AutoCloseable {
         } catch (Exception | LinkageError failure) {
             release(database);
             throw unavailable(query);
+        }
+    }
+
+    // EXPLAIN may bind a missing unqualified field to an outer row. Only probe unresolved filter
+    // columns, using the already validated physical table names and the same connection/schema.
+    private static void checkLocalColumns(Connection connection, ConfigurationQuery query,
+                                          UnaryOperator<String> identifier, boolean mysql, Map<String,Column> main)
+            throws SQLException {
+        if (query.localColumns().isEmpty()) return;
+        var cache = new LinkedHashMap<String,Map<String,Column>>();
+        cache.put(query.table().getFullyQualifiedName(),main);
+        for (var local : query.localColumns()) {
+            String name=identifier.apply(local.column());
+            boolean found=false;
+            for (String table : local.tables()) {
+                if (!cache.containsKey(table)) cache.put(table,columns(connection,"SELECT * FROM "+table,query));
+                var column=cache.get(table).get(canonical(name));
+                if (column!=null && (mysql || column.label().equals(name))) {
+                    found=true;
+                    break;
+                }
+            }
+            if (!found) throw ApiException.badRequest("SQL_FIELD_NOT_FOUND",query.side()+" SQL "+local.description()
+                +"的内层表中不存在字段 "+name+"，请核对字段或用表别名限定");
         }
     }
 
