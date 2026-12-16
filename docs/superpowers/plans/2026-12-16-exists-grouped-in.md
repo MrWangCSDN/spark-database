@@ -49,8 +49,8 @@
 
 **Interfaces** 与任务 1、2 同一范围，提交的 SQL 原文不变，不增加开关。
 
-- [ ] 测试帮助、示例和提交内容，确认原界面仍然写着不支持 IN。
-- [ ] 更新提示和演示，说明仅命中一笔的含义。执行 `npm test -- ReplayDatabaseComparisonCustomSqlEditor DatabaseComparisonDemoPage`，全部通过，提交前端改动。
+- [x] 测试帮助、示例和提交内容，确认原界面仍然写着不支持 IN。
+- [x] 更新提示和演示，说明仅命中一笔的含义。执行 `npm test -- ReplayDatabaseComparisonCustomSqlEditor DatabaseComparisonDemoPage`，全部通过，提交前端改动。
 
 ## 最终验收
 
