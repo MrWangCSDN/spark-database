@@ -16,6 +16,11 @@ import java.util.function.UnaryOperator;
 
 /** Compiles the supported condition language to typed, side-effect-free operations on one archived row. */
 final class FilterExpression {
+    // String.length() matches the editor's JavaScript length, including supplementary characters.
+    private static final int MAX_CONDITION_LENGTH = 65_536;
+    private static final int MAX_NODES = 1_024;
+    private static final int MAX_DEPTH = 64;
+
     record Field(String name, String comparisonType) {}
     record Row(List<String> origin, List<String> destination, int differenceType) {
         Row {
@@ -41,7 +46,9 @@ final class FilterExpression {
     }
 
     static FilterExpression compile(String sql, List<Field> fields) {
-        require(sql != null && !sql.isBlank() && sql.length() <= 8192);
+        if (sql != null && sql.length() > MAX_CONDITION_LENGTH)
+            throw invalid("SQL 条件最多 " + MAX_CONDITION_LENGTH + " 个字符，当前为 " + sql.length() + " 个字符");
+        require(sql != null && !sql.isBlank());
         try {
             // Reject excessive lexical nesting before invoking the recursive parser.
             int depth = 0;
@@ -54,7 +61,7 @@ final class FilterExpression {
                         else quote = 0;
                     }
                 } else if (c == '\'' || c == '"') quote = c;
-                else if (c == '(') require(++depth <= 64);
+                else if (c == '(') checkDepth(++depth);
                 else if (c == ')') require(--depth >= 0);
             }
             require(depth == 0 && quote == 0);
@@ -84,7 +91,15 @@ final class FilterExpression {
     }
 
     private static ApiException invalid() {
-        return ApiException.unprocessable("FILTER_EXPRESSION_INVALID", "条件包含不支持的语法、字段、类型或超出限制", null);
+        return invalid("条件包含不支持的语法、字段、类型或超出限制");
+    }
+
+    private static ApiException invalid(String message) {
+        return ApiException.unprocessable("FILTER_EXPRESSION_INVALID", message, null);
+    }
+
+    private static void checkDepth(int depth) {
+        if (depth > MAX_DEPTH) throw invalid("SQL 条件嵌套超过 " + MAX_DEPTH + " 层，请简化表达式");
     }
 
     private static void require(boolean condition) { if (!condition) throw invalid(); }
@@ -156,8 +171,14 @@ final class FilterExpression {
             return first == Type.NULL ? second : first;
         }
 
+        private void countNode() {
+            if (++nodes > MAX_NODES) throw invalid("SQL 条件超过 " + MAX_NODES + " 个表达式节点，请减少运算或列表项");
+        }
+
         Term term(Expression expr, int depth) {
-            require(expr != null && ++nodes <= 1024 && depth <= 64);
+            require(expr != null);
+            countNode();
+            checkDepth(depth);
             int next = depth + 1;
             if (expr instanceof SupportsOldOracleJoinSyntax join)
                 require(join.getOldOracleJoinSyntax() == 0 && join.getOraclePriorPosition() == 0);
@@ -283,7 +304,8 @@ final class FilterExpression {
             require(!in.isGlobal() && in.getRightExpression() instanceof ParenthesedExpressionList<?>);
             Term value = term(in.getLeftExpression(), next);
             var list = (ParenthesedExpressionList<?>)in.getRightExpression();
-            require(!list.isEmpty() && ++nodes <= 1024);
+            require(!list.isEmpty());
+            countNode();
             var items = list.stream().map(e -> term(e, next+1)).toList();
             Type type = value.type;
             for (Term item : items) type = compatible(type, item.type);
@@ -304,7 +326,7 @@ final class FilterExpression {
             Type type = fallback.type;
             List<Term> tests = new ArrayList<>(), results = new ArrayList<>();
             for (WhenClause when : expr.getWhenClauses()) {
-                require(++nodes <= 1024);
+                countNode();
                 Term test = term(when.getWhenExpression(), next+1);
                 compatible(base == null ? Type.BOOLEAN : base.type, test.type);
                 Term result = term(when.getThenExpression(), next+1);

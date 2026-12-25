@@ -296,6 +296,51 @@ class RuleApiTest {
         assertThat(count("HIT")).isZero();
     }
 
+    @ParameterizedTest @EnumSource(MetadataDbType.class)
+    void longConditionsCoexistWithExistingBindingsAndFrozenVersions(MetadataDbType dialect) throws Exception {
+        setup(dialect);
+        var oldDraft=draft("原规则","difference_type=3","ROW",List.of(),List.of(1,2));
+        String oldId=postJson(RULES,oldDraft,201).required("ruleId").asText();
+        var oldRule=getJson(RULES+"/"+oldId);
+        var original=apply(id(),List.of(oldId),201);
+        assertThat(original.required("excludedRowCount").asLong()).isOne();
+
+        String suffix="' OR difference_type=2";
+        String sql="a.memo='"+"账".repeat(65536-"a.memo='".length()-suffix.length())+suffix;
+        var longDraft=draft("长条件",sql,"ROW",List.of(),List.of(1));
+        assertThat(postJson(RULES+"/validate",longDraft,200).required("valid").asBoolean()).isTrue();
+        String newId=postJson(RULES,longDraft,201).required("ruleId").asText();
+        assertThat(getJson(RULES+"/"+newId).required("conditionSql").asText()).isEqualTo(sql);
+        var combined=apply(id(),List.of(oldId,newId),201);
+        assertThat(combined.required("excludedRowCount").asLong()).isEqualTo(2);
+        assertThat(combined.required("rules")).extracting(rule->rule.get("conditionSql").asText())
+            .containsExactlyInAnyOrder("difference_type=3",sql);
+        assertThat(getJson(RULES+"/"+oldId)).isEqualTo(oldRule);
+
+        var oversized=new java.util.HashMap<>(draft("超长",sql+"1","ROW",List.of(),List.of(1)));
+        for (String endpoint : List.of(RULES+"/validate",RULES)) {
+            var error=postJson(endpoint,oversized,422);
+            assertThat(error.path("code").asText()).isEqualTo("FILTER_EXPRESSION_INVALID");
+            assertThat(error.path("message").asText()).contains("65536").doesNotContain("账");
+        }
+        oversized.put("version",1);
+        mvc.perform(put(RULES+"/"+oldId).contentType("application/json").content(json.writeValueAsBytes(oversized)))
+            .andExpect(status().isUnprocessableEntity());
+        assertThat(getJson(RULES+"/"+oldId)).isEqualTo(oldRule);
+        assertThat(count("RULE")).isEqualTo(2);
+
+        var edit=new java.util.HashMap<>(oldDraft);
+        edit.put("version",1);
+        edit.put("conditionSql",sql);
+        mvc.perform(put(RULES+"/"+oldId).contentType("application/json").content(json.writeValueAsBytes(edit)))
+            .andExpect(status().isOk()).andExpect(jsonPath("$.version").value(2));
+        var edited=getJson(RULES+"/"+oldId);
+        assertThat(edited.required("configurationIds")).isEqualTo(oldRule.required("configurationIds"));
+        assertThat(edited.required("conditionSql").asText()).isEqualTo(sql);
+        assertThat(getJson(RUNS+"/"+original.required("filterId").asText())).isEqualTo(original);
+        assertThat(getJson(RUNS+"/"+combined.required("filterId").asText())).isEqualTo(combined);
+    }
+
     @Test void substringRuleFiltersExistingUncroppedArchive() throws Exception {
         setup(MetadataDbType.GAUSSDB);
         var rule = draft("match suffix", "SUBSTRING(a.memo,2001,1)='!'", "ROW", List.of(), List.of(1));

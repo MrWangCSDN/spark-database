@@ -329,6 +329,8 @@ html:has(.record-query-dialog[open]) { overflow: hidden; }
 .rule-bindings-table th:first-child { width: 46px; }
 .rule-bindings-table td, .rule-bindings-table th { padding: 7px 12px; }
 .rule-sql-help p { margin: 0 0 5px; font-size: 12px; }
+.rule-editor textarea[aria-invalid='true'] { border-color: var(--danger); }
+#rule-sql-count { text-align: right; font-size: 12px; font-variant-numeric: tabular-nums; }
 .rule-field-options { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .rule-validation { margin-top: 16px; font-size: 13px; }
 .rule-validation > [role='status'] { color: var(--success); }

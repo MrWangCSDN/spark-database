@@ -94,9 +94,30 @@ class FilterExpressionTest {
         assertThat(expression.matches(new FilterExpression.Row(List.of("1",""),List.of("0","ok"),4))).isTrue();
     }
 
-    @Test void boundsLengthDepthAndNodeCount(){
-        for(String sql: List.of(" ".repeat(8192)+"1=1","(".repeat(70)+"1=1"+")".repeat(70),"1 IN ("+"1,".repeat(1024)+"1)")){
-            assertThatThrownBy(()->FilterExpression.compile(sql,fields)).isInstanceOf(ApiException.class);
-        }
+    @ParameterizedTest @ValueSource(ints={8192,8193,65536})
+    void acceptsLongConditionsWithoutTruncatingTheirTail(int length) {
+        String sql="a.memo='😀" + "中".repeat(length-"a.memo='😀' OR difference_type=4".length()) + "' OR difference_type=4";
+        assertThat(sql).hasSize(length);
+        assertThat(FilterExpression.compile(sql,fields).matches(row)).isTrue();
+        assertThatThrownBy(()->FilterExpression.compile(sql+"; SELECT 1",fields)).isInstanceOf(ApiException.class);
+    }
+
+    @Test void longInListMatchesTheLastLoanCodeOnlyWhenPresent() {
+        var names=List.of(new FilterExpression.Field("loan_duebill_cd","1"));
+        var codes=new java.util.StringJoiner(",","a.loan_duebill_cd IN (",")");
+        for (int i=0;i<900;i++) codes.add("'LOAN-20261225-"+i+"'");
+        assertThat(codes.length()).isGreaterThan(8192);
+        var condition=FilterExpression.compile(codes.toString(),names);
+        assertThat(condition.matches(new FilterExpression.Row(List.of("LOAN-20261225-899"),null,3))).isTrue();
+        assertThat(condition.matches(new FilterExpression.Row(List.of("LOAN-20261225-900"),null,3))).isFalse();
+    }
+
+    @Test void distinguishesLengthDepthAndNodeLimits(){
+        assertThatThrownBy(()->FilterExpression.compile(" ".repeat(65534)+"1=1",fields))
+            .isInstanceOf(ApiException.class).hasMessageContaining("65536");
+        assertThatThrownBy(()->FilterExpression.compile("(".repeat(70)+"1=1"+")".repeat(70),fields))
+            .isInstanceOf(ApiException.class).hasMessageContaining("64");
+        assertThatThrownBy(()->FilterExpression.compile("1 IN ("+"1,".repeat(1024)+"1)",fields))
+            .isInstanceOf(ApiException.class).hasMessageContaining("1024");
     }
 }

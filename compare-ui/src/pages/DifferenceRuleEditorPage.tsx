@@ -9,6 +9,8 @@ import { refreshCurrentDifferences } from './currentDifferences'
 
 const blank: DifferenceRuleCommand = { name: '', conditionSql: '', action: 'FIELD', fields: [], enabled: true, configurationIds: [] }
 const pageSize = 20
+const conditionLimit = 65_536
+const formatCount = new Intl.NumberFormat('zh-CN')
 
 function isPositiveSafeInteger(id: number) {
   return Number.isSafeInteger(id) && id > 0
@@ -72,6 +74,8 @@ function RuleEditor({ loaded, reload, reloading }: { loaded?: DifferenceRule; re
     mutationFn: (version: number) => api<void>(query(base, { version }), { method: 'DELETE' }), onSuccess: finish
   })
   const busy = save.isPending || validate.isPending || remove.isPending || reloading
+  const conditionSql = model.conditionSql.trim()
+  const tooLong = conditionSql.length > conditionLimit
   const patch = (value: Partial<DifferenceRuleCommand>) => {
     setModel(previous => ({ ...previous, ...value }))
     setLocalError('')
@@ -80,11 +84,11 @@ function RuleEditor({ loaded, reload, reloading }: { loaded?: DifferenceRule; re
   }
   const requestBody = () => {
     const name = model.name.trim()
-    const conditionSql = model.conditionSql.trim()
     const configurationIds = [...model.configurationIds].sort((a, b) => a - b)
     const fields = model.action === 'FIELD' ? [...model.fields].sort() : []
     const error = !name ? '请输入规则名称'
       : !conditionSql ? '请输入 SQL 布尔条件'
+      : tooLong ? `SQL 条件最多 ${formatCount.format(conditionLimit)} 个字符`
       : !configurationIds.length ? '至少绑定一个核对配置'
       : configurationIds.some(id => !isPositiveSafeInteger(id)) ? '存在无效或超出浏览器安全整数范围的配置编号，请移除该绑定'
       : model.action === 'FIELD' && !fields.length ? '至少选择一个豁免字段'
@@ -110,7 +114,7 @@ function RuleEditor({ loaded, reload, reloading }: { loaded?: DifferenceRule; re
       <div><h1>{initial ? '编辑差异规则' : '新建差异规则'}</h1>{initial && <p>当前规则版本 {initial.version}</p>}</div>
       <div className="archive-actions">
         {initial && <button type="button" className="button ghost" onClick={() => setConfirmDelete(true)} disabled={busy}>删除规则</button>}
-        <button type="submit" className="button primary" disabled={busy || confirmDelete}>{save.isPending ? '保存中…' : '保存规则'}</button>
+        <button type="submit" className="button primary" disabled={busy || confirmDelete || tooLong}>{save.isPending ? '保存中…' : '保存规则'}</button>
       </div>
     </div>
     {confirmDelete && initial && <div className="notice warning" role="group" aria-label="确认删除规则">
@@ -137,8 +141,15 @@ function RuleEditor({ loaded, reload, reloading }: { loaded?: DifferenceRule; re
             onChange={event => patch({ enabled: event.target.checked })} />启用规则</label>
           <div className="rule-action-hint">{model.action === 'FIELD' ? '仅豁免命中的指定字段，同一行的其他差异继续保留。'
             : '命中时排除整个差异行，适用于两类单边差异和字段差异。'}</div>
-          <label className="span-2">SQL 条件<textarea rows={6} spellCheck={false} maxLength={8192} value={model.conditionSql}
-            aria-describedby="rule-sql-help" placeholder="ABS(a.amount - b.amount) <= 0.1" onChange={event => patch({ conditionSql: event.target.value })} /></label>
+          <div className="span-2">
+            <label>SQL 条件<textarea rows={6} spellCheck={false} value={model.conditionSql} aria-invalid={tooLong}
+              aria-describedby="rule-sql-count rule-sql-help" placeholder="ABS(a.amount - b.amount) <= 0.1"
+              onChange={event => patch({ conditionSql: event.target.value })} /></label>
+            <small id="rule-sql-count" className={tooLong ? 'field-error' : undefined}>
+              {tooLong && `超出 ${formatCount.format(conditionSql.length - conditionLimit)} 个字符，请精简后再提交 · `}
+              {formatCount.format(conditionSql.length)} / {formatCount.format(conditionLimit)}
+            </small>
+          </div>
           <div className="span-2 rule-sql-help" id="rule-sql-help">
             <p>填写返回布尔值的 SQL 表达式。<code>a.字段</code> 指原侧，<code>b.字段</code> 指目标侧。只有 TRUE 命中，NULL 导致的 UNKNOWN 会跳过。</p>
             <p>可用 <code>origin_exists</code>、<code>destination_exists</code>、<code>difference_type</code>。差异类型 2 表示仅目标侧、3 表示仅原侧、4 表示字段差异，5 表示比对键重复。类型 5 的每行只包含当前一侧的值，可用整行规则过滤。</p>
@@ -163,7 +174,7 @@ function RuleEditor({ loaded, reload, reloading }: { loaded?: DifferenceRule; re
         </div>}
       </section>}
       <div className="archive-actions rule-validation">
-        <button type="button" className="button ghost" onClick={() => {
+        <button type="button" className="button ghost" disabled={tooLong} onClick={() => {
           save.reset()
           const body = requestBody()
           if (body) validate.mutate(body)

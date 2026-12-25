@@ -2,6 +2,7 @@ package cn.sunline.tss.compare.result;
 
 import cn.sunline.tss.compare.api.ApiException;
 import com.fasterxml.jackson.databind.JsonNode;
+import org.apache.commons.compress.archivers.zip.ZipArchiveOutputStream;
 import org.apache.poi.ss.SpreadsheetVersion;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.ss.util.CellRangeAddress;
@@ -26,7 +27,15 @@ final class DuplicateKeyWorkbook {
         try {
             path=Files.createTempFile("bd-duplicate-",".xlsx");
             try(var base=new XSSFWorkbook(new ByteArrayInputStream(template));
-                var workbook=new SXSSFWorkbook(base,32,true,false);
+                var workbook=new SXSSFWorkbook(base,32,true,false) {
+                    @Override protected ZipArchiveOutputStream createArchiveOutputStream(OutputStream out) {
+                        // SXSSF repacks the template, including its shared strings.
+                        if (!RuleWorkbookZip.needed(base)) return super.createArchiveOutputStream(out);
+                        var zip=new RuleWorkbookZip(out);
+                        zip.setUseZip64(zip64Mode);
+                        return zip;
+                    }
+                };
                 var out=Files.newOutputStream(path)) {
                 var rows=new DuplicateKeyWorkbook(workbook);
                 writeRows.accept(rows);

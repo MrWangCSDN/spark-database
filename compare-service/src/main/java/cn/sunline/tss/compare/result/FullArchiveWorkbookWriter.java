@@ -1,5 +1,6 @@
 package cn.sunline.tss.compare.result;
 
+import org.apache.poi.ss.SpreadsheetVersion;
 import org.apache.poi.ss.usermodel.*;
 import org.apache.poi.xssf.usermodel.XSSFWorkbook;
 import java.io.*;
@@ -39,17 +40,27 @@ final class FullArchiveWorkbookWriter {
             var rules=book.createSheet("规则命中");row(rules,"规则名称","条件","动作","规则版本","命中记录","执行状态","失效原因");
             var wrapped=book.createCellStyle();
             wrapped.setWrapText(true);
+            var longConditions=new LinkedHashMap<Integer,String>();
             for(var hit:data.hits()) {
                 boolean invalid=hit.invalidReason()!=null;
-                row(rules,hit.name(),hit.conditionSql(),hit.action(),hit.version(),invalid?"—":hit.count(),
+                String sql=hit.conditionSql();
+                boolean split=sql!=null && sql.length()>SpreadsheetVersion.EXCEL2007.getMaxTextLength();
+                row(rules,hit.name(),split?"":sql,hit.action(),hit.version(),invalid?"—":hit.count(),
                     invalid?"规则失效":hit.count()==0?"未命中":"已命中");
+                if (split) longConditions.put(rules.getLastRowNum(),sql);
                 if (invalid) RuleReasonCells.write(rules.getRow(rules.getLastRowNum()),6,hit.invalidReason(),wrapped);
             }
+            // A later rule can add more reason columns. Only then is the first free SQL column known.
+            int continuation=rules.getRow(0).getLastCellNum();
+            longConditions.forEach((index,sql)->RuleReasonCells.write(rules.getRow(index),1,continuation,sql,wrapped));
             for(var sheet:book){sheet.createFreezePane(0,1);for(int i=0;i<sheet.getRow(0).getLastCellNum();i++)sheet.setColumnWidth(i,i==1?14000:6500);}
             int last=rules.getRow(0).getLastCellNum()-1;
             for (int i=6;i<=last;i++)rules.setColumnWidth(i,70*256);
             rules.setAutoFilter(new org.apache.poi.ss.util.CellRangeAddress(0,rules.getLastRowNum(),0,last));
-            book.write(out);return out.toByteArray();
+            if (RuleWorkbookZip.needed(book)) {
+                try (var zip=new RuleWorkbookZip(out)) { book.write(zip); }
+            } else book.write(out);
+            return out.toByteArray();
         }catch(IOException error){throw new IllegalStateException("生成全量差异过滤统计失败",error);}
     }
     private static void row(Sheet sheet,Object... values) {
