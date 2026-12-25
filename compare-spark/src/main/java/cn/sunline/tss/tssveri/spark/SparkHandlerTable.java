@@ -18,6 +18,7 @@ import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.Date;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 import static org.apache.commons.lang3.time.DateUtils.parseDate;
@@ -32,6 +33,7 @@ import static org.apache.commons.lang3.time.DateUtils.parseDate;
  */
 @Slf4j
 public class SparkHandlerTable {
+    private static final Pattern LOG_TASK_PART = Pattern.compile("[A-Za-z0-9._:-]{1,40}");
 
     public static final String Old = "ORA";
     public static final String New = "YJJ";
@@ -100,6 +102,7 @@ public class SparkHandlerTable {
         String applicationId="unavailable";
         String fullRun=null;
         long started=System.nanoTime();
+        var timing=new ComparisonTiming(started,true);
         String phase="INITIALIZE";
         log.info("库表核对阶段 applicationId={}, phase={}",applicationId,phase);
         Throwable handledFailure=null;
@@ -125,10 +128,13 @@ public class SparkHandlerTable {
                 .getOrCreate()) {
             try {
                 applicationId=sc.sparkContext().applicationId();
+                // Spark installs its logging profile during getOrCreate, including on a fresh driver JVM.
+                if (!log.isInfoEnabled() || "false".equalsIgnoreCase(sc.conf().get(ComparisonTiming.ENABLED_KEY,"true"))) timing.disable();
                 OpenGaussJdbcDialect.register();
                 GdbJdbcDialect.register(sc.conf().get("spark.gdb.jdbc-url-prefixes", "jdbc:mysql:,jdbc:gdb:,jdbc:gbase:"));
 
                 phase="READ_METADATA";
+                timing.next("metadata");
                 log.info("库表核对阶段 applicationId={}, phase={}",applicationId,phase);
                 Class.forName(args[tssDataSourceDriver]);
                 long configurationIndex=Long.parseLong(args[bcompIndex]);
@@ -139,6 +145,7 @@ public class SparkHandlerTable {
                 try (Connection connectionOut=DriverManager.getConnection(args[tssDataSourceUrl],args[tssDataSourceUser],args[tssDataSourcePassword])) {
                     maxPartitionNum=readMaxPartitionNum(connectionOut,configurationIndex);
                     limit=readSampleLimit(connectionOut,configurationIndex,sc.conf().get("spark.compare.detailLimit","100"));
+                    timing.value("sampleLimit",limit);
                     if (limit == -1) {
                         fullRun=UUID.randomUUID().toString();
                         log.info("fullSample runId={} phase=READ_METADATA state=START applicationId={} bcompIndex={} taskDate={} batch={} timeNode={} table={}",
@@ -149,9 +156,11 @@ public class SparkHandlerTable {
                 }
                 if (limit == -1) {
                     phase="READ_FULL_SAMPLE_BATCH_SIZE";
+                    timing.next("batchConfig");
                     fullSampleBatchSize = FullDifferenceStage.parseBatchSize(sc.conf().get(
                         FullDifferenceStage.BATCH_SIZE_KEY, Integer.toString(FullDifferenceStage.DEFAULT_BATCH_SIZE)));
                     phase="PREPARE_FULL_STORAGE";
+                    timing.next("prepareStorage");
                     logPhase(applicationId,fullRun,phase);
                     long prepareStarted=System.nanoTime();
                     String storageConnection = "connection=unavailable";
@@ -171,6 +180,7 @@ public class SparkHandlerTable {
                     logPhase(applicationId,fullRun,phase);
                 }
                 //获取tssBcompField字段信息（需在获取数据源配置之前，因为分区列从field表中读取）
+                timing.next("fields");
                 List<Row> tssBcompFieldDataRows = getTssBcompFieldData(sc,args);
 
                 //替换SQL中的${HDRQ}占位符（使用核对日期args[compDateIndex]）
@@ -182,6 +192,7 @@ public class SparkHandlerTable {
                 }
 
                 phase="RESOLVE_FIELDS";
+                timing.next("resolveFields");
                 logPhase(applicationId,fullRun,phase);
                 boolean matchByName=Boolean.parseBoolean(sc.conf().get("spark.compare.fieldMatchByName","true"));
                 var classSource=SparkHandlerTable.class.getProtectionDomain().getCodeSource();
@@ -208,15 +219,19 @@ public class SparkHandlerTable {
                 //实时统计两侧本次 SQL 的行数，自动选择相同的 HASH 分区数。
                 phase="COUNT";
                 logPhase(applicationId,fullRun,phase);
-                ShardConf shardConf = new ShardConf(AutoHashPartitionPlanner.plan(args,maxPartitionNum,fullRun));
+                ShardConf shardConf = new ShardConf(AutoHashPartitionPlanner.plan(args,maxPartitionNum,fullRun,timing));
                 //按所有主键字段构造HASH读取计划；失败直接终止
                 phase="PLAN_READ";
+                timing.next("planRead");
+                timing.value("readPartitions",shardConf.partitionNum);
                 logPhase(applicationId,fullRun,phase);
                 ReadPlan readPlan = resolveReadPlan(args, tssBcompFieldDataRows, shardConf);
                 //回写实际读取策略到TSS_BCOMP_TASK_NEW.BCOMP_READ_MODE，运维可见实际分区数（列不存在时只告警）
                 phase="WRITE_READ_MODE";
+                timing.next("writeReadMode");
                 logPhase(applicationId,fullRun,phase);
                 writeReadMode(readPlan, args);
+                timing.next("buildRdd");
 
                 //枚举/忽略值改为executor分区内自加载：这两张表可能是数据级规模(如按账号/流水号配置忽略值)，
                 //Driver端collect+广播会直接撑爆Driver堆；这里只提取配置中用到的索引(几个整数)传给executor
@@ -240,24 +255,26 @@ public class SparkHandlerTable {
                 JavaSparkContext jsc = new JavaSparkContext(sc.sparkContext());
                 Broadcast<List<Row>> bcField = broadcastFields(jsc,tssBcompFieldDataRows);
 
-                //分别查询新老数据库表信息
-                //只触发一次比对行动；完整统计与有界样本一起归约。
+                // JDBC RDD 在后续 action 才真正取数。只观察已有 Stage，不额外触发物化。
                 JavaRDD<Row> rowJavaRDDOld = readSide(sc, readPlan.oldSide);
                 JavaRDD<Row> rowJavaRDDNew = readSide(sc, readPlan.newSide);
                 //转换为pairRDD
                 JavaPairRDD<String, CountedRow> pairsOra = RddToPair(FIELD_OLD_INDEX,rowJavaRDDOld,bcField);
                 JavaPairRDD<String, CountedRow> pairsYjj = RddToPair(FIELD_NEW_INDEX,rowJavaRDDNew,bcField);
                 var rsCogroup = NullableKeyMatcher.groups(pairsOra,pairsYjj,tssBcompFieldDataRows);
+                timing.observe(sc.sparkContext(),rowJavaRDDOld.id(),rowJavaRDDNew.id(),rsCogroup.id());
 
                 if (limit == -1) {
                     String run=fullRun;
                     var writers=rsCogroup.coalesce(Math.min(4,rsCogroup.getNumPartitions()),false);
                     phase="STAGE_FULL";
+                    timing.next("stageFull");
                     long stageStarted=System.nanoTime();
                     log.info("fullSample runId={} phase={} state=START applicationId={} readPartitions={} writerPartitions={} fieldCount={} batchSize={}",
                         run,phase,applicationId,shardConf.partitionNum,writers.getNumPartitions(),tssBcompFieldDataRows.size(),fullSampleBatchSize);
                     try {
-                        var manifests=stageFull(writers,args,run,bcField,ignoreIdCsv,enumIndexCsv,fullSampleBatchSize);
+                        var manifests=stageFull(writers,args,run,bcField,ignoreIdCsv,enumIndexCsv,fullSampleBatchSize,timing.enabled());
+                        timing.writers(manifests);
                         for (var manifest:manifests) {
                             var counts=manifest.totals;
                             log.info("fullSample runId={} phase=STAGE_WINNER state=DONE partition={} attempt={} stagedRows={} matched={} onlyOrigin={} onlyDestination={} different={} duplicateOrigin={} duplicateDestination={}",
@@ -267,11 +284,16 @@ public class SparkHandlerTable {
                         log.info("fullSample runId={} phase=STAGE_FULL state=DONE writerPartitions={} elapsedMs={}",
                             run,manifests.size(),elapsedMs(stageStarted));
                         phase="PUBLISH";
+                        timing.next("publish");
                         logPhase(applicationId,fullRun,phase);
                         try(Connection publication=metadataConnection(args)) {
-                            DailyResultPublisher.publishFull(publication,args,resultContext,run,manifests,writers.getNumPartitions());
+                            DailyResultPublisher.publishFull(publication,args,resultContext,run,manifests,writers.getNumPartitions(),timing);
                         }
+                    } catch(Exception | Error error) {
+                        timing.failed();
+                        throw error;
                     } finally {
+                        timing.next("cleanup");
                         removeStage(args,run);
                     }
                 } else {
@@ -286,11 +308,12 @@ public class SparkHandlerTable {
                                 return comparePartition(tuple,bcField.value(),loadIgnoreMap(connection,ignoreIdCsv),loadEnumMap(connection,enumIndexCsv),
                                     limit,selection.retainedIds(),selection.patternSampleLimit());
                             }
-                        });
+                        },timing);
                     phase="PUBLISH";
+                    timing.next("publish");
                     logPhase(applicationId,fullRun,phase);
                     try(Connection publication=DriverManager.getConnection(args[tssDataSourceUrl],args[tssDataSourceUser],args[tssDataSourcePassword])) {
-                        DailyResultPublisher.publish(publication,args,resultContext,result);
+                        DailyResultPublisher.publish(publication,args,resultContext,result,timing);
                     }
                 }
                 if (fullRun==null) {
@@ -302,21 +325,39 @@ public class SparkHandlerTable {
                 }
             } catch(Exception | Error error) {
                 handledFailure=error;
+                timing.failed();
+                timing.next("failureReport");
                 recordTaskFailure(args,error,fullRun,phase);
                 throw error;
+            } finally {
+                timing.next("close");
             }
         } catch(Exception | Error error) {
-            if(error!=handledFailure) recordTaskFailure(args,error,fullRun,phase);
+            if(error!=handledFailure) {
+                timing.failed();
+                timing.next("failureReport");
+                recordTaskFailure(args,error,fullRun,phase);
+            }
             if (fullRun!=null) log.error("fullSample runId={} phase={} state=FAILED applicationId={} elapsedMs={} diagnostic={}",
                 fullRun,phase,applicationId,elapsedMs(started),SparkFailureDiagnostics.summary(error));
             log.error("库表核对失败 applicationId={}, phase={}, diagnostic={}",applicationId,phase,SparkFailureDiagnostics.summary(error));
             throw error;
+        } finally {
+            if (timing.enabled()) {
+                try {
+                    log.info("compareTiming applicationId={} bcompIndex={} batch={} taskDate={} timeNode={} runId={} {}",
+                        logTaskPart(applicationId),logTaskPart(args[bcompIndex]),logTaskPart(args[taskBusiBatch]),
+                        logTaskPart(args[taskBusiDate]),logTaskPart(args[bcompTimeNode]),fullRun==null?"-":fullRun,timing.summary());
+                } catch (RuntimeException ignored) {
+                    // A diagnostics sink must never mask the original failure or fail a completed result.
+                }
+            }
         }
         if (fullRun!=null) log.info("fullSample runId={} phase=COMPLETE state=DONE applicationId={} elapsedMs={}",fullRun,applicationId,elapsedMs(started));
     }
 
     private static String logTaskPart(String value) {
-        return value!=null && value.matches("[A-Za-z0-9._:-]{1,40}") ? value : "-";
+        return value!=null && LOG_TASK_PART.matcher(value).matches() ? value : "-";
     }
 
     private static long elapsedMs(long started) {
@@ -339,7 +380,7 @@ public class SparkHandlerTable {
 
     private static List<FullDifferenceStage.PartitionManifest> stageFull(
             JavaPairRDD<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>> writers,String[] args,
-            String run,Broadcast<List<Row>> fields,String ignoreIds,String enumIds,int batchSize) throws Exception {
+            String run,Broadcast<List<Row>> fields,String ignoreIds,String enumIds,int batchSize,boolean timingEnabled) throws Exception {
         long started = System.nanoTime();
         log.info("fullSample runId={} phase=REGISTER_STAGE state=START", run);
         try(Connection connection=metadataConnection(args)) {
@@ -352,7 +393,7 @@ public class SparkHandlerTable {
         log.info("fullSample runId={} phase=REGISTER_STAGE state=DONE elapsedMs={}", run, elapsedMs(started));
         return writers.mapPartitionsWithIndex((partition,values)->{
             long attempt=org.apache.spark.TaskContext.get().taskAttemptId();
-            var progress=new FullPartitionProgress(run,partition,attempt);
+            var progress=new FullPartitionProgress(run,partition,attempt,timingEnabled);
             progress.starting("CONNECT_METADATA");
             try {
                 Class.forName(args[tssDataSourceDriver]);
@@ -362,6 +403,8 @@ public class SparkHandlerTable {
                     var ignore=loadIgnoreMap(connection,ignoreIds);
                     var enums=loadEnumMap(connection,enumIds);
                     manifest=stagePartition(connection,progress,values,fields.value(),ignore,enums,batchSize);
+                    manifest.executeNanos=progress.executeNanos();
+                    manifest.commitNanos=progress.commitNanos();
                     progress.operation("CLOSE_CONNECTION");
                 }
                 progress.done();
@@ -497,11 +540,18 @@ public class SparkHandlerTable {
 
     static ResultAggregate runTwoPass(JavaPairRDD<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>> groups,int detailLimit,
             CountPartition countPartition,SamplePartition samplePartition) {
+        return runTwoPass(groups,detailLimit,countPartition,samplePartition,new ComparisonTiming(0,false));
+    }
+
+    private static ResultAggregate runTwoPass(JavaPairRDD<String,Tuple2<Iterable<CountedRow>,Iterable<CountedRow>>> groups,int detailLimit,
+            CountPartition countPartition,SamplePartition samplePartition,ComparisonTiming timing) {
         groups.persist(org.apache.spark.storage.StorageLevel.MEMORY_AND_DISK_SER());
         try {
+            timing.next("patternPass");
             PatternCounts counts=groups.mapPartitions(values->Collections.singletonList(countPartition.apply(values)).iterator())
                 .treeReduce(PatternCounts::merge,3);
             PatternCounts.Selection selection=counts.select(127,detailLimit);
+            timing.next("samplePass");
             ResultAggregate result=groups.mapPartitions(values->Collections.singletonList(samplePartition.apply(values,selection)).iterator())
                 .treeReduce(ResultAggregate::merge,3);
             result.collapse(selection.collapsedPatternCount(),selection.collapsedDifferentCount());

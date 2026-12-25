@@ -90,15 +90,28 @@ final class DailyResultPublisher {
     }
 
     static void publish(Connection c,String[] args,Context context,ResultAggregate result) throws Exception {
+        publish(c,args,context,result,new ComparisonTiming(0,false));
+    }
+
+    static void publish(Connection c,String[] args,Context context,ResultAggregate result,ComparisonTiming timing) throws Exception {
         if(result.patternCount()!=result.different) throw new IllegalArgumentException("字段组合计数与差异总数不一致");
+        var trace=new FullPublicationTrace(null,timing);
         publish(c,args,context,result,UUID.randomUUID().toString(),result.limit,
-            result.samples("3").size(),result.samples("2").size(),result.patternSampleCount(),result.samples("5").size(),new FullPublicationTrace(null),
-            (conn,index,date,run)->writeSamples(conn,index,date,run,args,result));
+            result.samples("3").size(),result.samples("2").size(),result.patternSampleCount(),result.samples("5").size(),trace,
+            (conn,index,date,run)->{
+                trace.start("WRITE_SAMPLES");
+                writeSamples(conn,index,date,run,args,result);
+            });
     }
 
     static void publishFull(Connection c,String[] args,Context context,String run,
             List<FullDifferenceStage.PartitionManifest> manifests,int partitions) throws Exception {
-        var trace=new FullPublicationTrace(run);
+        publishFull(c,args,context,run,manifests,partitions,new ComparisonTiming(0,false));
+    }
+
+    static void publishFull(Connection c,String[] args,Context context,String run,
+            List<FullDifferenceStage.PartitionManifest> manifests,int partitions,ComparisonTiming timing) throws Exception {
+        var trace=new FullPublicationTrace(run,timing);
         try {
             trace.start("VERIFY_MANIFESTS");
             if(manifests.size()!=partitions || partitions<1 || partitions>4) throw new SQLException("全量差异获胜分区不完整");

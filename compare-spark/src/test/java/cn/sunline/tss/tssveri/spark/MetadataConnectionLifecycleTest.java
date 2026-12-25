@@ -86,9 +86,12 @@ class MetadataConnectionLifecycleTest {
         assertEquals("1",value("SELECT MATCHED_COUNT FROM TSS_BCOMP_RESULT_NEW"));
         assertEquals("2", value("SELECT ONLY_ORIGIN_COUNT FROM TSS_BCOMP_RESULT_NEW"));
         assertEquals(Integer.toString(sampleLimit), value("SELECT COUNT(*) FROM TSS_BCOMP_DTL_NEW"));
-        assertEquals(1,scenario.publications.get());
-        assertTrue(scenario.sourceCounts.get()>=2,"Both source COUNTs must run");
-        assertTrue(scenario.distributedReads.get()>0,"Real Spark JDBC tasks must read the sources");
+        verifyReadsAndPublication();
+        String summary=timing("DONE","init","metadata","fields","resolveFields","countA","countB",
+            "planRead","writeReadMode","buildRdd","patternPass","samplePass","publish","close",
+            "readAStage","readBStage","shuffleStageMax","groupStageMax","writeSamples","commitPublication");
+        assertTrue(summary.contains(" readPartitions=1 "));
+        assertFalse(summary.contains("stageFullMs="));
         assertTrue(scenario.violations.isEmpty(),scenario.violations.toString());
         assertEquals(1,scenario.connections.stream().filter(c->"STARTUP".equals(c.role)).count());
         assertEquals(1,scenario.connections.stream().filter(c->"STRATEGY".equals(c.role)).count());
@@ -109,6 +112,12 @@ class MetadataConnectionLifecycleTest {
         SparkHandlerTable.main(arguments());
 
         String run = value("SELECT RUN_ID FROM TSS_BCOMP_FULL_ARCHIVE_NEW");
+        verifyReadsAndPublication();
+        String summary=timing("DONE","prepareStorage","countA","countB","stageFull","publish","cleanup","close",
+            "readAStage","readBStage","shuffleStageMax","groupStageMax","writerJdbcMax","writerExecute","writerCommit",
+            "copyToArchive","writeFieldPatterns","commitPublication");
+        assertTrue(summary.contains(" runId="+run+" "));
+        assertFalse(summary.contains("patternPassMs="));
         assertEquals(run, UUID.fromString(run).toString());
         assertEquals("1", value("SELECT COUNT(*) FROM TSS_BCOMP_FD_1"));
         var messages = fullSampleMessages();
@@ -136,6 +145,73 @@ class MetadataConnectionLifecycleTest {
         assertTrue(reason.contains("spark.compare.fullSampleBatchSize"));
         assertTrue(reason.contains("10000"));
         assertFalse(reason.contains("sensitive-invalid-value"));
+        String summary=timing("FAILED","init","metadata","close");
+        assertFalse(summary.contains("countAMs=") || summary.contains("sensitive-invalid-value"));
+    }
+
+    private void verifyReadsAndPublication() {
+        assertEquals(2,scenario.sourceCounts.get(),"One COUNT per side");
+        assertEquals(2,scenario.distributedReads.get(),"One existing source partition per side");
+        assertEquals(1,scenario.publications.get(),"No second publication");
+    }
+
+    @Test void failedDestinationCountDoesNotInventReadTimings() throws Exception {
+        scenario.destinationCountFailure=new SQLException(SECRET,"08006");
+        var failure=assertThrows(SQLException.class,()->SparkHandlerTable.main(arguments()));
+        assertSame(scenario.destinationCountFailure,failure.getCause());
+        assertEquals(2,scenario.sourceCounts.get());
+        assertEquals(0,scenario.distributedReads.get());
+        assertEquals(0,scenario.publications.get());
+        String line=timing("FAILED","countA","countB","failureReport","close");
+        assertTrue(line.contains("failedAt=countB ") && Arrays.asList(line.split(" ")).contains("rowsA=1"),line);
+        assertFalse(line.contains("rowsB=") || line.contains("readAStageMs=") || line.contains("publishMs="),line);
+    }
+
+    @Test void fullCleanupKeepsOriginalFailurePhase() throws Exception {
+        execute("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT=-1");
+        scenario.publicationFailure=new SQLException(SECRET,"08006");
+        assertSame(scenario.publicationFailure,assertThrows(SQLException.class,()->SparkHandlerTable.main(arguments())));
+        verifyReadsAndPublication();
+        String line=timing("FAILED","stageFull","publish","rollbackPublication","cleanup","failureReport","close");
+        assertTrue(line.contains("failedAt=publish "),line);
+        assertEquals("4",value("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW"));
+    }
+
+    private List<String> summaries() {
+        return events.stream().map(e -> e.getMessage().getFormattedMessage())
+            .filter(m->m.startsWith("compareTiming ")).toList();
+    }
+
+    private String timing(String state,String... phases) {
+        var lines=summaries();
+        assertEquals(1,lines.size(),"One timing summary per application");
+        String line=lines.get(0);
+        assertTrue(line.contains("state="+state+" ") && line.contains(" bcompIndex=1 ")
+            && line.contains(" batch=phase-batch ") && line.contains(" applicationId=local-"),line);
+        assertFalse(line.contains(SECRET) || line.contains("sample-secret") || line.contains("jdbc:")
+            || line.contains("SELECT") || line.contains("PHASE_"),line);
+        var values=new HashMap<String,Long>();
+        for(String field:line.split(" ")) {
+            if(field.contains("Ms=")) {
+                var parts=field.split("=");
+                assertNull(values.put(parts[0],Long.parseLong(parts[1])),field);
+            }
+        }
+        assertTrue(values.get("totalMs")>0,line);
+        for(var phase:phases) assertTrue(values.getOrDefault(phase+"Ms",-1L)>=0,line);
+        return line;
+    }
+
+    @ParameterizedTest @ValueSource(ints={1,-1})
+    void canDisableTimingWithoutChangingReadsOrPublication(int sampleLimit) throws Exception {
+        String key="spark.compare.timing.enabled";
+        previousProperties.put(key,System.setProperty(key,"false"));
+        execute("UPDATE TSS_BCOMP_CONF_NEW SET BCOMP_SAMPLE_LIMIT="+sampleLimit);
+        execute("INSERT INTO PHASE_OLD VALUES('2','only')");
+        SparkHandlerTable.main(arguments());
+        verifyReadsAndPublication();
+        assertEquals("1",value("SELECT ONLY_ORIGIN_COUNT FROM TSS_BCOMP_RESULT_NEW"));
+        assertTrue(summaries().isEmpty());
     }
 
     private void setBatchSize(String value) {
@@ -201,6 +277,8 @@ class MetadataConnectionLifecycleTest {
 
         assertSame(failure,assertThrows(SQLException.class,()->SparkHandlerTable.main(arguments())));
 
+        String summary=timing("FAILED","publish","close");
+        assertTrue(summary.contains("failedAt=publish "),summary);
         assertEquals(1,scenario.publications.get(),"Publication must not be replayed");
         assertEquals("99",value("SELECT MATCHED_COUNT FROM TSS_BCOMP_RESULT_NEW"));
         assertEquals("4",value("SELECT TASK_STATE FROM TSS_BCOMP_TASK_NEW"));

@@ -250,6 +250,28 @@ Axon-link 样本上限仍可由授权人员配置（-1 保存全部差异行，0
 
 哈希分片只保证按谓词划分读取集合，不保证行数严格相等，也不保证提升速度：哈希条件可能让数据库为每片全表扫描。源数据应在核对期间保持稳定，分区读取不提供跨库统一快照。现场需要检查查询计划、JDBC 流式读取、数据库连接容量和集群资源；本地 H2/Spark 测试不代替厂商数据库压测。
 
+### 如何定位一张表慢在哪一步
+
+更新 `app_resource` 指向的 Spark 作业 JAR 后，在 Spark Driver 的 INFO 日志中搜索 `compareTiming`，用 `batch`、`bcompIndex`、`taskDate` 和 `timeNode` 定位任务。每次运行最多新增一条结束摘要。用 `applicationId` 对照 Spark UI，全量模式还可按 `runId` 查看已有的 `fullSample` 明细。默认 client 模式且 `SPARK_LOG_FLAG=true` 时，可在服务收集的 Spark 日志中搜索。无须升级表结构或服务。
+
+先看 `state`。失败时 `failedAt` 保留最先出错的阶段，后续清理耗时单列。成功时先比较下表中各段耗时，单位为毫秒。`totalMs` 从 Driver 开始处理任务算到 Spark 会话关闭，包含提交与清理，排队及启动 Driver 进程的时间另看服务日志。
+
+| 执行段 | 摘要字段 | 观察重点 |
+|---|---|---|
+| 准备 | `initMs`、`metadataMs`、`batchConfigMs`、`prepareStorageMs`、`fieldsMs`、`resolveFieldsMs` | Spark 初始化、元库配置、全量存储准备、加载与解析字段 |
+| 数据量及计划 | `countAMs`、`countBMs`、`planReadMs`、`writeReadModeMs`、`buildRddMs` | 两侧串行 COUNT 含建连。结合 `rowsA`、`rowsB`、`readPartitions` 检查取数规模。构建 RDD 时尚未分片读取全表 |
+| 普通样本 | `patternPassMs`、`samplePassMs` | 首遍含取数、Shuffle 和字段组合统计，第二遍从缓存比较和采样 |
+| 全量差异 | `stageFullMs` | 从登记暂存到收齐获胜分区，含读取、Shuffle、比较和暂存 |
+| 发布与收尾 | `publishMs`、`cleanupMs`、`failureReportMs`、`closeMs` | 结果发布、全量暂存清理、失败回写和会话关闭 |
+
+**下列细项已包含在上表的阶段内，可能并行，不能直接相加。**
+
+- `readAStageMs`、`readBStageMs` 包括分片取数、键转换、局部合并及首次 Shuffle 写入，无法单独代表数据库 SQL 执行时间。`shuffleStageMaxMs` 是其余中间 Shuffle 阶段的峰值，`groupStageMaxMs` 是包含最终分组 RDD 的阶段峰值，可能包括暂存或采样。每类记录最长成功尝试，配套的 `Id` 对应 Spark UI 的 Stage ID。
+- 全量的 `writerJdbcMaxMs` 取获胜分区中累计 JDBC 用时最大的一份，`writerPartition` 标识该分区。`writerExecuteMs` 和 `writerCommitMs` 分别为该分区成功批次的执行含清批、提交用时。JSON 构造与逐行绑定不在其中。
+- 发布较慢时，依次看 `lockTaskMs`、`lockResultMs`、`writeSummaryMs`，普通样本看 `writeSamplesMs`，全量看 `verifyStageMs`、`copyToArchiveMs` 和 `writeFieldPatternsMs`，最后看 `commitPublicationMs` 或 `rollbackPublicationMs`。
+
+毫秒向下取整。未执行或没有收到完成事件的阶段可能省略。强制终止进程可能没有结束摘要。统计不新增 SQL、Spark 作业、逐行计时或逐批日志。若要做开关对照，在提交端实际使用的 Spark `spark-defaults.conf` 中设置 `spark.compare.timing.enabled false`，对新作业生效，恢复时删除该行。该开关通过 Spark 作业配置传递，在会话创建后读取，直接写入 BD 的 Spring 配置不会传给作业。保持相同核对日期、数据、并发与资源，交替开关多次比较。
+
 ### 长任务的元数据库连接
 
 Spark Driver 按阶段创建、关闭元数据库连接：启动时读取分区/样本上限及结果上下文后关闭；计划完成后用独立短连接尽力回写读取策略；两遍计算完成后再新建连接发布结果。两侧 COUNT 和分布式计算期间不持有这些 Driver 元库连接，避免长任务完成后复用已被数据库或网络设备清理的空闲连接。服务的 Hikari 参数不管理这些 Spark JDBC 连接。

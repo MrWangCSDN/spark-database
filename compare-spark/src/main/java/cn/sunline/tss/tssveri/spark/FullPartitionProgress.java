@@ -13,12 +13,20 @@ final class FullPartitionProgress {
     private final long started = System.nanoTime();
     private long lastReport = started;
     private long groupsCompared, matchedRows, committedRows;
+    private final boolean timingEnabled;
+    private long executeStarted, executeFinished, commitStarted;
+    private long executeNanos, commitNanos;
     private String operation = "CONNECT_METADATA";
 
     FullPartitionProgress(String run, int partition, long attempt) {
+        this(run, partition, attempt, false);
+    }
+
+    FullPartitionProgress(String run, int partition, long attempt, boolean timingEnabled) {
         this.run = run;
         this.partition = partition;
         this.attempt = attempt;
+        this.timingEnabled = timingEnabled;
     }
 
     void starting(String operation) {
@@ -39,13 +47,32 @@ final class FullPartitionProgress {
     void batchOperation(String operation) {
         this.operation = operation;
         // The first batch exposes an initial blocked write or commit without logging every batch.
-        if (committedRows == 0) event("START", System.nanoTime());
+        boolean first = committedRows == 0;
+        long beforeLog = first ? System.nanoTime() : 0;
+        if (first) event("START", beforeLog);
+        if (!timingEnabled) return;
+        if ("EXECUTE_BATCH".equals(operation)) {
+            executeStarted = System.nanoTime();
+        } else if ("COMMIT_BATCH".equals(operation)) {
+            commitStarted = System.nanoTime();
+            // Exclude the first COMMIT_BATCH log from both JDBC intervals.
+            executeFinished = first ? beforeLog : commitStarted;
+        }
     }
 
     void committed(int count) {
+        long now = System.nanoTime();
+        if (timingEnabled) {
+            executeNanos += executeFinished - executeStarted;
+            commitNanos += now - commitStarted;
+        }
         committedRows += count;
-        progress(System.nanoTime());
+        progress(now);
     }
+
+    long executeNanos() { return executeNanos; }
+
+    long commitNanos() { return commitNanos; }
 
     void progress(long now) {
         if (now - lastReport >= INTERVAL) {
